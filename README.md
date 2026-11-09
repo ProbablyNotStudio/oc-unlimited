@@ -307,6 +307,33 @@ The gateway rotates internally and doesn't depend on the system client's state,
 so it is the lower-maintenance default. The system path is the one to reach for
 if you ever want to drop the gateway entirely.
 
+### Reasoning effort
+
+`reasoning_effort` is a **per-request** field on `/v1/chat/completions`, so you
+can change it without editing `config.json` or restarting the gateway. The
+config value (`reasoning.effort`, default `high`) is only the fallback.
+
+`tools\reasoning-bench.ps1` measures the levels on a fixed task set (4 Roblox
+Studio / Luau coding tasks, 4 everyday tasks) with deterministic rubrics:
+
+```bat
+powershell -File tools\reasoning-bench.ps1 -DryRun
+powershell -File tools\reasoning-bench.ps1 -Efforts low,high -Runs 2
+powershell -File tools\reasoning-bench.ps1 -Efforts low,high,medium -Runs 1 -MaxTokens 2600
+```
+
+It writes `.usage-bench\reasoning-<stamp>.jsonl` and a Markdown report with pass
+rate, latency, completion tokens and reasoning tokens. Responses that never
+arrive (quota 429, upstream 502/504, transport) are counted as errors rather
+than wrong answers, and each rubric miss names the pattern that was missing.
+
+Measured on this host with `deepseek-v4.1-flash-free` at the same token budget,
+`low` and `high` scored identically on correctness (8/8 each at a 2600-token
+cap), but `high` was ~30% slower and used about twice the tokens. At a tight
+cap (900-1200 tokens) `high` lost points only because its reasoning tokens
+counted against `max_tokens` and truncated the answer. Use `low` for routine
+edits and tool-heavy loops, `high` when a task needs real planning.
+
 ## GUI controls
 
 `OpenCode Unlimited.cmd` opens the panel (windowless, tray-capable). Long
