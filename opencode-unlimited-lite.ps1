@@ -279,6 +279,7 @@ function New-Card {
   $p.BackColor = $C.Card
   $p.BorderStyle = 'None'
   $p.Tag = $C.Border
+  $p.Region = New-Object System.Drawing.Region((New-RoundedPath 0 0 ($W - 1) ($H - 1) 14))
   $p.Add_Paint({
     param($s, $e)
     $g = $e.Graphics
@@ -352,6 +353,8 @@ function New-Btn {
     $b.FlatAppearance.MouseDownBackColor = $C.Field
   }
   $b.Cursor = 'Hand'
+  $b.UseVisualStyleBackColor = $false
+  $b.Region = New-Object System.Drawing.Region((New-RoundedPath 0 0 ($W - 1) ($H - 1) 7))
   return $b
 }
 
@@ -443,7 +446,7 @@ $lblInfo.ForeColor = $C.Dim
 $lblInfo.Location = New-Object Drawing.Point(26, 34)
 $lblInfo.Size = New-Object Drawing.Size(460, 18)
 $lblInfo.BackColor = [Drawing.Color]::Transparent
-$cardStatus.Controls.Add($lblInfo)
+$form.Controls.Add($lblInfo)
 $lblElev = New-Object Windows.Forms.Label
 $lblElev.Text = 'Elevated: ?'
 $lblElev.Font = $fontBtnS
@@ -452,7 +455,7 @@ $lblElev.TextAlign = 'MiddleRight'
 $lblElev.Location = New-Object Drawing.Point(500, 32)
 $lblElev.Size = New-Object Drawing.Size(206, 18)
 $lblElev.BackColor = [Drawing.Color]::Transparent
-$cardStatus.Controls.Add($lblElev)
+$form.Controls.Add($lblElev)
 $lblEngine = New-Object Windows.Forms.Label
 $lblEngine.Text = "Engine: LITE (frozen $($script:LiteSha))"
 $lblEngine.Font = $fontMono
@@ -460,7 +463,7 @@ $lblEngine.ForeColor = if ($script:EngineDiffers) { $C.Yellow } else { $C.Dim }
 $lblEngine.Location = New-Object Drawing.Point(26, 56)
 $lblEngine.Size = New-Object Drawing.Size(460, 18)
 $lblEngine.BackColor = [Drawing.Color]::Transparent
-$cardStatus.Controls.Add($lblEngine)
+$form.Controls.Add($lblEngine)
 $lblLoops = New-Object Windows.Forms.Label
 $lblLoops.Text = 'Loops: checking'
 $lblLoops.Font = $fontMono
@@ -469,20 +472,20 @@ $lblLoops.TextAlign = 'MiddleRight'
 $lblLoops.Location = New-Object Drawing.Point(500, 54)
 $lblLoops.Size = New-Object Drawing.Size(206, 18)
 $lblLoops.BackColor = [Drawing.Color]::Transparent
-$cardStatus.Controls.Add($lblLoops)
+$form.Controls.Add($lblLoops)
 
 # gateway card
 $cardGw = New-Card 'GATEWAY' 12 108 350 92 $C.Green
 $form.Controls.Add($cardGw)
 $bStart = New-Btn 'Start' 26 144 100 32 $C.Green
 $bStart.Add_Click({ Run-Engine @('start') 'start gateway' })
-$cardGw.Controls.Add($bStart)
+$form.Controls.Add($bStart)
 $bStop = New-Btn 'Stop' 134 144 100 32 $C.Red
 $bStop.Add_Click({ Run-Engine @('stop') 'stop gateway' })
-$cardGw.Controls.Add($bStop)
+$form.Controls.Add($bStop)
 $bRestart = New-Btn 'Restart' 242 144 104 32 $C.Yellow
 $bRestart.Add_Click({ Run-Engine @('restart') 'restart gateway' })
-$cardGw.Controls.Add($bRestart)
+$form.Controls.Add($bRestart)
 
 # model card
 $cardModel = New-Card 'MODEL' 374 108 358 92 $C.Blue
@@ -497,13 +500,13 @@ $comboModel.Location = New-Object Drawing.Point(388, 148)
 $comboModel.Size = New-Object Drawing.Size(210, 24)
 foreach ($m in $script:Models) { [void]$comboModel.Items.Add($m) }
 if ($comboModel.Items.Count -gt 0) { $comboModel.SelectedIndex = 0 }
-$cardModel.Controls.Add($comboModel)
+$form.Controls.Add($comboModel)
 $bTest = New-Btn 'Test Model' 606 144 112 32 $C.Blue
 $bTest.Add_Click({
   $m = Get-SelectedModel
   if ($m) { Run-Engine @('test', $m) "test model $m" }
 })
-$cardModel.Controls.Add($bTest)
+$form.Controls.Add($bTest)
 
 # direct WARP card
 $cardWarp = New-Card 'DIRECT WARP (wgcf accounts)' 12 208 720 128 $C.Blue
@@ -511,12 +514,14 @@ $form.Controls.Add($cardWarp)
 $bFresh = New-Btn 'wgcf Fresh' 26 244 130 32 $C.Green
 $bFresh.Add_Click({
   $m = Get-SelectedModel
-  if ($m) { Run-Engine @('wgcf-fresh', $m) "wgcf-fresh $m" } else { Run-Engine @('wgcf-fresh') 'wgcf-fresh' }
+  # wgcf-next forces a distinct /64 even when the current block is still clean,
+  # so the button always produces a visible rotation (matches the main panel).
+  if ($m) { Run-Engine @('wgcf-next', $m) "wgcf fresh block ($m)" } else { Run-Engine @('wgcf-next') 'wgcf fresh block' }
 })
-$cardWarp.Controls.Add($bFresh)
+$form.Controls.Add($bFresh)
 $bUse = New-Btn 'wgcf Use' 164 244 130 32 $C.Blue
 $bUse.Add_Click({ Show-WgcfPicker })
-$cardWarp.Controls.Add($bUse)
+$form.Controls.Add($bUse)
 $bSched = New-Btn 'wgcf Sched' 26 288 150 32
 $bSched.Add_Click({
   $script:WgcfSchedOn = -not $script:WgcfSchedOn
@@ -524,7 +529,7 @@ $bSched.Add_Click({
   Save-Toggles
   Log ('wgcf scheduler ' + $(if ($script:WgcfSchedOn) { 'enabled' } else { 'disabled' }))
 })
-$cardWarp.Controls.Add($bSched)
+$form.Controls.Add($bSched)
 $bAuto = New-Btn 'Auto-Scale' 184 288 150 32
 $bAuto.Add_Click({
   $script:AutoScaleOn = -not $script:AutoScaleOn
@@ -532,7 +537,7 @@ $bAuto.Add_Click({
   Save-Toggles
   Log ('auto-scale ' + $(if ($script:AutoScaleOn) { 'enabled' } else { 'disabled' }))
 })
-$cardWarp.Controls.Add($bAuto)
+$form.Controls.Add($bAuto)
 $bWatch = New-Btn 'Watchdog' 342 288 150 32
 $bWatch.Add_Click({
   $script:WatchdogOn = -not $script:WatchdogOn
@@ -540,7 +545,7 @@ $bWatch.Add_Click({
   Save-Toggles
   Log ('watchdog ' + $(if ($script:WatchdogOn) { 'enabled' } else { 'disabled' }))
 })
-$cardWarp.Controls.Add($bWatch)
+$form.Controls.Add($bWatch)
 $lblToggles = New-Object Windows.Forms.Label
 $lblToggles.Text = 'Sched rotates the direct lane on age/429. Auto-Scale grows the pool. Watchdog restarts a gateway that stops answering.'
 $lblToggles.Font = $fontUI
@@ -548,17 +553,17 @@ $lblToggles.ForeColor = $C.Dim
 $lblToggles.Location = New-Object Drawing.Point(500, 288)
 $lblToggles.Size = New-Object Drawing.Size(206, 46)
 $lblToggles.BackColor = [Drawing.Color]::Transparent
-$cardWarp.Controls.Add($lblToggles)
+$form.Controls.Add($lblToggles)
 
 # opencode card
 $cardOc = New-Card 'OPENCODE' 12 344 720 92 $C.Green
 $form.Controls.Add($cardOc)
 $bOpen = New-Btn 'Open OpenCode' 26 380 150 32 $C.Green
 $bOpen.Add_Click({ Open-OpenCode $false })
-$cardOc.Controls.Add($bOpen)
+$form.Controls.Add($bOpen)
 $bOpenElev = New-Btn 'Open Elevated (Admin)' 184 380 180 32 $C.Yellow
 $bOpenElev.Add_Click({ Open-OpenCode $true })
-$cardOc.Controls.Add($bOpenElev)
+$form.Controls.Add($bOpenElev)
 $lblOcHint = New-Object Windows.Forms.Label
 $lblOcHint.Text = 'Normal opens a limited token. Elevated opens --standalone as admin.'
 $lblOcHint.Font = $fontUI
@@ -566,7 +571,7 @@ $lblOcHint.ForeColor = $C.Dim
 $lblOcHint.Location = New-Object Drawing.Point(380, 386)
 $lblOcHint.Size = New-Object Drawing.Size(326, 22)
 $lblOcHint.BackColor = [Drawing.Color]::Transparent
-$cardOc.Controls.Add($lblOcHint)
+$form.Controls.Add($lblOcHint)
 
 # output card
 $cardOut = New-Card 'OUTPUT' 12 444 720 108 $C.Blue
@@ -583,7 +588,7 @@ $box.BorderStyle = 'FixedSingle'
 $box.Location = New-Object Drawing.Point(26, 474)
 $box.Size = New-Object Drawing.Size(692, 64)
 $box.HideSelection = $false
-$cardOut.Controls.Add($box)
+$form.Controls.Add($box)
 
 $bOpenLogs = New-Btn 'Open Logs' 12 560 120 32
 $bOpenLogs.Add_Click({
@@ -608,6 +613,13 @@ $lblBusy.Location = New-Object Drawing.Point(400, 566)
 $lblBusy.Size = New-Object Drawing.Size(332, 20)
 $lblBusy.BackColor = [Drawing.Color]::Transparent
 $form.Controls.Add($lblBusy)
+
+# Cards are backgrounds. SendToBack keeps them behind the form-absolute buttons
+# (same z-order fix the main panel applies); otherwise a card covers the
+# controls laid out over it and swallows their clicks.
+foreach ($card in @($cardStatus, $cardGw, $cardModel, $cardWarp, $cardOc, $cardOut)) {
+  if ($card) { $card.SendToBack() }
+}
 
 # initial toggle render
 Set-ToggleStyle $bSched 'wgcf Sched' ([bool]$script:WgcfSchedOn)
@@ -792,6 +804,8 @@ function Refresh-Status {
 
 # ---------------------------------------------------------------- runner
 $script:Pending = $null
+$script:Queue = New-Object System.Collections.ArrayList
+$script:QueueMax = 8
 function Emit-PendingLines {
   if (-not $script:Pending) { return }
   foreach ($fld in @('Out','Err')) {
@@ -811,7 +825,17 @@ function Emit-PendingLines {
 
 function Run-Engine {
   param([string[]]$CmdArgs, [string]$Label)
-  if ($script:Pending) { Log 'busy - wait for the current command or cancel it'; return }
+  if ($script:Pending) {
+    $sig = (($CmdArgs | ForEach-Object { ([string]$_).ToLower() }) -join '|')
+    $dup = $false
+    foreach ($q in $script:Queue) { if ($q.Sig -eq $sig) { $dup = $true; break } }
+    if (-not $dup -and $script:Queue.Count -lt $script:QueueMax) {
+      [void]$script:Queue.Add([pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig })
+      Log ('queued: {0} (runs when the current command finishes)' -f $Label)
+    }
+    $lblBusy.Text = if ($script:Queue.Count -gt 0) { ('busy - {0} queued' -f $script:Queue.Count) } else { 'busy - wait for the current command or cancel it' }
+    return
+  }
   $out = [IO.Path]::GetTempFileName()
   $err = [IO.Path]::GetTempFileName()
   $psExe = 'powershell.exe'
@@ -845,9 +869,18 @@ function Run-Engine {
   $script:PendingTimer.Start()
 }
 
+function Start-NextQueuedEngine {
+  if ($script:Pending) { return }
+  if (-not $script:Queue -or $script:Queue.Count -eq 0) { return }
+  $next = $script:Queue[0]
+  $script:Queue.RemoveAt(0)
+  Run-Engine $next.Args $next.Label
+}
+
 function Cancel-Pending {
   if (-not $script:Pending) { return }
   $p = $script:Pending.Proc
+  $label = [string]$script:Pending.Label
   try { if (-not $p.HasExited) { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } } catch {}
   Emit-PendingLines
   foreach ($f in @($script:Pending.Out, $script:Pending.Err)) {
@@ -858,6 +891,12 @@ function Cancel-Pending {
   Set-CancelActive $false
   $lblBusy.Text = ''
   Log 'cancelled current command'
+  # taskkill /F gives rotation no chance to run its own teardown; restore the
+  # route here so a cancelled rotation cannot strand a tunnel (same as the panel).
+  if ($label -match 'rotation|fresh|wgcf|auto-scale|WARP') {
+    Run-Engine @('wgcf-cleanup') 'rotation cleanup after cancel'
+  }
+  Start-NextQueuedEngine
 }
 
 $script:PendingTimer = New-Object Windows.Forms.Timer
@@ -878,6 +917,7 @@ $script:PendingTimer.Add_Tick({
     Set-CancelActive $false
     $lblBusy.Text = ''
     Log "-- $label finished (exit $code)"
+    Start-NextQueuedEngine
   }
 })
 
