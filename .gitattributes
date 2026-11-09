@@ -1,0 +1,3 @@
+# Preserve bytes exactly. This project depends on specific encodings:
+# BOM+LF / no-BOM+LF for PowerShell, ASCII+CRLF for .cmd.
+* -text

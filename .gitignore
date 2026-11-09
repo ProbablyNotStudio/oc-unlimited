@@ -1,0 +1,42 @@
+# ---- live secrets / state: never commit ----
+/wgcf-accounts/
+/standby/
+/backups/
+/stage/
+/.safe-patch/
+/.usage-bench/
+/lite/
+
+# live runtime config (contains the API key / WebUI credential hash)
+/config.json
+/config.json.*
+
+# runtime state and caches
+/gui-state.json
+/warp-failover-state.json
+/free-usage-resume.json
+/free-usage-resume-last.json
+/config.no-warp-test.json*
+/config.ipv4-test.json*
+
+# logs / pid files
+*.log
+*.log.err
+*.pid
+
+# backups and broken copies
+*.bak
+*.bak-*
+*.broken-*
+*~
+
+# machine-local notes
+/MEMORY.md
+/AGENTS.md
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
