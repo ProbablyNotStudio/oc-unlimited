@@ -7,6 +7,41 @@ through the **anonymous lane** and rotates its own **userspace Cloudflare WARP
 IPv6 exits**. Wire your OpenCode at it and `deepseek-v4.1-flash-free`,
 `big-pickle`, `glm-5.3-flash-free` and friends just answer.
 
+## Install (Windows 10/11 x64, one click)
+
+Clone the repository or copy/unzip the folder anywhere you like, for example
+`%USERPROFILE%\oc-unlimited`:
+
+```bat
+git clone https://github.com/ProbablyNotStudio/oc-unlimited "%USERPROFILE%\oc-unlimited"
+```
+
+Then double-click **`setup.cmd`**. It self-elevates with UAC and:
+
+1. checks Windows/PowerShell and the required files
+2. installs Node.js LTS, WireGuard and Cloudflare WARP via `winget` when missing
+3. downloads and SHA-256-verifies the pinned `wireproxy` userspace tunnel
+4. installs the OpenCode CLI (`opencode-ai`) when missing
+5. seeds `config.json` from `config.example.json` and generates a local API key
+6. registers the WARP account pool and lands a clean `/64`
+7. wires `%USERPROFILE%\.config\opencode\opencode.jsonc` to the local gateway
+8. installs the `oc-quota` OpenCode plugin (status footer, `/quota`, `/diag`,
+   and the `gateway_status` tool)
+9. registers the weekly self-test and the autostart task
+10. starts the gateway and verifies `/healthz` + `doctor`
+
+Wait for `== setup complete ==`. No accounts, tokens or keys are needed. If the
+folder lives under OneDrive, the WARP private keys are moved to
+`%LOCALAPPDATA%\oc-unlimited\wgcf-accounts` automatically.
+
+Re-run `setup.cmd` any time to repair; the pipeline is idempotent. Useful flags:
+
+```bat
+powershell -ExecutionPolicy Bypass -File setup.ps1 -Plan       :: preview, change nothing
+powershell -ExecutionPolicy Bypass -File setup.ps1 -Repair     :: fix config, wiring, tasks, health
+powershell -ExecutionPolicy Bypass -File setup.ps1 -NoDownload :: skip network installs
+```
+
 ## Why this works when IP rotation alone didn't
 
 The free quota upstream is scoped to the **egress block**, not to your account
@@ -46,7 +81,8 @@ Gateway log for one request:
 
 ```
 oc-unlimited\
-  config.json                          gateway config (anonymous + WARP ipv6 pool)
+  config.example.json                  template; setup.ps1 seeds config.json from it
+  config.json                          generated gateway config (local key + WARP pool)
   models.txt                           free-model list (GUI picker + Test All)
   oc2api.ps1 / oc2api.cmd              start/stop/status/test/logs/run
   oc2api.log / oc2api.log.err          gateway logs
@@ -58,7 +94,7 @@ oc-unlimited\
 ## Use
 
 ```bat
-cd C:\Users\ace12\OneDrive\Desktop\OpenCode\oc-unlimited
+cd /d "%USERPROFILE%\oc-unlimited"    :: adjust to where you extracted the folder
 
 oc2api.cmd start                 :: start the gateway (background, hidden)
 oc2api.cmd status                :: WARP pool + exposed models
@@ -85,8 +121,8 @@ oc2api.cmd run "C:\path\to\project" --continue
 seconds) and fails loudly instead of silently falling back.
 
 Dashboard / config UI while it runs: <http://127.0.0.1:8081> (`admin` /
-`changeme-changeme`). Change that password if you ever change
-`webui.listen` off `127.0.0.1`.
+`change-this-admin-password`). Change it in `config.json` -> `webui` before
+moving `webui.listen` off `127.0.0.1`.
 
 ## Diagnostics
 
@@ -137,6 +173,9 @@ Already applied to `%USERPROFILE%\.config\opencode\opencode.jsonc`
 }
 ```
 
+The `apiKey` shown is the template value; `setup.ps1` replaces it (and
+`config.json` -> `server_keys[0]`) with a freshly generated 48-character key.
+
 The shape matters: it is **`provider`** (singular) with **`npm`** and
 **`options`**. The v2-docs shape (`providers` / `package` / `settings`) is
 rejected by this build and fails with `Model unavailable`.
@@ -144,6 +183,19 @@ rejected by this build and fails with `Model unavailable`.
 Point an existing chat at it with `/models` and pick
 `opencode-unlimited/deepseek-v4.1-flash-free` — the conversation stays, the
 backend changes.
+
+## OpenCode plugin (`oc-quota`)
+
+`setup.ps1` installs `plugins\oc-quota\` to
+`%USERPROFILE%\.config\opencode\plugins\oc-quota\`. It adds:
+
+- a status footer (`GW active/size`, amber when exits are cooling, red when the
+  gateway is not ready)
+- the `/quota` panel and `/diag` command in the TUI
+- a `gateway_status` tool the agent can call instead of curling `/healthz`
+
+Re-running setup updates the plugin only when the shipped files differ and keeps
+the previous copy as `oc-quota.bak-<timestamp>`.
 
 Verified end to end:
 

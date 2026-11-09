@@ -11,7 +11,8 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root -or -not (Test-Path -LiteralPath $Root)) {
   $scriptDir = $PSScriptRoot
   if (-not $scriptDir -and $MyInvocation.MyCommand.Path) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
-  if ($scriptDir) { $Root = Split-Path -Parent $scriptDir } else { $Root = 'C:\Users\ace12\OneDrive\Desktop\OpenCode\oc-unlimited' }
+  if (-not $scriptDir) { throw 'Cannot determine project root; pass -Root.' }
+  $Root = Split-Path -Parent $scriptDir
 }
 $logPath = Join-Path $Root 'oc2api.log'
 $burnsPath = Join-Path $Root 'wgcf-accounts\burns.log'

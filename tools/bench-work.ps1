@@ -2,7 +2,7 @@
 param(
   [string]$Root,
   [string]$ApiBase = 'http://127.0.0.1:8080',
-  [string]$ServerKey = 'local-test-key',
+  [string]$ServerKey = '',
   [string]$Model = 'deepseek-v4.1-flash-free',
   [int]$IntervalSeconds = 5,
   [int]$MaxTokens = 8,
@@ -16,7 +16,16 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root -or -not (Test-Path -LiteralPath $Root)) {
   $scriptDir = $PSScriptRoot
   if (-not $scriptDir -and $MyInvocation.MyCommand.Path) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
-  if ($scriptDir) { $Root = Split-Path -Parent $scriptDir } else { $Root = 'C:\Users\ace12\OneDrive\Desktop\OpenCode\oc-unlimited' }
+  if (-not $scriptDir) { throw 'Cannot determine project root; pass -Root.' }
+  $Root = Split-Path -Parent $scriptDir
+}
+
+if (-not $ServerKey) {
+  $cfg = Join-Path $Root 'config.json'
+  if (Test-Path -LiteralPath $cfg) {
+    try { $ServerKey = [string]((Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).server_keys | Select-Object -First 1) } catch {}
+  }
+  if (-not $ServerKey) { $ServerKey = 'local-test-key' }
 }
 
 $benchDir    = Join-Path $Root '.usage-bench'

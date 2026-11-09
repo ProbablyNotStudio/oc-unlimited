@@ -2642,7 +2642,10 @@ function Get-WgcfWebUiBase {
     $port = ($listen -split ':')[-1]
     if (-not $port) { return $null }
     $user = if ($cj.webui.username) { [string]$cj.webui.username } else { 'admin' }
-    return @{ base = ("http://127.0.0.1:{0}" -f $port); user = $user }
+    $pass = if ($cj.webui.password) { [string]$cj.webui.password }
+            elseif ($env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD }
+            else { 'change-this-admin-password' }
+    return @{ base = ("http://127.0.0.1:{0}" -f $port); user = $user; pass = $pass }
   } catch { return $null }
 }
 
@@ -2674,7 +2677,7 @@ function Get-WgcfMonitorMetrics {
   if ($now -lt $script:WgcfMonitorDownUntil) { return $null }
   $ui = Get-WgcfWebUiBase
   if (-not $ui) { return $null }
-  $pass = if ($env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD } else { 'changeme-changeme' }
+  $pass = if ($ui.pass) { $ui.pass } elseif ($env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD } else { 'change-this-admin-password' }
   try {
     $c = Get-WgcfHttpClient $ui.base
     for ($attempt = 0; $attempt -lt 2; $attempt++) {

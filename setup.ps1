@@ -44,6 +44,8 @@ $script:ConfigFile = Join-Path $script:Root 'config.json'
 $script:ConfigTemplate = Join-Path $script:Root 'config.example.json'
 $script:LogFile = Join-Path $script:Root 'setup.log'
 $script:WgcfDir = Join-Path $script:Root 'wgcf-accounts'
+$script:PluginSrc = Join-Path $script:Root 'plugins\oc-quota'
+$script:PluginDest = Join-Path $env:USERPROFILE '.config\opencode\plugins\oc-quota'
 
 $script:WireproxyDest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\bin\wireproxy.exe'
 $script:WireproxyUrl = 'https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz'
@@ -476,6 +478,39 @@ function Step-Wiring([string]$Key) {
   return (Set-OpenCodeConfig $Key)
 }
 
+function Step-Plugin {
+  Write-Step 'opencode plugin'
+  if (-not (Test-Path -LiteralPath $script:PluginSrc)) { Write-Warn2 'plugins\oc-quota missing; skipping'; return $true }
+  if ($Plan) { Write-Log ('plan: would install oc-quota plugin -> ' + $script:PluginDest) 'INFO'; return $true }
+  try { [Environment]::SetEnvironmentVariable('OC_UNLIMITED_ROOT', $script:Root, 'User') } catch {}
+  try {
+    $srcFiles = @(Get-ChildItem -LiteralPath $script:PluginSrc -File -Force)
+    $need = -not (Test-Path -LiteralPath $script:PluginDest)
+    if (-not $need) {
+      foreach ($f in $srcFiles) {
+        $d = Join-Path $script:PluginDest $f.Name
+        if (-not (Test-Path -LiteralPath $d)) { $need = $true; break }
+        if ((Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash) { $need = $true; break }
+      }
+    }
+    if (-not $need) { Write-Ok 'plugin: already installed'; return $true }
+    if (Test-Path -LiteralPath $script:PluginDest) {
+      $bak = $script:PluginDest + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+      Copy-Item -LiteralPath $script:PluginDest -Destination $bak -Recurse -Force
+      Write-Ok ('plugin: existing install backed up to ' + (Split-Path $bak -Leaf))
+    }
+    New-Item -ItemType Directory -Path $script:PluginDest -Force | Out-Null
+    foreach ($f in $srcFiles) {
+      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:PluginDest $f.Name) -Force
+    }
+    Write-Ok ('plugin installed: ' + $script:PluginDest)
+    return $true
+  } catch {
+    Write-Warn2 ('plugin install failed: ' + $_.Exception.Message)
+    return $false
+  }
+}
+
 function Step-Tasks {
   Write-Step 'scheduled tasks'
   if ($SkipTasks) { Write-Ok 'skipped'; return $true }
@@ -527,6 +562,7 @@ function Invoke-Setup {
   [void](Step-Secrets)
   [void](Step-Accounts)
   [void](Step-Wiring $key)
+  [void](Step-Plugin)
   [void](Step-Tasks)
   [void](Step-StartVerify)
 
