@@ -476,6 +476,82 @@ Describe 'panel wgcf picker Refresh' {
   }
 }
 
+Describe 'panel pending completion is sentinel-driven' {
+  # The scheduled-task path used to poll Get-ScheduledTask (~600 ms of CIM) on
+  # every 500 ms tick, freezing the panel while any de-elevated command ran.
+  # Extract the real functions and prove the wrapper writes the markers and the
+  # hot path never touches the CIM fallback.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $ptok = $null; $perr = $null
+  $past = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$ptok, [ref]$perr)
+  $pdefs = ($past.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('New-RunnerWrapper', 'ConvertTo-CmdSafe', 'Get-AnsiEncoding', 'Test-TaskDone', 'Test-PendingDone') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($pdefs))
+
+  $script:CimCalls = 0
+  function Test-TaskDone([string]$Name) { $script:CimCalls++; return $false }
+
+  It 'writes start and done markers around a real command' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('oc-runner-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+      $fakeMgr = Join-Path $dir 'fake-mgr.ps1'
+      Set-Content -LiteralPath $fakeMgr -Value 'Write-Output "hello-from-mgr"' -Encoding ASCII
+      $script:Mgr = $fakeMgr
+      $out = Join-Path $dir 'o.txt'
+      $err = Join-Path $dir 'e.txt'
+      $wrapper = New-RunnerWrapper @() $out $err
+      $started = $wrapper + '.start'
+      $done = $wrapper + '.done'
+      (Test-Path $started) | Should Be $false
+      (Test-Path $done) | Should Be $false
+      $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/d', '/c', ('"' + $wrapper + '"')) -Wait -PassThru -WindowStyle Hidden
+      $p.ExitCode | Should Be 0
+      (Test-Path $started) | Should Be $true
+      (Test-Path $done) | Should Be $true
+      (Get-Content -LiteralPath $out -Raw) | Should Match 'hello-from-mgr'
+    } finally {
+      Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  It 'never calls Get-ScheduledTask while a sentinel is present' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('oc-sentinel-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+      $started = Join-Path $dir 'w.start'
+      $done = Join-Path $dir 'w.done'
+      $script:Pending = @{ Task = 'oc-test'; Started = $started; Done = $done }
+      $script:CimCalls = 0
+
+      # Running (start marker only): cheap negative, no CIM.
+      Set-Content -LiteralPath $started -Value 'start'
+      ([bool](Test-PendingDone)) | Should Be $false
+      $script:CimCalls | Should Be 0
+
+      # Done marker wins even though the start marker is still there.
+      Set-Content -LiteralPath $done -Value 'done'
+      ([bool](Test-PendingDone)) | Should Be $true
+      $script:CimCalls | Should Be 0
+
+      # No markers yet: stay quiet inside the throttle window.
+      Remove-Item -LiteralPath $started, $done -Force
+      $script:TaskPollAt = [Environment]::TickCount64
+      ([bool](Test-PendingDone)) | Should Be $false
+      $script:CimCalls | Should Be 0
+
+      # Only a stale task (no marker after the throttle) falls back to CIM.
+      $script:TaskPollAt = [Environment]::TickCount64 - 4000
+      ([bool](Test-PendingDone)) | Should Be $false
+      $script:CimCalls | Should Be 1
+    } finally {
+      $script:Pending = $null
+      Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 Describe 'wgcf-register scans new accounts' {
   It 'runs a userspace parallel fill after registering' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw

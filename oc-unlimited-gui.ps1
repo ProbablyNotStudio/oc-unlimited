@@ -1953,7 +1953,18 @@ function New-RunnerWrapper([string[]]$CmdArgs, [string]$Out, [string]$Err) {
   $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script:Mgr + '"'))
   foreach ($a in $CmdArgs) { $argv += ('"' + ([string]$a).Replace('"', '""') + '"') }
   $line = 'powershell.exe ' + ($argv -join ' ') + ' 1> "' + $Out + '" 2> "' + $Err + '"'
-  $body = "@echo off`r`n" + (ConvertTo-CmdSafe $line) + "`r`nexit /b 0`r`n"
+  # Start/done sentinels. The scheduled-task path cannot see the child process,
+  # so completion used to be polled through Get-ScheduledTask: ~600 ms of CIM
+  # work every 500 ms tick, which froze the panel for the whole run. The wrapper
+  # running in the task writes these cheap marker files instead, so the hot
+  # path is two Test-Path calls and never blocks the UI thread.
+  $started = $wrapper + '.start'
+  $done = $wrapper + '.done'
+  $body = "@echo off`r`n" +
+    (ConvertTo-CmdSafe ('echo start> "' + $started + '"')) + "`r`n" +
+    (ConvertTo-CmdSafe $line) + "`r`n" +
+    (ConvertTo-CmdSafe ('echo done> "' + $done + '"')) + "`r`n" +
+    "exit /b 0`r`n"
   [IO.File]::WriteAllText($wrapper, $body, (Get-AnsiEncoding))
   return $wrapper
 }
@@ -2033,6 +2044,9 @@ function Remove-PendingTask {
     Remove-Item -LiteralPath $script:Pending.Wrapper -Force -ErrorAction SilentlyContinue
     $launcher = Get-LauncherPath $script:Pending.Wrapper
     if ($launcher) { Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue }
+    foreach ($marker in @(($script:Pending.Wrapper + '.start'), ($script:Pending.Wrapper + '.done'))) {
+      Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -2050,7 +2064,22 @@ function Test-TaskDone([string]$Name) {
 
 function Test-PendingDone {
   if (-not $script:Pending) { return $false }
-  if ($script:Pending.ContainsKey('Task')) { return (Test-TaskDone $script:Pending.Task) }
+  if ($script:Pending.ContainsKey('Task')) {
+    # Cheap sentinel first: the wrapper writes .start when it begins and .done
+    # after the command exits, so a healthy run costs two file probes per tick.
+    # Get-ScheduledTask is the expensive fallback (and is throttled) for the case
+    # where the task never launched and no sentinel can appear.
+    $done = [string]$script:Pending.Done
+    if ($done -and (Test-Path -LiteralPath $done)) { return $true }
+    $started = [string]$script:Pending.Started
+    if ($started -and (Test-Path -LiteralPath $started)) { return $false }
+    $now = [Environment]::TickCount64
+    if (($now - [int64]$script:TaskPollAt) -ge 3000) {
+      $script:TaskPollAt = $now
+      return (Test-TaskDone $script:Pending.Task)
+    }
+    return $false
+  }
   if (-not $script:Pending.Proc) { return $true }
   return [bool]$script:Pending.Proc.HasExited
 }
@@ -2293,7 +2322,8 @@ function Run-Mgr {
       Log 'could not start the de-elevated runner (see oc-unlimited-gui.log)'
       return
     }
-    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false }
+    $script:TaskPollAt = [Environment]::TickCount64
+    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false }
   } else {
     # quote the path: Start-Process joins the array without quoting
     $r = Start-HiddenCmd $CmdArgs $out $err
