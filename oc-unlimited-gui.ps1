@@ -1328,7 +1328,19 @@ $bWgcfUse.Add_Click({
   $bRefresh.Location = New-Object Drawing.Point(16, 462)
   $bRefresh.FlatStyle = 'Flat'; $bRefresh.BackColor = $C.Card2; $bRefresh.ForeColor = $C.Text
   $bRefresh.FlatAppearance.BorderColor = $C.Border2; $bRefresh.Cursor = 'Hand'; $bRefresh.UseVisualStyleBackColor = $false
-  $bRefresh.Add_Click({ & $refreshRows; & $applyFilter $tbFilter.Text -KeepSelection }.GetNewClosure())
+  # Refresh always re-reads local state; it also kicks a read-only parallel
+  # scan so the list's last-status/freshness updates without waiting for the
+  # periodic timer. wgcf-parallel uses userspace wireproxy (no tunnel, no
+  # route, no elevation) and skips the active/pinned account, so the live work
+  # session is untouched; -NoDelete keeps it observation-only (no burns or
+  # deletes). Run-Mgr queues it behind any in-flight command.
+  $bRefresh.Add_Click({
+    & $refreshRows
+    & $applyFilter $tbFilter.Text -KeepSelection
+    $pickerState.Notice = '   parallel scan started (read-only)'
+    $pickerState.NoticeAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Run-Mgr @('wgcf-parallel', '-NoDelete') 'parallel wgcf scan (read-only)'
+  }.GetNewClosure())
   $dlg.Controls.Add($bRefresh)
 
   $ok = New-Object Windows.Forms.Button

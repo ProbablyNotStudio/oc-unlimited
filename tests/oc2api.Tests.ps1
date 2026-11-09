@@ -467,6 +467,15 @@ Describe 'panel wgcf Fresh button' {
   }
 }
 
+Describe 'panel wgcf picker Refresh' {
+  It 'runs a read-only parallel scan when refreshing status' {
+    $gui = Get-Content -LiteralPath (Join-Path $root 'oc-unlimited-gui.ps1') -Raw
+    $gui.Contains("`$bRefresh.Add_Click({") | Should Be $true
+    $gui.Contains("Run-Mgr @('wgcf-parallel', '-NoDelete')") | Should Be $true
+    $gui.Contains("wgcf-parallel', '-NoDelete') 'parallel wgcf scan (read-only)") | Should Be $true
+  }
+}
+
 Describe 'wgcf-register scans new accounts' {
   It 'runs a userspace parallel fill after registering' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
