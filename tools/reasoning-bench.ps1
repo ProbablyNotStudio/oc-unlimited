@@ -28,6 +28,9 @@ param(
   # Overrides every task's max_tokens. Reasoning tokens count against max_tokens,
   # so a small cap truncates high-effort answers; raise it to score quality alone.
   [int]$MaxTokens = 0,
+  # Optional system prompt, applied to every request. Use it to test whether a
+  # skill / instruction style changes reasoning spend and truncation.
+  [string]$System = '',
   [switch]$DryRun
 )
 
@@ -255,10 +258,13 @@ function Measure-Task($task, [string]$text) {
 }
 
 function Invoke-Chat([string]$effort, $task) {
+  $messages = @()
+  if ($System) { $messages += @{ role = 'system'; content = $System } }
+  $messages += @{ role = 'user'; content = [string]$task.Prompt }
   $payload = @{
     model = $Model; stream = $false; temperature = 0.3; max_tokens = [int]$task.MaxTokens
     reasoning_effort = $effort
-    messages = @(@{ role = 'user'; content = [string]$task.Prompt })
+    messages = $messages
   } | ConvertTo-Json -Depth 8
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $status = 0; $body = ''; $err = ''
@@ -308,6 +314,7 @@ function Invoke-Chat([string]$effort, $task) {
 # ---------------------------------------------------------------- run
 $rows = New-Object System.Collections.Generic.List[object]
 Write-Host ("reasoning bench: model={0} efforts={1} runs={2} tasks={3}" -f $Model, ($Efforts -join ','), $Runs, $tasks.Count)
+if ($System) { Write-Host ("system prompt: " + ($System -replace "`r?`n", ' ')) }
 if ($DryRun) {
   foreach ($t in $tasks) { Write-Host ("  {0,-16} {1,-7} max_tokens={2} require={3}" -f $t.Id, $t.Kind, $t.MaxTokens, @($t.Require).Count) }
   Write-Host ("dry run: {0} requests would be sent" -f ($tasks.Count * $Efforts.Count * $Runs))
@@ -336,7 +343,7 @@ foreach ($effort in $Efforts) {
       $row = [pscustomobject]@{
         ts = (Get-Date).ToString('o'); model = $Model; effort = $effort; task = $task.Id; kind = $task.Kind; run = $run
         status = $res.Status; attempts = $attempt; ms = $res.Ms; outcome = $outcome
-        max_tokens = [int]$task.MaxTokens
+        max_tokens = [int]$task.MaxTokens; system_len = $System.Length
         completion_tokens = $res.CompletionTokens; reasoning_tokens = $res.ReasoningTokens
         finish = $res.Finish; chars = $res.Content.Length; reasoning_chars = $res.Reasoning.Length
         hits = $score.hits; required = $score.required; forbidden = $score.forbidden
@@ -391,6 +398,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine(('generated: ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))
 [void]$sb.AppendLine(('model: `{0}`   efforts: {1}   runs/task: {2}   tasks: {3}' -f $Model, ($Efforts -join ', '), $Runs, $tasks.Count))
 [void]$sb.AppendLine(('api: {0}   raw: `{1}`' -f $ApiBase, (Split-Path -Leaf $jsonl)))
+if ($System) { [void]$sb.AppendLine(('system prompt: `{0}`' -f ($System -replace "`r?`n", ' '))) }
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine('## Overall by effort')
 [void]$sb.AppendLine('')
