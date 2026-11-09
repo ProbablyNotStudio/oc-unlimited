@@ -738,14 +738,6 @@ $lblElevation.TextAlign = 'MiddleRight'
 $lblElevation.ForeColor = $C.Dim; $lblElevation.BackColor = $C.Card
 $form.Controls.Add($lblElevation)
 
-$lblStandby = New-Object Windows.Forms.Label
-$lblStandby.Text = 'Standby: checking'
-$lblStandby.Font = New-Object Drawing.Font('Consolas', 8)
-$lblStandby.Location = New-Object Drawing.Point(700, 40); $lblStandby.Size = New-Object Drawing.Size(190, 16)
-$lblStandby.TextAlign = 'MiddleRight'
-$lblStandby.ForeColor = $C.Dim; $lblStandby.BackColor = $C.Card
-$form.Controls.Add($lblStandby)
-
 # --- gateway card
 New-Card 'Gateway' 20 88 900 80 $C.Green | Out-Null
 $bStart = New-Btn 'Start Gateway' 40 120 150 32 $C.Green
@@ -3418,56 +3410,6 @@ function Refresh-StatusCore {
   $lblInfo.Text = ("{0}`r`nModels exposed: {1}   Anonymous: {2}   API: http://127.0.0.1:8080/v1" -f $warpLine, $h.models.exposed, $h.keys.anonymous)
 }
 
-# The standby is a cold second install (standby\) with its own pinned manager
-# and config. It binds the same API port only when the primary is down, so the
-# panel only needs to report whether that process is running.
-function Get-StandbyInfo {
-  $dir = Join-Path $script:Root 'standby'
-  $configured = ((Test-Path -LiteralPath (Join-Path $dir 'config.json')) -and
-                 (Test-Path -LiteralPath (Join-Path $dir 'oc2api.ps1')))
-  $standbyPid = 0
-  $alive = $false
-  try {
-    $raw = Get-Content -LiteralPath (Join-Path $dir 'oc2api.pid') -Raw -ErrorAction SilentlyContinue
-    if ($raw -and $raw.Trim() -match '^\d+$') {
-      $standbyPid = [int]$raw.Trim()
-      $proc = Get-Process -Id $standbyPid -ErrorAction SilentlyContinue
-      if ($proc -and $proc.ProcessName -eq 'opencode2api') {
-        # Only the copy launched from standby\ counts; a recycled PID owned by
-        # the primary must not read as "standby serving".
-        try { $alive = [bool]($proc.Path -and ($proc.Path -like '*\standby\*')) } catch { $alive = $false }
-      }
-    }
-  } catch {}
-  return [pscustomobject]@{ Configured = $configured; Pid = $standbyPid; Alive = $alive }
-}
-
-function Update-StandbyLabel {
-  try {
-    $s = Get-StandbyInfo
-    if (-not $s.Configured) {
-      $lblStandby.Text = 'Standby: not configured'
-      $lblStandby.ForeColor = $script:C.Dim
-      return
-    }
-    if ($s.Alive) {
-      $lblStandby.Text = "Standby: SERVING (PID $($s.Pid))"
-      $lblStandby.ForeColor = $script:C.Green
-      if ($lblState.Text -notmatch 'standby') {
-        $lblState.Text = 'Gateway: RUNNING (standby)'
-        $lblState.ForeColor = $script:C.Green
-        $dot.ForeColor = $script:C.Green
-      }
-    } else {
-      $lblStandby.Text = 'Standby: on deck'
-      $lblStandby.ForeColor = $script:C.Dim
-    }
-  } catch {
-    $lblStandby.Text = 'Standby: ?'
-    $lblStandby.ForeColor = $script:C.Dim
-  }
-}
-
 function Update-ElevationLabel {
   try {
     $lvl = Get-ProcessIntegrity
@@ -3496,7 +3438,7 @@ function Update-ElevationLabel {
 }
 
 function Refresh-Status {
-  try { Refresh-StatusCore } finally { Update-StandbyLabel; Update-ElevationLabel }
+  try { Refresh-StatusCore } finally { Update-ElevationLabel }
 }
 
 # ---------------------------------------------------------------- sessions

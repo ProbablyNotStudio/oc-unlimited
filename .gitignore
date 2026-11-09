@@ -1,6 +1,5 @@
 # ---- live secrets / state: never commit ----
 /wgcf-accounts/
-/standby/
 /backups/
 /stage/
 /.safe-patch/

@@ -416,40 +416,13 @@ Notes:
 - If you install the WireGuard Windows client, you can manually import
   `wgcf-profile.conf` for standalone tunnel use.
 
-## Cold standby / failover
-
-`standby.ps1` keeps a pinned, independent second install under `standby\`.
-It has its own `config.json` (WebUI `:8091`), a copy of `oc2api.ps1` and
-`models.txt`, its own pid/log/state, and junctions to the gateway binary,
-`wgcf`, and `wgcf-accounts`. It is **cold**: it binds the same API port as the
-primary only while the primary is down, so `opencode.jsonc` and the TUI never
-change and only one gateway runs at a time.
-
-```bat
-powershell -File standby.ps1 snapshot       # refresh the pinned copy
-powershell -File standby.ps1 start          # promote (refuses if the primary holds the port)
-powershell -File standby.ps1 status -Json
-powershell -File standby.ps1 stop
-powershell -File standby.ps1 rotate -RotateArgs autoscale
-powershell -File standby.ps1 install-ha     # register the HA task
-```
-
-`gateway-ha.ps1` runs as the Limited logon task `OpenCode Unlimited HA`. It
-watches the primary `/healthz`; after 3 down polls it writes a diagnosis to
-`standby\diagnosis\` and promotes the standby. While the standby serves it
-repairs the primary in quarantine only (`config.json` restore from
-`primary-config.lastgood.json`, `doctor --fix`, `models-sync`). With
-`-AutoHandback` it probes the primary on throwaway ports 8095/8096 and hands
-back only when that probe becomes ready; if the start fails it restarts the
-standby.
-
-The panel shows `Standby: SERVING (PID n)`, `on deck`, or `not configured`.
-Limits: egress is shared (one wgcf tunnel), so this protects against
-process/config/patch failure, not quota or network failure, and rotation must
-follow the active instance, not run on both.
-
 ## Notes
 
+- There is no second gateway, standby install, or failover daemon. If the panel
+  or `oc2api.ps1` is broken, use the Lite app (`OpenCode Unlimited Lite.cmd`):
+  it drives its own pinned engine copy against the same gateway, config, and
+  account pool. Remove a leftover standby by deleting the `standby\` folder and
+  the `OpenCode Unlimited HA` scheduled task.
 - WARP's pool is shared. If a region's exits are saturated, the gateway keeps
   churning fresh exits; retrying a model usually lands on a clean `/64` (that is
   exactly what happened with `big-pickle` here — first call `429`, second `PONG`).
