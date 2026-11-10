@@ -418,6 +418,38 @@ $script:AutoScaleLast = [int64]0
 $script:WatchdogWasUp = $false
 $script:WatchdogMisses = 0
 
+# ---------------------------------------------------------------- free-usage resume
+# The free lane returns "Free usage limit reached" (429) with a long retryAfter,
+# so the client leaves the session idle on a burned block. Lite reads that exact
+# error out of the read-only session DB, rotates to a clean wgcf block, then
+# resumes the same mid-task session. Always on: no extra toggle.
+$script:SessionDb = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
+$script:FreeUsageResumeOn = $true
+$script:FreeUsageSignalMaxAgeSec = 1800
+$script:FreeUsageAttemptCap = 3
+$script:FreeUsageCooldownSec = 60
+$script:FreeUsageGraceSec = 20
+$script:FreeUsageChainResetSec = 300
+$script:FreeUsageRotateGapSec = 30
+$script:FreeUsageScanSec = 10
+$script:FreeUsageLastScan = [int64]0
+$script:FreeUsageLedgerMaxAgeSec = 86400
+$script:FreeUsageResumePrompt = 'Continue the task from where it stopped. If it is not finished, keep working without asking questions. When it is done, give the final results of the task, then finish with exactly this line: TASK DONE'
+$script:FreeUsageLedgerFile = Join-Path $script:Root 'free-usage-resume.json'
+$script:FreeUsageBusy = $false
+$script:FreeUsageBusySession = ''
+$script:FreeUsageRotateLastAt = [int64]0
+$script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
+$script:FreeUsageRotateBackoffMaxSec = 300
+$script:FreeUsageRotateEpoch = [int64]-1
+$script:FreeUsageResumePreemptLastAt = [int64]0
+$script:FreeUsageResumeProc = $null
+$script:FreeUsageResumeOut = ''
+$script:FreeUsageResumeErr = ''
+$script:WgcfQuietSec = 8
+$script:PythonExe = $null
+$script:PythonResolved = $false
+
 # ---------------------------------------------------------------- ui
 $form = New-Object Windows.Forms.Form
 $form.Text            = 'OpenCode Unlimited Lite'
@@ -522,12 +554,16 @@ $form.Controls.Add($bFresh)
 $bUse = New-Btn 'wgcf Use' 164 244 130 32 $C.Blue
 $bUse.Add_Click({ Show-WgcfPicker })
 $form.Controls.Add($bUse)
-$bSched = New-Btn 'wgcf Sched' 26 288 150 32
+$bForceRotate = New-Btn 'Force Rotate' 302 244 150 32 $C.Green
+$bForceRotate.Add_Click({ Invoke-ForceRotate })
+$form.Controls.Add($bForceRotate)
+$bSched = New-Btn 'Auto-Rotate' 26 288 150 32
 $bSched.Add_Click({
   $script:WgcfSchedOn = -not $script:WgcfSchedOn
-  Set-ToggleStyle $bSched 'wgcf Sched' ([bool]$script:WgcfSchedOn)
+  Set-ToggleStyle $bSched 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
   Save-Toggles
-  Log ('wgcf scheduler ' + $(if ($script:WgcfSchedOn) { 'enabled' } else { 'disabled' }))
+  if ($script:WgcfSchedOn) { Log 'auto-rotate started (rotate on age/429, idle-only)' }
+  else { Log 'auto-rotate stopped' }
 })
 $form.Controls.Add($bSched)
 $bAuto = New-Btn 'Auto-Scale' 184 288 150 32
@@ -547,7 +583,7 @@ $bWatch.Add_Click({
 })
 $form.Controls.Add($bWatch)
 $lblToggles = New-Object Windows.Forms.Label
-$lblToggles.Text = 'Sched rotates the direct lane on age/429. Auto-Scale grows the pool. Watchdog restarts a gateway that stops answering.'
+$lblToggles.Text = 'Auto-Rotate rotates the direct lane on age/429. Force Rotate preempts the current command. Auto-Scale grows the pool. Watchdog restarts a gateway that stops answering.'
 $lblToggles.Font = $fontUI
 $lblToggles.ForeColor = $C.Dim
 $lblToggles.Location = New-Object Drawing.Point(500, 288)
@@ -622,7 +658,7 @@ foreach ($card in @($cardStatus, $cardGw, $cardModel, $cardWarp, $cardOc, $cardO
 }
 
 # initial toggle render
-Set-ToggleStyle $bSched 'wgcf Sched' ([bool]$script:WgcfSchedOn)
+Set-ToggleStyle $bSched 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
 Set-ToggleStyle $bAuto 'Auto-Scale' ([bool]$script:AutoScaleOn)
 Set-ToggleStyle $bWatch 'Watchdog' ([bool]$script:WatchdogOn)
 Set-CancelActive $false
@@ -646,6 +682,576 @@ function Get-SelectedModel {
     if ($comboModel.SelectedItem) { return [string]$comboModel.SelectedItem }
   } catch {}
   return ''
+}
+
+function Get-PythonExe {
+  if ($script:PythonResolved) { return $script:PythonExe }
+  $script:PythonResolved = $true
+  $cmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $cmd) { Write-LiteLog 'python not found - free-usage resume disabled'; return $null }
+  $exe = [string]$cmd.Source
+  if (-not $exe) { $exe = [string]$cmd.Path }
+  if (-not $exe) { return $null }
+  $script:PythonExe = $exe
+  return $exe
+}
+
+function Get-WgcfRotationEpoch {
+  try {
+    if (-not (Test-Path -LiteralPath $script:WgcfStateFile)) { return [int64]0 }
+    $st = Get-Content -LiteralPath $script:WgcfStateFile -Raw | ConvertFrom-Json
+    if ($st -and $st.updated) { return [int64]$st.updated }
+  } catch {}
+  return [int64]0
+}
+
+function Get-WgcfUsageSince([int64]$SinceEpoch) {
+  $r = @{ requests = 0; tokens = [int64]0; recent429 = $false; lastAt = [int64]0 }
+  if (-not (Test-Path -LiteralPath $script:LogPath)) { return $r }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $lines = Get-Content -LiteralPath $script:LogPath -Tail 800 -ErrorAction SilentlyContinue
+  foreach ($ln in $lines) {
+    if ($ln -notmatch '"event":"request_routed"') { continue }
+    if ($ln -notmatch '"legs":"([^"]*)"') { continue }
+    if ($Matches[1] -notmatch '@direct') { continue }
+    if ($ln -notmatch '"time":"([^"]+)"') { continue }
+    $t = [int64]0
+    try { $t = [DateTimeOffset]::Parse($Matches[1]).ToUnixTimeSeconds() } catch { continue }
+    if ($t -lt $SinceEpoch) { continue }
+    if ($t -gt $r.lastAt) { $r.lastAt = $t }
+    $status = 0
+    if ($ln -match '"status":(\d+)') { $status = [int]$Matches[1] }
+    if ($status -eq 429) {
+      if (($now - $t) -le 120) { $r.recent429 = $true }
+      continue
+    }
+    if ($status -ne 200) { continue }
+    $r.requests++
+    $inTok = [int64]0; $cached = [int64]0
+    if ($ln -match '"in":(\d+)') { $inTok = [int64]$Matches[1] }
+    if ($ln -match '"cached":(\d+)') { $cached = [int64]$Matches[1] }
+    $r.tokens += [Math]::Max([int64]0, ($inTok - $cached))
+  }
+  return $r
+}
+
+# Idle check for the egress gate: prefer the live lane state the full panel
+# publishes (fresh within 8s), else fall back to a routed-log quiet window.
+function Get-LiteLaneIdle {
+  $lane = Join-Path $script:WgcfDir 'lane-state.json'
+  try {
+    if (Test-Path -LiteralPath $lane) {
+      $j = Get-Content -LiteralPath $lane -Raw | ConvertFrom-Json
+      $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      if ($j.ok -eq $true -and ($now - [int64]$j.ts) -le 8) {
+        return ([int]$j.requests -eq 0 -and [int]$j.streams -eq 0)
+      }
+    }
+  } catch {}
+  $epoch = Get-WgcfRotationEpoch
+  $u = Get-WgcfUsageSince $epoch
+  return [bool](([DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$u.lastAt) -gt $script:WgcfQuietSec)
+}
+
+# ---------------------------------------------------------------- free-usage helpers
+function Read-FreeUsageLedger {
+  param([string]$Path = $script:FreeUsageLedgerFile)
+  $empty = @{ version = 1; sessions = @{}; observed = @{} }
+  if (-not (Test-Path -LiteralPath $Path)) { return $empty }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $sessions = @{}
+    if ($j -and $j.sessions) {
+      foreach ($p in $j.sessions.PSObject.Properties) {
+        $s = $p.Value
+        $sessions[$p.Name] = @{
+          attempts       = [int]$s.attempts
+          lastAttemptAt  = [int64]$s.lastAttemptAt
+          errorCountSeen = [int]$s.errorCountSeen
+          lastOutcome    = [string]$s.lastOutcome
+          resolved       = [bool]$s.resolved
+        }
+      }
+    }
+    $observed = @{}
+    if ($j -and $j.observed) {
+      foreach ($p in $j.observed.PSObject.Properties) {
+        $o = $p.Value
+        $observed[$p.Name] = @{
+          session = [string]$o.session
+          type    = [string]$o.type
+          status  = [int]$o.status
+          at      = [int64]$o.at
+          seenAt  = [int64]$o.seenAt
+          outcome = [string]$o.outcome
+        }
+      }
+    }
+    return @{ version = 1; sessions = $sessions; observed = $observed }
+  } catch { return $empty }
+}
+
+function Save-FreeUsageLedger {
+  param([hashtable]$Ledger, [string]$Path = $script:FreeUsageLedgerFile)
+  try {
+    $obj = @{ version = 1; sessions = @{}; observed = @{} }
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    foreach ($k in @($Ledger.sessions.Keys)) {
+      $e = $Ledger.sessions[$k]
+      if ([int64]$e.lastAttemptAt -gt 0 -and ($now - [int64]$e.lastAttemptAt) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
+      $obj.sessions[$k] = $e
+    }
+    if ($Ledger.ContainsKey('observed') -and $Ledger.observed) {
+      $fresh = New-Object System.Collections.Generic.List[object]
+      foreach ($ok in @($Ledger.observed.Keys)) {
+        $oe = $Ledger.observed[$ok]
+        if (-not $oe) { continue }
+        if (($now - [int64]$oe.at) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
+        $fresh.Add([pscustomobject]@{ key = $ok; entry = $oe })
+      }
+      $keep = @($fresh | Sort-Object { [int64]$_.entry.at } -Descending | Select-Object -First 64)
+      foreach ($it in $keep) { $obj.observed[$it.key] = $it.entry }
+    }
+    $tmp = "$Path.tmp"
+    $json = $obj | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+  } catch { Log-FreeUsage ('free-usage: ledger write failed: ' + $_.Exception.Message) }
+}
+
+function Log-FreeUsage([string]$m) {
+  Log $m
+}
+
+function Add-FreeUsageObservation {
+  param([hashtable]$Ledger, $Signal, [int64]$Now)
+  if (-not $Ledger.ContainsKey('observed') -or $null -eq $Ledger['observed']) { $Ledger['observed'] = @{} }
+  $id = [string]$Signal.MessageId
+  if (-not $id) { return $false }
+  $at = [int64][Math]::Floor([int64]$Signal.ErrorTsMs / 1000)
+  if ($Ledger['observed'].ContainsKey($id)) {
+    if ([int64]$Ledger['observed'][$id].at -ge $at) { return $false }
+  }
+  $Ledger['observed'][$id] = @{
+    session = [string]$Signal.SessionId
+    type    = [string]$Signal.ErrorType
+    status  = [int]$Signal.ErrorStatus
+    at      = $at
+    seenAt  = [int64]$Now
+    outcome = 'self-healed'
+  }
+  return $true
+}
+
+function Get-FreeUsageSignals {
+  param([string]$DbPath = $script:SessionDb, [int64]$SinceMs = 0)
+  if (-not (Test-Path -LiteralPath $DbPath)) { return @() }
+  if ($SinceMs -le 0) {
+    $SinceMs = [int64]([DateTimeOffset]::Now.AddSeconds(-$script:FreeUsageSignalMaxAgeSec).ToUnixTimeMilliseconds())
+  }
+  $py = @'
+import sqlite3, json, sys
+db, since_ms = sys.argv[1], int(sys.argv[2])
+
+def block(alias):
+    d = alias + "data"
+    t = "json_extract(%s,'$.error.type')" % d
+    st = "CAST(json_extract(%s,'$.error.status') AS INTEGER)" % d
+    msg = "json_extract(%s,'$.error.message')" % d
+    return ("((%s IN ('provider.free-limit','provider.quota') AND %s IN (402,429))"
+            " OR (%s='provider.internal' AND %s IN (502,504)"
+            " AND (%s LIKE '%%all upstream attempts failed%%' OR %s LIKE '%%upstream request timed out%%')))"
+            % (t, st, t, st, msg, msg))
+
+try:
+    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3)
+    cur = conn.cursor()
+    q = """
+    SELECT sm.id, sm.session_id, sm.seq, sm.time_created,
+           json_extract(sm.data,'$.error.type')   AS error_type,
+           json_extract(sm.data,'$.error.status') AS error_status,
+           s.directory, s.title, s.parent_id, s.time_archived, s.idle_outcome,
+           (SELECT COUNT(*) FROM session_message u
+              WHERE u.session_id = sm.session_id AND u.type='user' AND u.seq > sm.seq) AS user_after,
+           (SELECT COUNT(*) FROM session_message e
+              WHERE e.session_id = sm.session_id AND e.type='assistant'
+                AND {BLOCK_E}) AS error_count,
+           (SELECT COUNT(*) FROM session_message a
+              WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq) AS assistant_after,
+           (SELECT json_extract(a.data,'$.error.type') FROM session_message a
+              WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq
+              ORDER BY a.seq DESC LIMIT 1) AS last_assistant_error_type,
+           (SELECT CASE WHEN {BLOCK_A} THEN 1 ELSE 0 END FROM session_message a
+              WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq
+              ORDER BY a.seq DESC LIMIT 1) AS last_assistant_block,
+           (SELECT z.type FROM session_message z
+              WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_type,
+           (SELECT z.seq FROM session_message z
+              WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_seq,
+           (CASE WHEN json_extract(sm.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END) AS has_retry,
+           (SELECT CASE WHEN json_extract(a.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END FROM session_message a
+              WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq
+              ORDER BY a.seq DESC LIMIT 1) AS last_assistant_retry
+    FROM session_message sm
+    LEFT JOIN session_v2 s ON s.id = sm.session_id
+    WHERE sm.type='assistant'
+      AND {BLOCK_SM}
+      AND sm.time_created >= ?
+    ORDER BY sm.time_created DESC
+    LIMIT 50
+    """.replace('{BLOCK_SM}', block('sm.')).replace('{BLOCK_E}', block('e.')).replace('{BLOCK_A}', block('a.'))
+    cur.execute(q, (since_ms,))
+    rows = cur.fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            'messageID': r[0], 'sessionID': r[1], 'seq': r[2], 'timeCreated': r[3],
+            'errorType': r[4], 'errorStatus': r[5], 'directory': r[6], 'title': r[7],
+            'parentID': r[8], 'archived': r[9], 'idleOutcome': r[10],
+            'userAfter': r[11], 'errorCount': r[12], 'assistantAfter': r[13],
+            'lastAssistantErrorType': r[14], 'lastAssistantBlock': r[15],
+            'newestType': r[16], 'newestSeq': r[17],
+            'hasRetry': r[18], 'lastAssistantRetry': r[19],
+        })
+    print(json.dumps(out))
+    conn.close()
+except Exception as e:
+    print(json.dumps({'error': str(e)}))
+    sys.exit(1)
+'@
+  $pyExe = Get-PythonExe
+  if (-not $pyExe) { return @() }
+  $pyFile = Join-Path ([IO.Path]::GetTempPath()) ('oc-freesig-' + [guid]::NewGuid().ToString('N') + '.py')
+  Set-Content -LiteralPath $pyFile $py -Encoding UTF8
+  try {
+    $out = & $pyExe $pyFile $DbPath $SinceMs 2>"$pyFile.err"
+    if ($LASTEXITCODE -ne 0 -or -not $out) {
+      $err = Get-Content "$pyFile.err" -Raw -ErrorAction SilentlyContinue
+      if ($err) { Log-FreeUsage ('free-usage: db read failed: ' + $err.Trim()) }
+      return @()
+    }
+    $arr = $out | ConvertFrom-Json -ErrorAction SilentlyContinue
+    if (-not $arr) { return @() }
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($r in @($arr)) {
+      if ($r.PSObject.Properties.Name -contains 'error') { Log-FreeUsage ('free-usage: db read: ' + $r.error); return @() }
+      [void]$list.Add([pscustomobject]@{
+        MessageId              = [string]$r.messageID
+        SessionId              = [string]$r.sessionID
+        Seq                    = [int64]$r.seq
+        ErrorTsMs              = [int64]$r.timeCreated
+        ErrorType              = [string]$r.errorType
+        ErrorStatus            = [int]$r.errorStatus
+        Directory              = [string]$r.directory
+        Title                  = [string]$r.title
+        ParentId               = [string]$r.parentID
+        Archived               = $r.archived
+        IdleOutcome            = [string]$r.idleOutcome
+        UserAfter              = [int]$r.userAfter
+        ErrorCount             = [int]$r.errorCount
+        AssistantAfter         = [int]$r.assistantAfter
+        LastAssistantErrorType = [string]$r.lastAssistantErrorType
+        LastAssistantBlock     = [bool]($r.lastAssistantBlock -eq 1)
+        NewestType             = [string]$r.newestType
+        NewestSeq              = [int64]$r.newestSeq
+        HasRetry               = [bool]($r.hasRetry -eq 1)
+        LastAssistantRetry     = [bool]($r.lastAssistantRetry -eq 1)
+      })
+    }
+    return $list
+  } finally {
+    Remove-Item $pyFile -Force -ErrorAction SilentlyContinue
+    Remove-Item "$pyFile.err" -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Test-CleanAgentEgress {
+  param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle, [hashtable]$Override = @{})
+  function O([string]$k, [scriptblock]$calc) {
+    if ($Override -and $Override.ContainsKey($k)) { return $Override[$k] }
+    return (& $calc)
+  }
+  $ready = O 'HealthReady' { [bool]$script:HealthOk }
+  if (-not $ready) { return $false }
+  $warp = O 'WarpEnabled' { [bool](Read-WarpEnabled) }
+  if ($warp) { return $false }
+  $active = ''; $method = ''; $updated = [int64]0
+  if ($Override -and $Override.ContainsKey('State')) {
+    $st = $Override['State']
+    $active = [string]$st.active; $method = [string]$st.method; $updated = [int64]$st.updated
+  } else {
+    $st = Read-WgcfState
+    if ($st) { $active = [string]$st.active; $method = [string]$st.method; $updated = [int64]$st.updated }
+  }
+  if (-not $active) { return $false }
+  if ($method -and $method -ne 'wireguard' -and $method -ne 'wg-quick') { return $false }
+  $tunnel = O 'TunnelStatus' {
+    try { return (Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction Stop).Status.ToString() } catch { return 'Missing' }
+  }
+  if ($tunnel -ne 'Running') { return $false }
+  $warpConnected = O 'WarpConnected' {
+    $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+    if (-not (Test-Path $warpExe)) { return $false }
+    try { return (((& $warpExe --accept-tos status 2>&1) | Out-String) -match 'Status update:\s*Connected') } catch { return $false }
+  }
+  if ($warpConnected) { return $false }
+  if (-not $IgnoreIdle) {
+    $idle = O 'Idle' { [bool](Get-LiteLaneIdle) }
+    if (-not $idle) { return $false }
+  }
+  if (-not $SkipFreshness) {
+    if ($ErrorTsMs -le 0) { return $false }
+    $errSec = [int64][Math]::Floor($ErrorTsMs / 1000)
+    if ($updated -le $errSec) { return $false }
+  }
+  return $true
+}
+
+function Get-FreeUsagePendingClass {
+  $p = $script:Pending
+  if (-not $p) { return 'none' }
+  $bg = $false; $owner = ''; $cmd = ''
+  if ($p -is [hashtable]) {
+    if ($p.ContainsKey('Background')) { $bg = [bool]$p.Background }
+    if ($p.ContainsKey('Owner')) { $owner = [string]$p.Owner }
+    if ($p.ContainsKey('Cmd')) { $cmd = [string]$p.Cmd }
+  } else {
+    if ($p.PSObject.Properties['Background']) { $bg = [bool]$p.Background }
+    if ($p.PSObject.Properties['Owner']) { $owner = [string]$p.Owner }
+    if ($p.PSObject.Properties['Cmd']) { $cmd = [string]$p.Cmd }
+  }
+  if ($owner -eq 'free-usage') { return 'own' }
+  if (-not $bg) { return 'user' }
+  if (@('autoscale', 'wgcf-audit', 'wgcf-rescan', 'wgcf-next', 'wgcf-parallel', 'wgcf-inventory') -contains $cmd.ToLower()) { return 'proactive' }
+  return 'otherbg'
+}
+
+function Set-FreeUsageYield {
+  try {
+    if (-not (Test-Path -LiteralPath $script:WgcfDir)) { return }
+    Set-Content -LiteralPath (Join-Path $script:WgcfDir 'use-requested') -Value ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Encoding ASCII
+  } catch {}
+}
+
+function Clear-FreeUsageYield {
+  try { Remove-Item -LiteralPath (Join-Path $script:WgcfDir 'use-requested') -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+# Manual priority rotation. It outranks a running command: post the yield marker
+# so a sweep/rotation stops at its next checkpoint, then queue a wgcf-next owned
+# by 'force-rotate'. Run-Engine clears the marker before it starts that rotation
+# so the priority run does not yield to its own request.
+function Invoke-ForceRotate {
+  $m = Get-SelectedModel
+  if ($script:Pending) {
+    Set-FreeUsageYield
+    Log 'force rotate: preempting the current command (it yields at its next checkpoint)'
+    if ($m) { Run-Engine @('wgcf-next', $m) 'force rotate wgcf-next' -Background -Owner 'force-rotate' }
+    else { Run-Engine @('wgcf-next') 'force rotate wgcf-next' -Background -Owner 'force-rotate' }
+  } else {
+    if ($m) { Run-Engine @('wgcf-next', $m) ("force rotate wgcf-next ({0})" -f $m) -Owner 'force-rotate' }
+    else { Run-Engine @('wgcf-next') 'force rotate wgcf-next' -Owner 'force-rotate' }
+  }
+}
+
+function Start-FreeUsageResume([string]$Dir, [string]$SessionId, [string]$Prompt) {
+  $stamp = [guid]::NewGuid().ToString('N')
+  $out = Join-Path $env:TEMP ('oc-lite-resume-' + $stamp + '.out')
+  $err = Join-Path $env:TEMP ('oc-lite-resume-' + $stamp + '.err')
+  $psExe = 'powershell.exe'
+  try {
+    $cmd = Get-Command powershell -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $psExe = [string]$cmd.Source }
+  } catch {}
+  $inner = '"' + $psExe + '" -NoProfile -ExecutionPolicy Bypass -File "' + $script:Engine + '"'
+  foreach ($a in @('session-resume', $Dir, $SessionId, $Prompt)) { $inner += ' "' + ([string]$a).Replace('"', '""') + '"' }
+  $inner += ' 1> "' + $out + '" 2> "' + $err + '"'
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = '/d /c "' + $inner + '"'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $script:Root
+    $p = [System.Diagnostics.Process]::Start($psi)
+  } catch {
+    Log-FreeUsage ('free-usage resume start failed: ' + $_.Exception.Message)
+    Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+  $script:FreeUsageResumeProc = $p
+  $script:FreeUsageResumeOut = $out
+  $script:FreeUsageResumeErr = $err
+  return $true
+}
+
+function Complete-FreeUsageResume {
+  if (-not $script:FreeUsageBusy) { return }
+  $p = $script:FreeUsageResumeProc
+  if (-not $p -or -not $p.HasExited) { return }
+  $summary = 'finished'
+  try {
+    if ($script:FreeUsageResumeOut -and (Test-Path -LiteralPath $script:FreeUsageResumeOut)) {
+      Copy-Item -LiteralPath $script:FreeUsageResumeOut -Destination (Join-Path $script:Root 'free-usage-resume-last.json') -Force -ErrorAction SilentlyContinue
+      if (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"error"','free usage limit','all upstream attempts failed' -Quiet -ErrorAction SilentlyContinue) {
+        $summary = 'finished with an error'
+      } elseif (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern 'TASK DONE' -Quiet -ErrorAction SilentlyContinue) {
+        $summary = 'finished (TASK DONE)'
+      }
+    }
+    if ($script:FreeUsageResumeErr -and (Test-Path -LiteralPath $script:FreeUsageResumeErr)) {
+      $et = @(Get-Content -LiteralPath $script:FreeUsageResumeErr -Tail 3 -ErrorAction SilentlyContinue)
+      if ($et.Count -gt 0 -and (($et -join ' ').Trim() -ne '')) { $summary += ' (stderr present)' }
+    }
+  } catch {}
+  Log-FreeUsage ('free-usage: resume {0} {1}' -f $script:FreeUsageBusySession, $summary)
+  foreach ($f in @($script:FreeUsageResumeOut, $script:FreeUsageResumeErr)) { if ($f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
+  $script:FreeUsageResumeProc = $null
+  $script:FreeUsageResumeOut = ''
+  $script:FreeUsageResumeErr = ''
+  $script:FreeUsageBusy = $false
+  $script:FreeUsageBusySession = ''
+}
+
+function Maybe-FreeUsageResume {
+  if (-not $script:FreeUsageResumeOn) { return }
+  if ($script:FreeUsageBusy) { return }
+  if ($script:FullPanelRunning) { return }
+  $pendClass = Get-FreeUsagePendingClass
+  if ($pendClass -eq 'user' -or $pendClass -eq 'own' -or $pendClass -eq 'otherbg') { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if (($now - $script:FreeUsageLastScan) -lt $script:FreeUsageScanSec) { return }
+  $script:FreeUsageLastScan = $now
+  $signals = @(Get-FreeUsageSignals)
+  if ($signals.Count -eq 0) { return }
+  $ledger = Read-FreeUsageLedger
+  foreach ($s in $signals) {
+    if ($s.AssistantAfter -gt 0 -and -not $s.LastAssistantErrorType) {
+      if ($ledger.sessions.ContainsKey($s.SessionId)) {
+        Log-FreeUsage ('free-usage: {0} recovered - clearing ledger' -f $s.SessionId)
+        [void]$ledger.sessions.Remove($s.SessionId)
+      } elseif (Add-FreeUsageObservation -Ledger $ledger -Signal $s -Now $now) {
+        Log-FreeUsage ('free-usage: {0} self-healed ({1} {2}) - no resume needed' -f $s.SessionId, $s.ErrorType, $s.ErrorStatus)
+      }
+    }
+  }
+  $blockSig = $null
+  foreach ($s in $signals) {
+    if (-not $s.SessionId -or -not $s.MessageId) { continue }
+    if ($s.Archived) { continue }
+    if ($s.ParentId) { continue }
+    if (@(402, 429, 502, 504) -notcontains $s.ErrorStatus) { continue }
+    if ($s.HasRetry) { continue }
+    if ($s.LastAssistantRetry) { continue }
+    if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
+    $ageB = $now - [int64][Math]::Floor($s.ErrorTsMs / 1000)
+    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    if ($ageB -lt $script:FreeUsageGraceSec) { continue }
+    $blockSig = $s
+    break
+  }
+
+  if ($blockSig) {
+    if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs)) {
+      if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs -IgnoreIdle)) {
+        $basics = Test-CleanAgentEgress -SkipFreshness
+        $epoch = Get-WgcfRotationEpoch
+        $errSec = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+        if ($epoch -gt $errSec) {
+          $script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
+          $script:FreeUsageRotateEpoch = [int64]-1
+        }
+        if ($basics -and ($epoch -le $errSec) -and
+            (-not $script:Queue -or $script:Queue.Count -eq 0) -and
+            (($now - $script:FreeUsageRotateLastAt) -ge $script:FreeUsageRotateGapCur)) {
+          if ($script:FreeUsageRotateLastAt -gt 0 -and $epoch -le $script:FreeUsageRotateEpoch) {
+            $script:FreeUsageRotateGapCur = [Math]::Min(
+              [Math]::Max($script:FreeUsageRotateGapCur * 2, $script:FreeUsageRotateGapSec),
+              $script:FreeUsageRotateBackoffMaxSec)
+          }
+          $script:FreeUsageRotateLastAt = $now
+          $script:FreeUsageRotateEpoch = $epoch
+          if ($pendClass -eq 'proactive') {
+            Set-FreeUsageYield
+            Log-FreeUsage 'free-usage: priority over in-flight proactive work - asking it to yield'
+          }
+          $m = Get-SelectedModel
+          Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0}, retry backoff {1}s)' -f $m, $script:FreeUsageRotateGapCur)
+          if ($m) { Run-Engine @('wgcf-next', $m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage' }
+          else { Run-Engine @('wgcf-next') 'free-usage: rotate for clean block' -Background -Owner 'free-usage' }
+        }
+        return
+      }
+    }
+  }
+
+  $chosen = $null
+  foreach ($s in $signals) {
+    if (-not $s.SessionId -or -not $s.MessageId) { continue }
+    if ($s.Archived) { continue }
+    if ($s.ParentId) { continue }
+    if (@(402, 429, 502, 504) -notcontains $s.ErrorStatus) { continue }
+    if ($s.HasRetry) { continue }
+    if ($s.LastAssistantRetry) { continue }
+    if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
+    $errSec = [int64][Math]::Floor($s.ErrorTsMs / 1000)
+    $age = $now - $errSec
+    if ($age -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    if ($age -lt $script:FreeUsageGraceSec) { continue }
+    if ($s.AssistantAfter -gt 0 -and -not $s.LastAssistantErrorType) { continue }
+    if ($s.LastAssistantBlock) { continue }
+    if ($s.AssistantAfter -gt 0 -and $s.LastAssistantErrorType) { continue }
+    if ($s.NewestSeq -ne $s.Seq -and $s.NewestType -ne 'idle') { continue }
+    $entry = if ($ledger.sessions.ContainsKey($s.SessionId)) { $ledger.sessions[$s.SessionId] } else {
+      @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false }
+    }
+    if ([int64]$entry.lastAttemptAt -gt 0 -and ($errSec - [int64]$entry.lastAttemptAt) -gt $script:FreeUsageChainResetSec) {
+      $entry.attempts = 0; $entry.resolved = $false; $entry.lastOutcome = ''
+    }
+    if ($entry.resolved) { continue }
+    if ([int]$entry.attempts -ge $script:FreeUsageAttemptCap) {
+      if ($entry.lastOutcome -ne 'exhausted') {
+        $entry.lastOutcome = 'exhausted'
+        $ledger.sessions[$s.SessionId] = $entry
+        Log-FreeUsage ('free-usage: {0} exhausted after {1} attempts - leaving it alone' -f $s.SessionId, $entry.attempts)
+      }
+      continue
+    }
+    if ([int]$entry.attempts -eq 0 -and $s.UserAfter -gt 0) { continue }
+    if ([int64]$entry.lastAttemptAt -gt 0 -and ($now - [int64]$entry.lastAttemptAt) -lt $script:FreeUsageCooldownSec) { continue }
+    $chosen = @{ Signal = $s; Entry = $entry }
+    break
+  }
+  Save-FreeUsageLedger $ledger
+  if ($null -eq $chosen) { return }
+  $sig = $chosen.Signal
+  $entry = $chosen.Entry
+
+  if ($script:Pending -or ($script:Queue -and $script:Queue.Count -gt 0)) {
+    if ($pendClass -eq 'proactive') {
+      Set-FreeUsageYield
+      if (($now - [int64]$script:FreeUsageResumePreemptLastAt) -ge $script:FreeUsageRotateGapSec) {
+        $script:FreeUsageResumePreemptLastAt = $now
+        Log-FreeUsage 'free-usage: resume preempting in-flight proactive work - asking it to yield'
+      }
+    }
+    return
+  }
+
+  $entry.attempts = [int]$entry.attempts + 1
+  $entry.lastAttemptAt = $now
+  $entry.errorCountSeen = [int]$sig.ErrorCount
+  $entry.lastOutcome = 'resuming'
+  $entry.resolved = $false
+  $ledger.sessions[$sig.SessionId] = $entry
+  Save-FreeUsageLedger $ledger
+  $script:FreeUsageBusy = $true
+  $script:FreeUsageBusySession = $sig.SessionId
+  Log-FreeUsage ('free-usage: resuming {0} attempt {1}/{2}' -f $sig.SessionId, $entry.attempts, $script:FreeUsageAttemptCap)
+  if (-not (Start-FreeUsageResume $sig.Directory $sig.SessionId $script:FreeUsageResumePrompt)) {
+    $script:FreeUsageBusy = $false
+    $script:FreeUsageBusySession = ''
+  }
 }
 
 function Save-Toggles {
@@ -824,18 +1430,22 @@ function Emit-PendingLines {
 }
 
 function Run-Engine {
-  param([string[]]$CmdArgs, [string]$Label)
+  param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
+  $cmd0 = if ($CmdArgs.Count -gt 0) { [string]$CmdArgs[0] } else { '' }
   if ($script:Pending) {
     $sig = (($CmdArgs | ForEach-Object { ([string]$_).ToLower() }) -join '|')
     $dup = $false
     foreach ($q in $script:Queue) { if ($q.Sig -eq $sig) { $dup = $true; break } }
     if (-not $dup -and $script:Queue.Count -lt $script:QueueMax) {
-      [void]$script:Queue.Add([pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig })
+      [void]$script:Queue.Add([pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd0 })
       Log ('queued: {0} (runs when the current command finishes)' -f $Label)
     }
     $lblBusy.Text = if ($script:Queue.Count -gt 0) { ('busy - {0} queued' -f $script:Queue.Count) } else { 'busy - wait for the current command or cancel it' }
     return
   }
+  # A priority rotation owns the wire it asked for; do not let the yield marker
+  # it posted stop the rotation itself at its first checkpoint.
+  if (($Owner -eq 'force-rotate' -or $Owner -eq 'free-usage') -and $cmd0 -match '^wgcf-') { Clear-FreeUsageYield }
   $out = [IO.Path]::GetTempFileName()
   $err = [IO.Path]::GetTempFileName()
   $psExe = 'powershell.exe'
@@ -862,7 +1472,7 @@ function Run-Engine {
     Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
     return
   }
-  $script:Pending = @{ Proc = $p; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0 }
+  $script:Pending = @{ Proc = $p; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd0 }
   Set-CancelActive $true
   $lblBusy.Text = "working: $Label"
   Log "> $Label"
@@ -874,7 +1484,7 @@ function Start-NextQueuedEngine {
   if (-not $script:Queue -or $script:Queue.Count -eq 0) { return }
   $next = $script:Queue[0]
   $script:Queue.RemoveAt(0)
-  Run-Engine $next.Args $next.Label
+  Run-Engine $next.Args $next.Label -Background:$next.Background -Owner $next.Owner
 }
 
 function Cancel-Pending {
@@ -1081,7 +1691,7 @@ function Maybe-Watchdog {
   if ($script:WatchdogMisses -ge 2) {
     $script:WatchdogMisses = 0
     Log 'watchdog: gateway stopped answering - starting it'
-    Run-Engine @('start') 'watchdog: start gateway'
+    Run-Engine @('start') 'watchdog: start gateway' -Background -Owner 'watchdog'
   }
 }
 
@@ -1093,8 +1703,8 @@ function Maybe-AutoScale {
   if (-not $script:HealthOk) { return }
   $script:AutoScaleLast = $now
   $m = Get-SelectedModel
-  if ($m) { Run-Engine @('autoscale', $m) 'auto-scale wgcf pool' }
-  else { Run-Engine @('autoscale') 'auto-scale wgcf pool' }
+  if ($m) { Run-Engine @('autoscale', $m) 'auto-scale wgcf pool' -Background -Owner 'sched' }
+  else { Run-Engine @('autoscale') 'auto-scale wgcf pool' -Background -Owner 'sched' }
 }
 
 function Maybe-WgcfSched {
@@ -1115,8 +1725,8 @@ function Maybe-WgcfSched {
   $script:SchedLastRotate = $now
   $m = Get-SelectedModel
   Log ('scheduler: wgcf-next ({0} min old)' -f [int]($age / 60))
-  if ($m) { Run-Engine @('wgcf-next', $m) 'scheduler: wgcf-next' }
-  else { Run-Engine @('wgcf-next') 'scheduler: wgcf-next' }
+  if ($m) { Run-Engine @('wgcf-next', $m) 'scheduler: wgcf-next' -Background -Owner 'sched' }
+  else { Run-Engine @('wgcf-next') 'scheduler: wgcf-next' -Background -Owner 'sched' }
 }
 
 $script:StatusTimer = New-Object Windows.Forms.Timer
@@ -1125,6 +1735,8 @@ $script:StatusTimer.Add_Tick({
   Update-Health
   Refresh-Status
   Sweep-Tasks
+  try { Complete-FreeUsageResume } catch {}
+  try { Maybe-FreeUsageResume } catch { Write-LiteLog ('free-usage tick failed: ' + $_.Exception.Message) }
 })
 
 $script:LoopTimer = New-Object Windows.Forms.Timer
@@ -1141,6 +1753,7 @@ $script:LoopTimer.Add_Tick({
 # ---------------------------------------------------------------- start
 Log "OpenCode Unlimited Lite started (engine $($script:LiteSha))"
 Log "Isolation: lite\ (pins + own state) · shared gateway + OpenCode sessions"
+Log "Free-usage resume: on (rotate to a clean wgcf block, then resume the same session)"
 if ($script:EngineDiffers) {
   Log "WARNING: lite engine differs from oc2api.ps1 (main $($script:MainSha)); using the frozen copy"
 }
