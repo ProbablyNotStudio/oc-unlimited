@@ -18,6 +18,8 @@ $script:Mutex = $null
 $WgcfRoot = Join-Path $Root 'wgcf-accounts'
 $WgcfStatePath = Join-Path $WgcfRoot 'state.json'
 $WgcfBurnsPath = Join-Path $WgcfRoot 'burns.log'
+$LaneStatePath = Join-Path $WgcfRoot 'lane-state.json'
+$LaneStateFreshSec = 8
 $TunnelLockName = 'Local\OCUnlimitedWgcfTunnel'
 $BurnCooldownSec = 600
 $script:TunnelLock = $null
@@ -265,6 +267,21 @@ function Test-WgcfHealthy {
   return [bool]($probe.Ok -and $probe.Family -eq '-6')
 }
 
+# Mirror of the engine's lane gate: the panel publishes the gateway's live
+# request/stream counts to lane-state.json. A proactive WARP -> wgcf restore is
+# otherwise a route flip under in-flight traffic; only proceed when the lane is
+# idle. Unknown/stale state is NOT idle (conservative: keep WARP a bit longer).
+function Test-LaneIdleSupervisor {
+  try {
+    if (-not (Test-Path -LiteralPath $LaneStatePath)) { return $false }
+    $j = Get-Content -LiteralPath $LaneStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $age = [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$j.ts
+    if ($age -lt 0 -or $age -gt [int]$LaneStateFreshSec) { return $false }
+    if (-not [bool]$j.ok) { return $false }
+    return ([int]$j.requests -eq 0 -and [int]$j.streams -eq 0)
+  } catch {}
+  return $false
+}
 function Test-WarpHealthy {
   if (-not (Test-WarpConnected)) { return $false }
   $mode = Get-WarpMode
@@ -399,6 +416,13 @@ function Restore-WgcfPrimary {
       return $false
     }
 
+    # Proactive WARP -> wgcf restore: don't flip the route under in-flight
+    # gateway traffic. If WARP is still healthy and the lane is busy, keep WARP
+    # and try again next tick rather than cutting an open request/stream.
+    if ((Test-WarpConnected) -and (Test-WarpHealthy) -and -not (Test-LaneIdleSupervisor)) {
+      Write-RouteLog 'primary restore deferred: gateway lane is busy (WARP stays up)'
+      return $false
+    }
     Write-RouteLog 'transition: Cloudflare WARP -> WGCF primary'
     if (Test-WarpConnected) {
       if (-not (Invoke-WarpCli @('disconnect')) -or -not (Wait-WarpState $false 20)) {

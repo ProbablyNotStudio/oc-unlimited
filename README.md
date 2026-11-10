@@ -108,7 +108,10 @@ oc2api.cmd support               :: redacted diagnostics zip in support\
 oc2api.cmd doctor-schedule install :: weekly Sunday 03:00 doctor + testall task
 oc2api.cmd queue start           :: Node sidecar on :8082 (4 concurrent, 32 deep)
 oc2api.cmd queue on|off          :: route opencode.jsonc through the queue / back
-oc2api.cmd autoscale             :: grow the wgcf pool if WARP is under pressure
+oc2api.cmd autoscale             :: refill the clean wgcf inventory when it drops to 5
+oc2api.cmd wgcf-inventory        :: same sweep, on demand ([-DryRun] [-Force])
+oc2api.cmd webui-password <pw>   :: store dashboard password for idle-safe rotations
+oc2api.cmd wgcf-list             :: clean inventory count + per-account status
 oc2api.cmd proxies-test          :: validate proxies.txt
 oc2api.cmd logs                  :: tail the log
 oc2api.cmd restart               :: bounce it
@@ -294,6 +297,21 @@ Two things learned the hard way here:
 The GUI button **♻ Fresh WARP Block** runs this and streams the per-cycle
 output.
 
+### Idle-safe rotations
+
+A rotation replaces the route underneath live traffic, so the panel publishes
+the gateway's live request/stream counts to `wgcf-accounts\lane-state.json` on
+every status tick. Before a proactive `wgcf-next` or scheduler rotation (and
+before the route supervisor's WARP -> wgcf restore) the engine waits for that
+lane to be idle, so no in-flight request or open stream is cut; a forced
+`wgcf-fresh` (or one leaving a burned block) drains best-effort and then
+proceeds. With the panel closed there is no lane state, so it falls back to a
+routed-log quiet window - blind, because `request_routed` lines are written at
+completion, so it waits longer. The dashboard stores only an argon2 hash; store
+the plaintext once with `oc2api.cmd webui-password <password>` (written under
+`%LOCALAPPDATA%\oc-unlimited`, never in the repo) and the panel reads it at
+startup.
+
 ### Which model to use now
 
 Both paths work; pick either:
@@ -313,26 +331,71 @@ if you ever want to drop the gateway entirely.
 can change it without editing `config.json` or restarting the gateway. The
 config value (`reasoning.effort`, default `high`) is only the fallback.
 
-`tools\reasoning-bench.ps1` measures the levels on a fixed task set (4 Roblox
-Studio / Luau coding tasks, 4 everyday tasks) with deterministic rubrics:
+`tools\reasoning-bench.ps1` is the quick A/B: it measures the levels on 8 fixed
+tasks (4 Roblox Studio / Luau coding tasks, 4 everyday tasks) with deterministic
+rubrics.
+
+`tools\reasoning-study.ps1` is the deeper study. It uses 12 tasks (6 Roblox, 6
+everyday) tagged `basic` or `planning`, runs each level several times, and
+reports:
+
+- pass rate with a Wilson 95% interval, so you can see whether a difference is
+  real at that sample size
+- p50/p95 latency, mean tokens, mean reasoning tokens, and reasoning tokens as a
+  share of the completion budget next to the provider's documented ratio
+- the coefficient of variation of reasoning tokens: the same prompt can think
+  ten times longer on one run than the next
+- `basic` versus `planning` tiers, per-task rows, and every rubric miss
+- empty answers, split into "spent the whole budget thinking" (`finish_reason:
+  length`) and "emitted a tool call nobody could answer" (`tool_calls`)
+- a modelled effort policy: fixed `low`, fixed `high`, and "start `low`, escalate
+  only after a failed answer", compared on expected pass rate, ms, and tokens
 
 ```bat
 powershell -File tools\reasoning-bench.ps1 -DryRun
 powershell -File tools\reasoning-bench.ps1 -Efforts low,high -Runs 2
 powershell -File tools\reasoning-bench.ps1 -Efforts low,high,medium -Runs 1 -MaxTokens 2600
+
+powershell -File tools\reasoning-study.ps1 -DryRun
+powershell -File tools\reasoning-study.ps1 -Efforts low,medium,high -Runs 2
+powershell -File tools\reasoning-study.ps1 -Efforts none,minimal,low,medium,high,xhigh,max -Only daily-json -Runs 1
+powershell -File tools\reasoning-study.ps1 -System 'Be terse. No planning. Answer with the code only.'
+powershell -File tools\reasoning-study.ps1 -FromJsonl .usage-bench\study-20260101-120000.jsonl
 ```
 
-It writes `.usage-bench\reasoning-<stamp>.jsonl` and a Markdown report with pass
-rate, latency, completion tokens and reasoning tokens. Responses that never
-arrive (quota 429, upstream 502/504, transport) are counted as errors rather
-than wrong answers, and each rubric miss names the pattern that was missing.
+Both write `.usage-bench\reasoning-<stamp>.jsonl` / `.usage-bench\study-<stamp>.jsonl`
+plus a Markdown report. Responses that never arrive (quota 429, upstream
+502/504, transport) are counted as errors rather than wrong answers; a 200 with
+no visible text is counted as a failed answer, because retrying the same cap
+would only truncate again. `-FromJsonl` re-renders a report from an existing
+result file without sending a single request, which is how the numbers below
+were recomputed.
 
-Measured on this host with `deepseek-v4.1-flash-free` at the same token budget,
-`low` and `high` scored identically on correctness (8/8 each at a 2600-token
-cap), but `high` was ~30% slower and used about twice the tokens. At a tight
-cap (900-1200 tokens) `high` lost points only because its reasoning tokens
-counted against `max_tokens` and truncated the answer. Use `low` for routine
-edits and tool-heavy loops, `high` when a task needs real planning.
+Measured on this host with `deepseek-v4.1-flash-free`:
+
+- At a 2600-token cap, `low` and `high` scored identically on the 8-task A/B
+  (8/8 each), but `high` was ~30% slower and used roughly twice the tokens.
+- In the 12-task study (2 runs each, 72 requests) the pass rates were `low`
+  79.2%, `medium` 87.5%, `high` 79.2%, all with overlapping intervals: on a
+  free tier with this much run-to-run noise, effort is not a reliable accuracy
+  lever. `basic` tasks passed 94-100% at every level; the whole spread sat in
+  `planning` tasks (37.5% at `low`, 75% at `medium`, 50% at `high`).
+- The provider's documented ratio (`low` 20%, `medium` 50%, `high` 80% of the
+  output budget on reasoning) is compressed in practice: measured shares were
+  63%, 66%, and 76%. Even `low` spends most of its tokens thinking.
+- Reasoning tokens are volatile: coefficient of variation 181% at `low`, 144%
+  at `medium`, 135% at `high`. One prompt that answers in 2 s can take 30 s.
+- Because reasoning tokens are billed inside `max_tokens`, a tight cap hurts the
+  higher levels first: `high` lost points at 900-1200 tokens purely to
+  truncation, and one task (`rbx-tokenbucket`, a multi-constraint purchase-flow
+  design) burned the entire 2600-token cap on reasoning at every level and
+  returned nothing.
+- Escalating on failure beat both fixed levels in the model: 95.7% expected pass
+  for ~7% more time than fixed `high` and ~24% more than fixed `low`.
+
+Practical default: `low` for routine edits and tool-heavy loops, `medium` when a
+task needs design decisions, `high` only when a first answer actually failed.
+If a level keeps coming back empty, raise `max_tokens` before raising effort.
 
 ## GUI controls
 
@@ -423,6 +486,7 @@ no re-registration needed.
 ```
 oc2api.cmd wgcf-download        :: download wgcf.exe (v2.3.1)
 oc2api.cmd wgcf-register 8      :: register 8 WARP accounts via wgcf
+oc2api.cmd wgcf-inventory       :: keep the stored clean set at 5 (refill at 4)
 oc2api.cmd wgcf-list            :: list registered accounts
 oc2api.cmd wgcf-fresh           :: rotate through wgcf accounts until clean
 oc2api.cmd fresh                :: tries wgcf first, falls back to warp-cli
@@ -442,6 +506,71 @@ Notes:
   directly. Activation uses `warp-cli connect` (must be installed).
 - If you install the WireGuard Windows client, you can manually import
   `wgcf-profile.conf` for standalone tunnel use.
+
+### Clean inventory (5 stored, refill at 4)
+
+The pool is managed as a set of **clean** accounts, not as a directory count:
+
+- an account whose probe comes back unreachable is deleted in that same sweep
+  (the probe already retried it on several peer ports first), as is one that
+  answers `429`;
+- an account that answers cleanly is kept — that is what rotation reuses;
+- untested and stale accounts are scanned before anything new is registered;
+- the panel re-verifies the next `8` stored clean accounts every `3` minutes
+  (read-only userspace probes), so a small fresh buffer stays ready without
+  scanning the whole pool;
+- when the clean set drops to the low-water mark (`4`), the pool registers
+  replacements until it is back at the target (`5`, ceiling `50`).
+
+Account *creation* has no ceiling — only the stored clean set does — so a thin
+pool refills instead of refusing to grow. `wgcf-inventory [target] [low-water]`
+runs a sweep by hand (`-DryRun` only plans it, `-Force` ignores the low-water
+trigger); the panel scheduler does the same about every 10 minutes, and two
+sweeps never run at once. When fresh-clean is already at the low-water mark the
+scheduler shortens that cadence to about 2 minutes, so a verified window that
+suddenly goes dark is refilled without a manual pick.
+
+An all-unreachable sweep is ambiguous — the blocks may be dead, or the probe
+path may be down. The sweep disambiguates with a control probe of one trusted,
+non-active account (a pinned keep account, else the freshest stored-clean account
+it did not test) through the same wireproxy path: a clean control means the batch
+is genuinely dead and those accounts are reaped and replaced, while an
+unreachable control keeps the pool. If no control account is left, three
+consecutive all-unreachable sweeps over the same names is taken as proof the
+blocks died, so a real outage still recovers and a transient one never wipes the
+pool.
+
+**Exhaustion refill.** Deleting an account also books a replacement. A
+confirmed `429` (quota burn) books **+2** so the pool nets a buffer, while an
+unreachable or activation-dead block books **+1** (a straight replacement).
+The debt is persisted in `wgcf-accounts\refill-debt.json` and settled at the
+end of a rotation pass once a clean block is active, or by the next
+`wgcf-inventory`/autoscale sweep - so a crash between delete and refill cannot
+lose the obligation. Growth still stops at the ceiling (`50`), and a forced
+`wgcf-use` pick pauses refill until it has the wire.
+
+**The picker stays usable while a sweep runs.** Choosing an account (`wgcf-use`
+with an id, or with no argument to take the freshest verified-clean block that
+is not already active; auto-selection stays within the `5` freshest verified
+blocks even when older 200s are still inside the freshness window) writes `wgcf-accounts\use-requested`, which every long runner
+checks between steps: a rotation, a donor registration batch, a probe wave and
+the refill loop all stop at their next checkpoint and hand the wire over instead
+of making you wait for the whole sweep. The marker stays alive for a short grace
+window after a successful pick, so a sweep that was mid-wave cannot restore its
+own account over yours; if the pick fails it is cleared and the previous egress
+is restored. In the panel, `wgcf-use`/`wgcf-next`/`wgcf-resume` are queued ahead
+of other commands for the same reason.
+
+**One writer, and it is visible.** Only tunnel-installing work (`fresh`,
+`wgcf-register`, `wgcf-fresh`, `wgcf-use`, `wgcf-resume`, `wgcf-cleanup`,
+`autoscale`) takes the tunnel lock; the userspace probe wave does not, so it
+never queues behind a live tunnel. The lock is reentrant, so growth reached from
+inside a rotation (`rotation -> autoscale -> inventory -> register`) reuses the
+same handle instead of leaking one. While another process owns the wire,
+`wgcf-list` prints `tunnel lock: held by <label> for NmSs` (amber past 5 min, red
+past 8), and a long wait prints `waiting for the wgcf tunnel lock (<label>) - Ns`
+every few seconds instead of looking frozen. A stale owner file from a crashed
+run is ignored whenever the lock is actually free.
 
 ## Notes
 

@@ -88,6 +88,21 @@ $script:SessionDb= Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db
 $script:ApiUrl    = 'http://127.0.0.1:8080'
 $script:LogPath   = Join-Path $script:Root 'oc2api.log'
 $script:WgcfStateFile = Join-Path $script:Root 'wgcf-accounts\state.json'
+$script:LaneStateFile = Join-Path $script:Root 'wgcf-accounts\lane-state.json'
+$script:PanelStateFile = Join-Path $script:Root 'wgcf-accounts\panel-state.json'
+$script:WgcfIdleStreak = 0
+# If the dashboard password is not in the environment, pick it up from the local
+# secret file (LOCALAPPDATA, outside OneDrive) so the panel can read the gateway's
+# live request/stream counts. The password is never stored in config or the repo.
+try {
+  if (-not $env:OC_UNLIMITED_WEBUI_PASSWORD) {
+    $wf = Join-Path $env:LOCALAPPDATA 'oc-unlimited\webui-password'
+    if (Test-Path -LiteralPath $wf) {
+      $pw = [IO.File]::ReadAllText($wf).Trim()
+      if ($pw -and -not $env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD = $pw }
+    }
+  }
+} catch {}
 # True while a startup restore of the last known wgcf account is running; the
 # gateway and the route supervisor wait for it so the tunnel is up first.
 $script:ResumeWgcfPending = $false
@@ -260,8 +275,15 @@ Refresh-ApiKey
 # ---------------------------------------------------------------- state
 $script:LastFolder = $script:Root
 $script:MarkedSessions = @()
+# Session picker machine state: idle -> loading -> ready|error. Published to
+# panel-state.json so `oc2api.ps1 state` can tell "picker failed" (no python /
+# DB unreadable) apart from "picker simply has no sessions".
+$script:PickerState = 'idle'
+$script:PickerDetail = ''
 $script:WatchdogOn = $false
 $script:AutoScaleOn = $true
+# Auto-Rotate: the single toggle over automatic wgcf scheduler rotation.
+# Auto-Scale/refill stays independent.
 $script:WgcfSchedOn = $false
 $script:WgcfSchedLastEval = [int64]0
 $script:WgcfSchedLastRotate = [int64]0
@@ -281,17 +303,23 @@ $script:WgcfMinRotateGapSec = 120
 $script:WgcfReactiveGapSec = 20
 $script:WgcfQuietSec = 8
 $script:AutoScaleLastRun = 0
+# A thin clean set must be refilled promptly: the ordinary autoscale cadence is
+# 10 min, but when clean drops to the low-water mark (or below) a rescan just
+# proved blocks are dying, so the scheduler is allowed to recover at this shorter
+# interval instead of leaving the direct lane without a fresh block for 10 min.
+$script:AutoScaleRefillGapSec = 120
 # Audit inventory: keep this many fresh-clean accounts ready for rotation. A 200
 # older than the freshness window is stale, not dead, so it does not count.
-$script:WgcfCleanTarget = 10
+$script:WgcfCleanTarget = 5
+$script:WgcfCleanLowWater = 4
 $script:WgcfCleanFreshSec = 900
 $script:WgcfKeepAccounts = @('account_175', 'account_168')
 $script:WgcfAuditLastRun = [DateTimeOffset]::Now.ToUnixTimeSeconds()
 # Periodic re-verification of accounts already stored as clean. Userspace probes
 # (wireproxy) never touch the live tunnel, so this can refresh the inventory on
 # a fixed cadence and retire a /64 that has since turned 429 or gone dark.
-$script:WgcfRescanIntervalSec = 600
-$script:WgcfRescanBatch = 6
+$script:WgcfRescanIntervalSec = 180
+$script:WgcfRescanBatch = 8
 $script:WgcfRescanLastRun = [DateTimeOffset]::Now.ToUnixTimeSeconds()
 $script:WatchdogMisses = 0
 $script:WatchdogWasUp = $false
@@ -318,6 +346,25 @@ $script:FreeUsageLedgerFile = Join-Path $script:Root 'free-usage-resume.json'
 $script:FreeUsageBusy = $false
 $script:FreeUsageBusySession = ''
 $script:FreeUsageRotateLastAt = [int64]0
+# Free-usage rotation retries back off when a run does not land a clean block.
+# Without this a dead probe path re-runs a full serial scan every gap (~35s),
+# which is the "wait for the whole wgcf process" stall. Reset on a real advance.
+$script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
+$script:FreeUsageRotateBackoffMaxSec = 300
+$script:FreeUsageRotateEpoch = [int64]-1
+$script:FreeUsageResumePreemptLastAt = [int64]0
+# Egress recovery gate: after a free-limit/429 the direct lane is dead until a
+# rotation lands a new /64. Background sweeps (rescan/audit/parallel) and a
+# second rotation would only compete for the tunnel lock and burn the dead
+# block, so they are held until the lane provably moved. The gateway, the
+# recovery rotation, and every user action stay live - a gate that could trap
+# the panel would be worse than the storm it prevents. In-memory only: a panel
+# restart forgets it, so nothing can stay stuck.
+$script:EgressRecoveryOn = $true
+$script:EgressRecoveryMaxSec = 300
+$script:EgressRecoveryProbeGapSec = 15
+$script:EgressRecoveryLogGapSec = 60
+$script:EgressRecovery = $null
 $script:FreeUsageResumeProc = $null
 $script:FreeUsageResumeTask = $null
 $script:FreeUsageResumeWrapper = $null
@@ -536,6 +583,7 @@ if ($hasBootTask) {
 # button restores it. Closing (X) hides to the tray so the gateway keeps
 # running; the tray icon brings the panel back.
 $script:ReallyExit = $false
+$script:Relaunching = $false
 $script:Restoring = $false
 
 # closing the window hides to tray; use the tray Exit item to actually quit
@@ -911,6 +959,23 @@ foreach ($pair in @(
   }
   $x += ($pair.W + 8)
 }
+# Rotation controls: Auto-Rotate is the single master switch over the wgcf
+# scheduler (Auto-Scale/refill stays separate); Force Rotate preempts any
+# in-flight command and rotates the direct lane now.
+$bAutoRotate = New-Btn 'Auto-Rotate' 630 510 140 32
+Set-ToggleStyle $bAutoRotate 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
+$bAutoRotate.Add_Click({
+  $script:WgcfSchedOn = -not $script:WgcfSchedOn
+  Set-ToggleStyle $bAutoRotate 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
+  Save-FolderState
+  if ($script:WgcfSchedOn) {
+    $script:WgcfSchedLastEval = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:WgcfSchedLastRotate = $script:WgcfSchedLastEval
+    Log 'auto-rotate started (rotate at 170k tokens / 25 min, idle-only)'
+  } else { Log 'auto-rotate stopped' }
+})
+$bForceRotate = New-Btn 'Force Rotate' 778 510 140 32 $C.Green
+$bForceRotate.Add_Click({ Invoke-ForceRotate })
 # Build the account picker rows: name + last known status. Mirrors the scoring
 # in oc2api.ps1 Wgcf-List (burn cool-down 10m, quarantine 3 consecutive ACT/ERR
 # within 6h). The running panel cannot call into oc2api.ps1 synchronously, so the
@@ -1034,6 +1099,24 @@ function Get-WgcfAccountRows {
     $rows += [pscustomobject]@{ Name = $n; Status = ($notes -join ', '); Tested = $tested }
   }
   return $rows
+}
+
+# Split picker rows into the accounts a "Delete all" should remove: everything
+# whose last status is not clean, minus the account currently on the wire.
+# Pure so the panel handler stays thin and this is directly testable.
+function Get-WgcfNonCleanTargets {
+  param([object[]]$Rows = @(), [string]$Active = '')
+  $targets = New-Object System.Collections.ArrayList
+  $kept = 0
+  foreach ($row in @($Rows)) {
+    if ($null -eq $row) { continue }
+    $n = [string]$row.Name
+    if (-not $n) { continue }
+    if ($Active -and $n -eq $Active) { continue }
+    if ([string]$row.Status -match 'clean') { $kept++; continue }
+    [void]$targets.Add($n)
+  }
+  [pscustomobject]@{ Targets = @($targets); KeptClean = $kept }
 }
 
 $bWgcfUse = New-Btn 'wgcf Use' 740 554 160 32
@@ -1301,6 +1384,37 @@ $bWgcfUse.Add_Click({
     & $applyFilter $tbFilter.Text
   }.GetNewClosure()
 
+  # Bulk cleanup: permanently delete every account whose last status is not
+  # clean, keeping the verified-clean blocks and the account currently on the
+  # wire (which wgcf-delete refuses anyway). Same manual path as Delete
+  # selected, so pin/last-two guards are bypassed for exactly these names.
+  $doDeleteAll = {
+    try { $allRows = @(Get-WgcfAccountRows) } catch { $allRows = @() }
+    if ($allRows.Count -eq 0) {
+      [void][Windows.Forms.MessageBox]::Show('No accounts to clean up.', 'Delete all non-clean', 'OK', 'Information')
+      return
+    }
+    $active = [string]$pickerState.Active
+    $sel = Get-WgcfNonCleanTargets -Rows $allRows -Active $active
+    $targets = @($sel.Targets)
+    $keptClean = [int]$sel.KeptClean
+    if ($targets.Count -eq 0) {
+      [void][Windows.Forms.MessageBox]::Show('Every account is clean (or currently on the wire); nothing to delete.', 'Delete all non-clean', 'OK', 'Information')
+      return
+    }
+    $preview = if ($targets.Count -le 12) { $targets -join ', ' } else {
+      (($targets | Select-Object -First 12) -join ', ') + (' ... +{0} more' -f ($targets.Count - 12))
+    }
+    $keepNote = 'Keeping {0} clean account(s){1}.' -f $keptClean, $(if ($active) { ' and the account on the wire (' + $active + ')' } else { '' })
+    $msg = ('Permanently delete {0} account(s) that are not clean? This removes their keys and cannot be undone.' + "`r`n`r`n" + '{1}' + "`r`n`r`n" + '{2}') -f $targets.Count, $preview, $keepNote
+    $r = [Windows.Forms.MessageBox]::Show($msg, 'Delete all non-clean', 'YesNo', 'Warning')
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $cmdArgs = @('wgcf-delete') + $targets
+    Run-Mgr $cmdArgs ('delete non-clean wgcf account(s) ' + $targets.Count)
+    & $refreshRows
+    & $applyFilter $tbFilter.Text
+  }.GetNewClosure()
+
   # Live status polling: every 4s until the dialog closes. This is what turns
   # the selected row green/burned/COOLING after wgcf-use finishes writing
   # state.json and the burn/attempt logs.
@@ -1316,7 +1430,7 @@ $bWgcfUse.Add_Click({
   $lblLegend.ForeColor = $C.Dim; $lblLegend.BackColor = $C.Bg; $dlg.Controls.Add($lblLegend)
 
   $bRefresh = New-Object Windows.Forms.Button
-  $bRefresh.Text = 'Refresh status'; $bRefresh.Size = New-Object Drawing.Size(120, 32)
+  $bRefresh.Text = 'Refresh status'; $bRefresh.Size = New-Object Drawing.Size(104, 32)
   $bRefresh.Location = New-Object Drawing.Point(16, 462)
   $bRefresh.FlatStyle = 'Flat'; $bRefresh.BackColor = $C.Card2; $bRefresh.ForeColor = $C.Text
   $bRefresh.FlatAppearance.BorderColor = $C.Border2; $bRefresh.Cursor = 'Hand'; $bRefresh.UseVisualStyleBackColor = $false
@@ -1336,24 +1450,32 @@ $bWgcfUse.Add_Click({
   $dlg.Controls.Add($bRefresh)
 
   $ok = New-Object Windows.Forms.Button
-  $ok.Text = 'Activate account'; $ok.Size = New-Object Drawing.Size(130, 32)
-  $ok.Location = New-Object Drawing.Point(144, 462)
+  $ok.Text = 'Activate account'; $ok.Size = New-Object Drawing.Size(108, 32)
+  $ok.Location = New-Object Drawing.Point(128, 462)
   $ok.FlatStyle = 'Flat'; $ok.BackColor = $C.Blue; $ok.ForeColor = [Drawing.Color]::FromArgb(15,16,20)
   $ok.FlatAppearance.BorderColor = $C.Blue; $ok.Cursor = 'Hand'; $ok.UseVisualStyleBackColor = $false
   $ok.Add_Click({ & $doActivate }.GetNewClosure())
   $dlg.Controls.Add($ok)
 
   $bDelete = New-Object Windows.Forms.Button
-  $bDelete.Text = 'Delete selected'; $bDelete.Size = New-Object Drawing.Size(120, 32)
-  $bDelete.Location = New-Object Drawing.Point(282, 462)
+  $bDelete.Text = 'Delete selected'; $bDelete.Size = New-Object Drawing.Size(108, 32)
+  $bDelete.Location = New-Object Drawing.Point(244, 462)
   $bDelete.FlatStyle = 'Flat'; $bDelete.BackColor = $C.Red; $bDelete.ForeColor = [Drawing.Color]::FromArgb(15,16,20)
   $bDelete.FlatAppearance.BorderColor = $C.Red; $bDelete.Cursor = 'Hand'; $bDelete.UseVisualStyleBackColor = $false
   $bDelete.Add_Click({ & $doDelete }.GetNewClosure())
   $dlg.Controls.Add($bDelete)
 
+  $bDeleteAll = New-Object Windows.Forms.Button
+  $bDeleteAll.Text = 'Delete all'; $bDeleteAll.Size = New-Object Drawing.Size(80, 32)
+  $bDeleteAll.Location = New-Object Drawing.Point(360, 462)
+  $bDeleteAll.FlatStyle = 'Flat'; $bDeleteAll.BackColor = $C.Red; $bDeleteAll.ForeColor = [Drawing.Color]::FromArgb(15,16,20)
+  $bDeleteAll.FlatAppearance.BorderColor = $C.Red; $bDeleteAll.Cursor = 'Hand'; $bDeleteAll.UseVisualStyleBackColor = $false
+  $bDeleteAll.Add_Click({ & $doDeleteAll }.GetNewClosure())
+  $dlg.Controls.Add($bDeleteAll)
+
   $cancel = New-Object Windows.Forms.Button
-  $cancel.Text = 'Close'; $cancel.Size = New-Object Drawing.Size(134, 32)
-  $cancel.Location = New-Object Drawing.Point(410, 462)
+  $cancel.Text = 'Close'; $cancel.Size = New-Object Drawing.Size(96, 32)
+  $cancel.Location = New-Object Drawing.Point(448, 462)
   $cancel.FlatStyle = 'Flat'; $cancel.BackColor = $C.Card2; $cancel.ForeColor = $C.Text
   $cancel.FlatAppearance.BorderColor = $C.Border2; $cancel.Cursor = 'Hand'; $cancel.UseVisualStyleBackColor = $false
   $cancel.DialogResult = 'Cancel'; $dlg.Controls.Add($cancel)
@@ -1378,20 +1500,6 @@ $bWgcfUse.Add_Click({
   [void]$dlg.ShowDialog()
   $dlg.Dispose()
 })
-$bWgcfSched = New-Btn 'wgcf Sched' 582 554 150 32
-Set-ToggleStyle $bWgcfSched 'wgcf Sched' ([bool]$script:WgcfSchedOn)
-$bWgcfSched.Add_Click({
-  $script:WgcfSchedOn = -not $script:WgcfSchedOn
-  Set-ToggleStyle $bWgcfSched 'wgcf Sched' ([bool]$script:WgcfSchedOn)
-  Save-FolderState
-  if ($script:WgcfSchedOn) {
-    $script:WgcfSchedLastEval = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    $script:WgcfSchedLastRotate = $script:WgcfSchedLastEval
-    Log 'wgcf scheduler started (rotate at 170k tokens / 25 min, idle-only)'
-  }
-  else { Log 'wgcf scheduler stopped' }
-})
-
 # second row: diagnostics + toggles
 $bProxyTest = New-Btn 'Test Proxies' 40 592 120 32
 $bProxyTest.Add_Click({ Run-Mgr @('proxies-test') 'test proxies' })
@@ -1614,17 +1722,28 @@ function Log([string]$m) {
 # then starts a fresh instance. The gateway and queue proxy are untouched, and
 # the single-instance mutex is released on exit so the new panel takes over.
 function Restart-App {
+  # A double-click must not spawn two helpers racing to start two panels.
+  if ($script:Relaunching -or $script:ReallyExit) { Log 'relaunch already in progress'; return }
   try {
     $selfPath = $PSCommandPath
-    if (-not $selfPath) { Log 'relaunch: script path is unknown'; return }
+    if (-not $selfPath) { $selfPath = $MyInvocation.MyCommand.Path }
+    if (-not $selfPath) { $selfPath = Join-Path $script:Root 'oc-unlimited-gui.ps1' }
+    if (-not $selfPath -or -not (Test-Path -LiteralPath $selfPath)) { Log 'relaunch: script path is unknown'; return }
     $safePath = $selfPath -replace "'", "''"
     $helper = @'
 $parent = __PID__
 $script = '__SCRIPT__'
-for ($i = 0; $i -lt 120; $i++) {
-  if (-not (Get-Process -Id $parent -ErrorAction SilentlyContinue)) { break }
+# Wait for this panel to release the single-instance mutex before starting the
+# replacement. If it never exits, do NOT start a doomed second instance that
+# would hit the mutex and vanish - leave the running panel alone.
+$waits = 240
+if ($env:OC_UNLIMITED_RELAUNCH_WAITS) { try { $waits = [int]$env:OC_UNLIMITED_RELAUNCH_WAITS } catch { $waits = 240 } }
+$gone = $false
+for ($i = 0; $i -lt $waits; $i++) {
+  if (-not (Get-Process -Id $parent -ErrorAction SilentlyContinue)) { $gone = $true; break }
   Start-Sleep -Milliseconds 250
 }
+if (-not $gone) { exit 0 }
 Start-Sleep -Milliseconds 500
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = 'powershell.exe'
@@ -1640,12 +1759,14 @@ try {
 '@
     $helper = $helper.Replace('__PID__', [string]$PID).Replace('__SCRIPT__', $safePath)
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($helper))
+    $script:Relaunching = $true
     Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -WindowStyle Hidden | Out-Null
     Log 'relaunching the panel elevated (gateway stays up)...'
     $script:ReallyExit = $true
     $notifyIcon.Visible = $false
     $form.Close()
   } catch {
+    $script:Relaunching = $false
     Log ('relaunch failed: ' + $_.Exception.Message)
   }
 }
@@ -2281,7 +2402,12 @@ function Enable-Buttons {
 }
 
 function Run-Mgr {
-  param([string[]]$CmdArgs, [string]$Label)
+  param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
+  $cmd = if ($CmdArgs.Count -gt 0) { ([string]$CmdArgs[0]).ToLower() } else { '' }
+  # The egress recovery gate holds only scheduled work. A user click never
+  # passes -Background, so it always runs; a held command must return before the
+  # queue block, or it would queue and bypass the gate on drain.
+  if ($Background -and -not (Test-EgressRecoveryAllows -Cmd $cmd -Owner $Owner)) { return }
   if ($script:Pending) {
     if (-not $script:MgrQueue) { $script:MgrQueue = New-Object System.Collections.ArrayList }
     # Do not silently swallow the click: queue one copy per distinct command and
@@ -2291,8 +2417,20 @@ function Run-Mgr {
     $dup = $false
     foreach ($q in $script:MgrQueue) { if ($q.Sig -eq $sig) { $dup = $true; break } }
     if (-not $dup -and $script:MgrQueue.Count -lt $script:MgrQueueMax) {
-      [void]$script:MgrQueue.Add([pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig })
-      Log ('queued: {0} (runs when the current command finishes)' -f $Label)
+      # An account pick is the interactive path: it must not sit behind a long
+      # rotation/refill in FIFO order. The engine now makes the running sweep
+      # yield as soon as it sees the pick, so run these first once it exits.
+      $prio = ($CmdArgs.Count -gt 0 -and (@('wgcf-use', 'wgcf-next', 'wgcf-resume') -contains ([string]$CmdArgs[0]).ToLower()))
+      $entry = [pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig; Priority = $prio; Background = [bool]$Background; Owner = $Owner }
+      if ($prio) {
+        $at = 0
+        while ($at -lt $script:MgrQueue.Count -and $script:MgrQueue[$at].Priority) { $at++ }
+        $script:MgrQueue.Insert($at, $entry)
+        Log ('priority: {0} (the running sweep yields, then this runs next)' -f $Label)
+      } else {
+        [void]$script:MgrQueue.Add($entry)
+        Log ('queued: {0} (runs when the current command finishes)' -f $Label)
+      }
     }
     $script:QueuedCount = $script:MgrQueue.Count
     $lblBusy.Text = if ($script:MgrQueue.Count -gt 0) { ('busy - {0} queued' -f $script:MgrQueue.Count) } else { 'busy - wait for current command' }
@@ -2315,7 +2453,7 @@ function Run-Mgr {
       return
     }
     $script:TaskPollAt = [Environment]::TickCount64
-    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false }
+    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd }
   } else {
     # quote the path: Start-Process joins the array without quoting
     $r = Start-HiddenCmd $CmdArgs $out $err
@@ -2324,7 +2462,7 @@ function Run-Mgr {
       Log 'could not start the command (see oc-unlimited-gui.log)'
       return
     }
-    $script:Pending = @{ Proc = $r.Proc; Wrapper = $r.Wrapper; Launcher = $r.Launcher; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false }
+    $script:Pending = @{ Proc = $r.Proc; Wrapper = $r.Wrapper; Launcher = $r.Launcher; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd }
   }
   if ($script:CancelBtn) { Set-CancelActive $true }
   $script:PendingTimer.Start()
@@ -2335,10 +2473,23 @@ function Run-Mgr {
 # Cancel-Pending after the cancel cleanup has been dispatched.
 function Start-NextQueuedMgr {
   if ($script:Pending) { return }
-  if (-not $script:MgrQueue -or $script:MgrQueue.Count -eq 0) { return }
-  $next = $script:MgrQueue[0]
-  $script:MgrQueue.RemoveAt(0)
-  Run-Mgr $next.Args $next.Label
+  while ($script:MgrQueue -and $script:MgrQueue.Count -gt 0) {
+    $next = $script:MgrQueue[0]
+    $script:MgrQueue.RemoveAt(0)
+    $bg = $false; $own = ''
+    if ($next.PSObject.Properties['Background']) { $bg = [bool]$next.Background }
+    if ($next.PSObject.Properties['Owner']) { $own = [string]$next.Owner }
+    # A scheduled command queued before the gate armed must not run when it
+    # drains. Drop it and let the next tick re-evaluate.
+    if ($bg -and -not (Test-EgressRecoveryAllows -Cmd ([string]$next.Args[0]).ToLower() -Owner $own)) { continue }
+    # A free-usage priority rotation (or a manual force rotate) posted the yield
+    # marker to preempt the command that just finished. Clear it before the
+    # rotation starts, or the rotation would honor its own marker at the first
+    # checkpoint and stop before testing a single account.
+    if (($own -eq 'free-usage' -or $own -eq 'force-rotate') -and $next.Args.Count -gt 0 -and ([string]$next.Args[0]).ToLower() -like 'wgcf-*') { Clear-FreeUsageYield }
+    Run-Mgr $next.Args $next.Label -Background:$bg -Owner $own
+    return
+  }
 }
 
 function Emit-PendingLines {
@@ -2513,7 +2664,12 @@ function Maybe-AutoScale {
   if ($script:BootRetryUntil) { return }
   if ($script:Pending -or $script:RcState) { return }
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-  if ($now - $script:AutoScaleLastRun -lt 600) { return }
+  # A pool at or below low water is already in trouble: recover on the short gap
+  # so a dead verified window is refilled within a couple of minutes. Otherwise
+  # keep the ordinary 10-min cadence.
+  $dueNow = ((Get-WgcfCleanCount) -le $script:WgcfCleanLowWater)
+  $gap = if ($dueNow) { [int]$script:AutoScaleRefillGapSec } else { 600 }
+  if ($now - $script:AutoScaleLastRun -lt $gap) { return }
   # Growth/rotation takes the tunnel lock and can flip the direct egress, which
   # drops any in-flight request. Only run it while the gateway is idle; retry on
   # a later tick (don't consume the 10-min window while busy).
@@ -2524,7 +2680,7 @@ function Maybe-AutoScale {
   }
   if (-not $idle) { return }
   $script:AutoScaleLastRun = $now
-  Run-Mgr @('autoscale') 'autoscale wgcf pool'
+  Run-Mgr @('autoscale') 'autoscale wgcf pool' -Background -Owner 'sched'
 }
 
 # Fresh-clean inventory: accounts whose latest attempt is a 200 inside the
@@ -2590,7 +2746,7 @@ function Maybe-WgcfAudit {
   if ($clean -ge $script:WgcfCleanTarget) { return }
   $batch = [Math]::Min(6, [Math]::Max(1, $script:WgcfCleanTarget - $clean))
   $script:WgcfAuditLastRun = $now
-  Run-Mgr @('wgcf-audit', [string]$batch) ("audit wgcf pool ({0} clean, target {1})" -f $clean, $script:WgcfCleanTarget)
+  Run-Mgr @('wgcf-audit', [string]$batch) ("audit wgcf pool ({0} clean, target {1})" -f $clean, $script:WgcfCleanTarget) -Background -Owner 'sched'
 }
 
 # Periodic re-verification of the stored clean inventory. Userspace probes are
@@ -2608,7 +2764,7 @@ function Maybe-WgcfRescan {
   $clean = Get-WgcfCleanCount
   if ($clean -le 0) { return }
   $script:WgcfRescanLastRun = $now
-  Run-Mgr @('wgcf-rescan', [string]$script:WgcfRescanBatch) ("rescan clean inventory ({0} stored)" -f $clean)
+  Run-Mgr @('wgcf-rescan', [string]$script:WgcfRescanBatch) ("rescan clean inventory ({0} stored)" -f $clean) -Background -Owner 'sched'
 }
 
 # Proactive wgcf rotation. It rotates only the direct opencode/<model> lane
@@ -2748,11 +2904,97 @@ function Get-WgcfMonitorMetrics {
 function Get-WgcfMonitorIdle {
   $m = Get-WgcfMonitorMetrics
   if ($null -eq $m) { return $null }
-  return ([int]$m.active_requests -eq 0)
+  return ([int]$m.active_requests -eq 0 -and [int]$m.active_streams -eq 0)
+}
+
+# Publish the live lane state for the engine's rotation drain. Written every
+# status tick (3s): the engine reads it right before it tears down a healthy
+# tunnel. ok=false means the panel could not read the monitor (auth/blind), so
+# the engine stays conservative instead of believing the lane is idle.
+function Write-LaneState {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $m = Get-WgcfMonitorMetrics
+  $obj = if ($null -eq $m) {
+    [pscustomobject]@{ ts = $now; ok = $false; requests = -1; streams = -1 }
+  } else {
+    [pscustomobject]@{ ts = $now; ok = $true; requests = [int]$m.active_requests; streams = [int]$m.active_streams }
+  }
+  try {
+    $dir = Split-Path -Parent $script:LaneStateFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$script:LaneStateFile.tmp"
+    ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding ASCII -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $script:LaneStateFile -Force -ErrorAction Stop
+  } catch {}
+}
+
+# Publish the live panel-owned state machines (pending pipeline, egress recovery,
+# free-usage, restart+continue, scheduler, window) to a file the CLI and agents
+# read. This is the counterpart to Write-LaneState: it names the states the panel
+# already tracks in memory so `oc2api.ps1 state --json` can see them while the
+# panel is hidden to the tray.
+function Write-PanelState {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $pending = [pscustomobject]@{ state = 'idle'; label = ''; cmd = ''; owner = '' }
+  if ($script:Pending) {
+    $bg = [bool]$script:Pending.Background
+    $pending.state = if ($bg) { 'running-background' } else { 'running-user' }
+    $pending.label = [string]$script:Pending.Label
+    $pending.cmd = [string]$script:Pending.Cmd
+    $pending.owner = [string]$script:Pending.Owner
+  }
+  $egress = [pscustomobject]@{ state = 'inactive'; owner = ''; detail = '' }
+  if ($script:EgressRecovery) {
+    $g = $script:EgressRecovery
+    $age = [int64]($now - [int64]$g.armedAt)
+    # 'holding' is the real state whenever a command owns the panel: the gate is
+    # armed but deliberately not letting background work run yet. 'armed' means
+    # it is free to release on the next clean-egress proof.
+    $held = [bool]($script:Pending -or ($script:MgrQueue -and $script:MgrQueue.Count -gt 0))
+    $egress.state = if ($held) { 'holding' } else { 'armed' }
+    $egress.owner = [string]$g.owner
+    $egress.detail = ("holding {0}s, owner {1}" -f $age, $g.owner)
+  }
+  $freeState = if (-not $script:FreeUsageResumeOn) { 'off' } elseif ($script:FreeUsageBusy) { 'busy' } else { 'idle' }
+  $free = [pscustomobject]@{ state = $freeState; detail = $(if ($script:FreeUsageBusySession) { [string]$script:FreeUsageBusySession } else { '' }) }
+  $schedState = if (-not $script:WgcfSchedOn) { 'off' }
+    elseif ($script:Pending -and ([string]$script:Pending.Cmd) -match '^(wgcf-next|wgcf-fresh|autoscale|wgcf-register|wgcf-inventory)$') { 'rotating' }
+    else { 'idle' }
+  $sched = [pscustomobject]@{ state = $schedState; detail = ''; autoRotate = [bool]$script:WgcfSchedOn }
+  $win = if ($script:Restoring) { 'restoring' }
+    elseif (-not $form.Visible) { if ($notifyIcon.Visible) { 'tray' } else { 'hidden' } }
+    elseif ($form.WindowState -eq 'Minimized') { 'minimized' }
+    else { 'visible' }
+  $rc = if ($script:RcState) { [string]$script:RcState } else { 'idle' }
+  $picker = [pscustomobject]@{
+    state  = $(if ($script:PickerState) { [string]$script:PickerState } else { 'idle' })
+    detail = $(if ($script:PickerDetail) { [string]$script:PickerDetail } else { '' })
+  }
+  $obj = [pscustomobject]@{
+    ts              = $now
+    pid             = $PID
+    pending         = $pending
+    egressRecovery  = $egress
+    freeUsage       = $free
+    scheduler       = $sched
+    restartContinue = $rc
+    window          = $win
+    sessionPicker   = $picker
+  }
+  try {
+    $dir = Split-Path -Parent $script:PanelStateFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$script:PanelStateFile.tmp"
+    ($obj | ConvertTo-Json -Compress -Depth 4) | Set-Content -LiteralPath $tmp -Encoding ASCII -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $script:PanelStateFile -Force -ErrorAction Stop
+  } catch {}
 }
 
 function Maybe-WgcfSched {
   if (-not $script:WgcfSchedOn) { return }
+  # The gate's owner is the single recovery actor. A second scheduler rotation
+  # would just queue behind it and burn the dead block again.
+  if (Test-EgressRecoveryActive) { return }
   if ($script:Pending -or $script:RcState) { return }
   if ($script:ResumeWgcfPending) { return }
   if ($script:BootRetryUntil) { return }
@@ -2804,14 +3046,23 @@ function Maybe-WgcfSched {
     if (-not $idle) { return }
   } else {
     $idle = Get-WgcfMonitorIdle
-    if ($null -eq $idle) { $idle = (($now - $u.lastAt) -gt $script:WgcfQuietSec) }
-    if (-not $idle) { return }
+    if ($null -eq $idle) {
+      # Monitor blind: be conservative for a proactive flip - require a longer
+      # routed-log quiet window, since request_routed lines are written at
+      # completion and cannot prove a stream is closed.
+      $idle = (($now - $u.lastAt) -gt [Math]::Max([int]$script:WgcfQuietSec, 15))
+    }
+    if ($idle) { $script:WgcfIdleStreak++ } else { $script:WgcfIdleStreak = 0 }
+    # Require two consecutive idle evaluations so a lull between requests does
+    # not count as idle.
+    if ($script:WgcfIdleStreak -lt 2) { return }
   }
 
   $script:WgcfSchedLastRotate = $now
   $m = Get-SelectedModel
+  if (-not (Enter-EgressRecovery -Owner 'sched')) { return }
   Log ('scheduler: wgcf-next ({0}) - rotating for {1}' -f $why, $m)
-  Run-Mgr @('wgcf-next', $m) ('scheduler: wgcf-next ({0})' -f $why)
+  Run-Mgr @('wgcf-next', $m) ('scheduler: wgcf-next ({0})' -f $why) -Background -Owner 'sched'
 }
 
 # ---------------------------------------------------------------- free-usage resume
@@ -3052,7 +3303,7 @@ except Exception as e:
 # after the failure. All OS reads are overridable so a harness can simulate a
 # world without flipping the real tunnel.
 function Test-CleanAgentEgress {
-  param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [hashtable]$Override = @{})
+  param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle, [hashtable]$Override = @{})
   function O([string]$k, [scriptblock]$calc) {
     if ($Override -and $Override.ContainsKey($k)) { return $Override[$k] }
     return (& $calc)
@@ -3090,20 +3341,199 @@ function Test-CleanAgentEgress {
     try { return (((& $warpExe --accept-tos status 2>&1) | Out-String) -match 'Status update:\s*Connected') } catch { return $false }
   }
   if ($warpConnected) { return $false }
-  $idle = O 'Idle' {
-    $m = Get-WgcfMonitorIdle
-    if ($null -ne $m) { return [bool]$m }
-    $epoch = Get-WgcfRotationEpoch
-    $u = Get-WgcfUsageSince $epoch
-    return [bool](($([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$u.lastAt) -gt $script:WgcfQuietSec)
+  if (-not $IgnoreIdle) {
+    $idle = O 'Idle' {
+      $m = Get-WgcfMonitorIdle
+      if ($null -ne $m) { return [bool]$m }
+      $epoch = Get-WgcfRotationEpoch
+      $u = Get-WgcfUsageSince $epoch
+      return [bool](($([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$u.lastAt) -gt $script:WgcfQuietSec)
+    }
+    if (-not $idle) { return $false }
   }
-  if (-not $idle) { return $false }
   if (-not $SkipFreshness) {
     if ($ErrorTsMs -le 0) { return $false }
     $errSec = [int64][Math]::Floor($ErrorTsMs / 1000)
     if ($updated -le $errSec) { return $false }
   }
   return $true
+}
+
+# ---------------------------------------------------------------- egress recovery gate
+# One in-memory recovery session. Entered the moment a rotation is requested for
+# a dead/free-limited lane; released only when a later activation is on the wire
+# and the /64 actually moved (or after a hard timeout, or when the gateway goes
+# down and the watchdog must take over).
+
+function Read-WgcfStateSummary {
+  try {
+    if (-not (Test-Path -LiteralPath $script:WgcfStateFile)) { return @{ active = ''; method = ''; updated = [int64]0 } }
+    $st = Get-Content -LiteralPath $script:WgcfStateFile -Raw | ConvertFrom-Json
+    return @{ active = [string]$st.active; method = [string]$st.method; updated = [int64]$st.updated }
+  } catch { return @{ active = ''; method = ''; updated = [int64]0 } }
+}
+
+# Current egress /64 via the Cloudflare trace. WireGuard owns the route, so the
+# trace is direct; keep it short and proxy-free since it runs on the UI timer.
+function Get-GuiEgressPrefix {
+  try {
+    $trace = & curl.exe -s --max-time 2 --noproxy '*' 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null
+    $ip = ((@($trace) | Where-Object { $_ -match '^ip=' }) -replace '^ip=','') -join ''
+    if ($ip -notmatch ':') { return '' }
+    $parts = $ip -split ':'
+    if ($parts.Count -ge 4) { return (($parts[0..3] -join ':') + '::/64') }
+    return ''
+  } catch { return '' }
+}
+
+# A fresh clean probe recorded after the error is the fallback proof when the
+# state write races the activation (epoch did not advance but the block did).
+function Test-WgcfCleanSince([int64]$SinceMs) {
+  try {
+    $p = Join-Path $script:Root 'wgcf-accounts\attempts.log'
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    $since = [int64][Math]::Floor($SinceMs / 1000)
+    foreach ($line in Get-Content -LiteralPath $p -ErrorAction SilentlyContinue) {
+      $f = $line -split "`t"
+      if ($f.Count -ge 3) {
+        $ts = [int64]0
+        if ([int64]::TryParse($f[0], [ref]$ts) -and $ts -gt $since -and $f[2] -eq '200') { return $true }
+      }
+    }
+  } catch {}
+  return $false
+}
+
+function Test-EgressRecoveryActive { return [bool]$script:EgressRecovery }
+
+# Idempotent: returns true when this caller owns (or the gate is disabled, so
+# recovery rotations still run with the feature off) and false when another
+# actor already owns the recovery. The first enterer captures the bad lane.
+function Enter-EgressRecovery {
+  param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0, [switch]$Preempt)
+  if (-not $script:EgressRecoveryOn) { return $true }
+  if ($script:EgressRecovery) {
+    if ($script:EgressRecovery.owner -eq $Owner) { return $true }
+    if (-not $Preempt) { return $false }
+    # A fresh 429 outranks proactive work: take the gate from the scheduler but
+    # keep the original arm time and deadline so the hold stays bounded from
+    # when the incident began, and refresh the bad lane to what is on the wire.
+    $st = Read-WgcfStateSummary
+    $script:EgressRecovery.owner = $Owner
+    $script:EgressRecovery.errorTsMs = [int64]$ErrorTsMs
+    $script:EgressRecovery.badEpoch = [int64]$st.updated
+    $script:EgressRecovery.badAccount = [string]$st.active
+    Log ('egress-recovery: preempted by {0} (priority over in-flight proactive work)' -f $Owner)
+    return $true
+  }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $st = Read-WgcfStateSummary
+  $prefix = [string](Get-GuiEgressPrefix)
+  $script:EgressRecovery = @{
+    owner      = $Owner
+    armedAt    = $now
+    deadline   = $now + [int64]$script:EgressRecoveryMaxSec
+    errorTsMs  = [int64]$ErrorTsMs
+    badEpoch   = [int64]$st.updated
+    badAccount = [string]$st.active
+    badPrefix  = $prefix
+    lastCheck  = [int64]0
+    lastLog    = [int64]0
+    timedOut   = $false
+    aborted    = ''
+  }
+  $shown = if ($prefix) { $prefix } else { 'unknown' }
+  Log ('egress-recovery: armed ({0}, bad {1}, epoch {2}, hold {3}s)' -f $st.active, $shown, $st.updated, $script:EgressRecoveryMaxSec)
+  return $true
+}
+
+function Exit-EgressRecovery {
+  param([string]$Why = 'released')
+  if (-not $script:EgressRecovery) { return }
+  $g = $script:EgressRecovery
+  $elapsed = [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$g.armedAt
+  # Any release opens a clean retry ladder: a timed-out gate must not leave the
+  # free-usage loop on a long backoff, and an aborted one hands control back.
+  $script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
+  $script:FreeUsageRotateEpoch = [int64]-1
+  $how = if ($g.timedOut) { 'timed out' } elseif ($g.aborted) { 'aborted: ' + $g.aborted } else { 'clean' }
+  Log ('egress-recovery: {0} after {1}s ({2})' -f $Why, $elapsed, $how)
+  $script:EgressRecovery = $null
+}
+
+# Held set is explicit so a new command defaults to allowed. autoscale is the
+# one exception: growth is recovery, so a starving pool may refill during the
+# gate; everything above low water waits.
+function Test-EgressRecoveryAllows {
+  param([string]$Cmd = '', [string]$Owner = '')
+  if (-not $script:EgressRecovery) { return $true }
+  $c = ([string]$Cmd).ToLower()
+  switch ($c) {
+    'wgcf-rescan'    { return $false }
+    'wgcf-audit'     { return $false }
+    'wgcf-parallel'  { return $false }
+    'wgcf-inventory' { return $false }
+    'autoscale'      { return ((Get-WgcfCleanCount) -le $script:WgcfCleanLowWater) }
+    'wgcf-next'      { return ([bool]$Owner -and $Owner -eq [string]$script:EgressRecovery.owner) }
+  }
+  return $true
+}
+
+# Called from the status timer before the schedulers so a release tick can also
+# let held work run. Never blocks on the rotation: a pending command defers the
+# proof, and the deadline bounds the whole gate.
+function Advance-EgressRecovery {
+  if (-not $script:EgressRecovery) { return }
+  $g = $script:EgressRecovery
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($now -ge [int64]$g.deadline) {
+    $g.timedOut = $true
+    Exit-EgressRecovery 'timeout'
+    return
+  }
+  $h = Get-Health
+  if (-not ($h -and $h.ok -eq $true)) {
+    # Gateway liveness is the watchdog's job; never hold its recovery.
+    $g.aborted = 'gateway down'
+    Exit-EgressRecovery 'aborted'
+    return
+  }
+  if ($script:Pending -or ($script:MgrQueue -and $script:MgrQueue.Count -gt 0)) {
+    if (($now - [int64]$g.lastLog) -ge $script:EgressRecoveryLogGapSec) {
+      $g.lastLog = $now
+      Log ('egress-recovery: holding background ({0}s)' -f ($now - [int64]$g.armedAt))
+    }
+    return
+  }
+  if (($now - [int64]$g.lastCheck) -lt $script:EgressRecoveryProbeGapSec) { return }
+  $g.lastCheck = $now
+  $st = Read-WgcfStateSummary
+  # A real activation advances the epoch; an unknown baseline (0) only needs a
+  # non-zero epoch. A changed active account is independent corroboration.
+  $advanced = if ([int64]$g.badEpoch -gt 0) { [int64]$st.updated -gt [int64]$g.badEpoch } else { [int64]$st.updated -gt 0 }
+  $moved = ([bool]$g.badAccount -and [bool]$st.active -and ([string]$st.active -ne [string]$g.badAccount))
+  if (-not (Test-CleanAgentEgress -SkipFreshness)) { return }
+  $prefix = ''
+  $prefixOk = $false
+  if ($advanced -or $moved) {
+    $prefix = [string](Get-GuiEgressPrefix)
+    $prefixOk = ([bool]$prefix -and ([string]$prefix -ne [string]$g.badPrefix))
+  }
+  if ($prefixOk -and ($advanced -or $moved)) {
+    Exit-EgressRecovery 'released'
+    return
+  }
+  if ($g.errorTsMs -gt 0) {
+    if (-not $prefix) { $prefix = [string](Get-GuiEgressPrefix) }
+    if ([bool]$prefix -and ([string]$prefix -ne [string]$g.badPrefix) -and (Test-WgcfCleanSince $g.errorTsMs)) {
+      Exit-EgressRecovery 'released (clean probe)'
+      return
+    }
+  }
+  if (($now - [int64]$g.lastLog) -ge $script:EgressRecoveryLogGapSec) {
+    $g.lastLog = $now
+    Log ('egress-recovery: holding background ({0}s, epoch {1} -> {2})' -f ($now - [int64]$g.armedAt), $g.badEpoch, $st.updated)
+  }
 }
 
 # Run session-resume detached from the panel's Pending pipeline: the resumed
@@ -3187,10 +3617,79 @@ function Complete-FreeUsageResume {
   $script:FreeUsageBusySession = ''
 }
 
+# Free-usage has priority over proactive WARP work. Classify whatever command
+# currently owns the panel so the 429 path knows whether it may preempt it:
+#   user      - a click: never cut it.
+#   own       - a free-usage rotation is already in flight: do not stack another.
+#   proactive - autoscale/audit/rescan/rotation: ask it to yield and rotate now.
+#   otherbg   - background, but not WARP egress work: wait.
+function Get-FreeUsagePendingClass {
+  $p = $script:Pending
+  if (-not $p) { return 'none' }
+  $bg = $false; $owner = ''; $cmd = ''
+  if ($p -is [hashtable]) {
+    if ($p.ContainsKey('Background')) { $bg = [bool]$p.Background }
+    if ($p.ContainsKey('Owner')) { $owner = [string]$p.Owner }
+    if ($p.ContainsKey('Cmd')) { $cmd = [string]$p.Cmd }
+  } else {
+    if ($p.PSObject.Properties['Background']) { $bg = [bool]$p.Background }
+    if ($p.PSObject.Properties['Owner']) { $owner = [string]$p.Owner }
+    if ($p.PSObject.Properties['Cmd']) { $cmd = [string]$p.Cmd }
+  }
+  if ($owner -eq 'free-usage') { return 'own' }
+  if (-not $bg) { return 'user' }
+  if (@('autoscale', 'wgcf-audit', 'wgcf-rescan', 'wgcf-next', 'wgcf-parallel', 'wgcf-inventory') -contains $cmd.ToLower()) { return 'proactive' }
+  return 'otherbg'
+}
+
+# The same timestamped marker a forced pick posts, so a running sweep stops at
+# its next checkpoint and hands the wire to the priority rotation.
+function Set-FreeUsageYield {
+  try {
+    $d = Split-Path -Parent $script:WgcfStateFile
+    if (-not (Test-Path -LiteralPath $d)) { return }
+    Set-Content -LiteralPath (Join-Path $d 'use-requested') -Value ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Encoding ASCII
+  } catch {}
+}
+
+function Clear-FreeUsageYield {
+  try {
+    $d = Split-Path -Parent $script:WgcfStateFile
+    Remove-Item -LiteralPath (Join-Path $d 'use-requested') -Force -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+# Manual priority rotation from the panel. It outranks a running command: post
+# the yield marker so a sweep/rotation stops at its next checkpoint, take over
+# the recovery gate when one is armed (otherwise the queued wgcf-next would be
+# dropped on drain), then queue a priority rotation owned by 'force-rotate'.
+# Start-NextQueuedMgr clears the marker before this rotation starts so it does
+# not yield to its own request.
+function Invoke-ForceRotate {
+  $m = Get-SelectedModel
+  if (Test-EgressRecoveryActive) {
+    [void](Enter-EgressRecovery -Owner 'force-rotate' -Preempt)
+  }
+  if ($script:Pending) {
+    Set-FreeUsageYield
+    Log 'force rotate: preempting the current command (it yields at its next checkpoint)'
+    Run-Mgr @('wgcf-next', $m) 'force rotate wgcf-next' -Owner 'force-rotate'
+  } else {
+    Run-Mgr @('wgcf-next', $m) ("force rotate wgcf-next ({0})" -f $m) -Owner 'force-rotate'
+  }
+}
+
 function Maybe-FreeUsageResume {
   if (-not $script:FreeUsageResumeOn) { return }
   if ($script:FreeUsageBusy) { return }
-  if ($script:Pending -or $script:RcState -or $script:ResumeWgcfPending -or $script:BootRetryUntil) { return }
+  # A resume must not run while the gateway is leaving/restarting or a startup
+  # restore is in flight: those would fight the route transition.
+  if ($script:RcState -or $script:ResumeWgcfPending -or $script:BootRetryUntil) { return }
+  # A fresh 429 outranks proactive WARP work, so detection still runs while a
+  # sweep/audit/rotation is mid-flight. Only a click (never cut), our own
+  # rotation (already handling it), or unrelated background work stops the scan.
+  $pendClass = Get-FreeUsagePendingClass
+  if ($pendClass -eq 'user' -or $pendClass -eq 'own' -or $pendClass -eq 'otherbg') { return }
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if (($now - $script:FreeUsageLastScan) -lt $script:FreeUsageScanSec) { return }
   $script:FreeUsageLastScan = $now
@@ -3210,6 +3709,80 @@ function Maybe-FreeUsageResume {
       }
     }
   }
+  # Rotation preemption is decided from the error alone. A later assistant row
+  # does not prove the block healed: the client retries on the SAME dead block,
+  # so its retry/stream rows used to be miscounted as "recovered" and hid a live
+  # 429 from the egress gate until the session went fully idle (2+ min of a
+  # proactive rotation holding the panel). Test-CleanAgentEgress is the only
+  # proof that the block moved past the error, so use it for the gate and let
+  # the stricter resume filters below apply only to resuming a session.
+  $blockSig = $null
+  foreach ($s in $signals) {
+    if (-not $s.SessionId -or -not $s.MessageId) { continue }
+    if ($s.Archived) { continue }
+    if ($s.ParentId) { continue }
+    if (@(402, 429, 502, 504) -notcontains $s.ErrorStatus) { continue }
+    if ($s.HasRetry) { continue }
+    if ($s.LastAssistantRetry) { continue }
+    if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
+    $ageB = $now - [int64][Math]::Floor($s.ErrorTsMs / 1000)
+    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    if ($ageB -lt $script:FreeUsageGraceSec) { continue }
+    $blockSig = $s
+    break
+  }
+
+  # A live block-burned error outranks any proactive work. Rotate as soon as the
+  # error is terminal and old enough; Test-CleanAgentEgress (never a later
+  # assistant row) is the only proof the block moved past it. Return after this
+  # so a fresh 429 is never mistaken for a session that is ready to resume.
+  if ($blockSig) {
+    if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs)) {
+      # A busy lane is not by itself a reason to rotate. If the active block
+      # already moved past this error, resume now on the clean block instead of
+      # waiting for an idle window: a resume starts a new run, it does not flip
+      # the wire, so there is no in-flight request to cut.
+      if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs -IgnoreIdle)) {
+      # Need a rotation that lands after the failure. Only ask while the rest of
+      # the egress path is healthy, and rate-limit the request.
+      $basics = Test-CleanAgentEgress -SkipFreshness
+      $epoch = Get-WgcfRotationEpoch
+      $errSec = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+      # A rotation that lands a clean block advances the epoch past the error.
+      if ($epoch -gt $errSec) {
+        $script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
+        $script:FreeUsageRotateEpoch = [int64]-1
+      }
+      # Never stack a rotation behind one that is still running or queued, and if
+      # the previous run did not advance the epoch, double the gap instead of
+      # re-running the same serial scan on the next tick.
+      if ($basics -and ($epoch -le $errSec) -and
+          (-not $script:MgrQueue -or $script:MgrQueue.Count -eq 0) -and
+          (($now - $script:FreeUsageRotateLastAt) -ge $script:FreeUsageRotateGapCur)) {
+        if ($script:FreeUsageRotateLastAt -gt 0 -and $epoch -le $script:FreeUsageRotateEpoch) {
+          $script:FreeUsageRotateGapCur = [Math]::Min(
+            [Math]::Max($script:FreeUsageRotateGapCur * 2, $script:FreeUsageRotateGapSec),
+            $script:FreeUsageRotateBackoffMaxSec)
+        }
+        $script:FreeUsageRotateLastAt = $now
+        $script:FreeUsageRotateEpoch = $epoch
+        # A proactive sweep holds the panel; a fresh 429 outranks it. Post the
+        # yield marker so it stops at its next checkpoint, then take the gate
+        # so our priority rotation is the next thing that runs.
+        if ($pendClass -eq 'proactive') {
+          Set-FreeUsageYield
+          Log-FreeUsage 'free-usage: priority over in-flight proactive work - asking it to yield'
+        }
+        [void](Enter-EgressRecovery -Owner 'free-usage' -ErrorTsMs $blockSig.ErrorTsMs -Preempt)
+        $m = Get-SelectedModel
+        Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0}, retry backoff {1}s)' -f $m, $script:FreeUsageRotateGapCur)
+        Run-Mgr @('wgcf-next', $m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage'
+      }
+      return
+      }
+    }
+  }
+
   $chosen = $null
   foreach ($s in $signals) {
     if (-not $s.SessionId -or -not $s.MessageId) { continue }
@@ -3258,17 +3831,18 @@ function Maybe-FreeUsageResume {
   $sig = $chosen.Signal
   $entry = $chosen.Entry
 
-  if (-not (Test-CleanAgentEgress -ErrorTsMs $sig.ErrorTsMs)) {
-    # Need a rotation that lands after the failure. Only ask while the rest of
-    # the egress path is healthy, and rate-limit the request.
-    $basics = Test-CleanAgentEgress -SkipFreshness
-    $epoch = Get-WgcfRotationEpoch
-    $errSec = [int64][Math]::Floor($sig.ErrorTsMs / 1000)
-    if ($basics -and ($epoch -le $errSec) -and (($now - $script:FreeUsageRotateLastAt) -ge $script:FreeUsageRotateGapSec)) {
-      $script:FreeUsageRotateLastAt = $now
-      $m = Get-SelectedModel
-      Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0})' -f $m)
-      Run-Mgr @('wgcf-next', $m) 'free-usage: rotate for clean block'
+  # Egress is clean (a rotated block is on the wire). Resume now. If a proactive
+  # sweep owns the panel, preempt it the same way a fresh 429 does: post the yield
+  # marker so it stops at its next checkpoint and resume on a later tick. Never
+  # cut a user click or our own run - Get-FreeUsagePendingClass already returned
+  # for user/own/otherbg, so a Pending here is proactive.
+  if ($script:Pending -or ($script:MgrQueue -and $script:MgrQueue.Count -gt 0)) {
+    if ($pendClass -eq 'proactive') {
+      Set-FreeUsageYield
+      if (($now - [int64]$script:FreeUsageResumePreemptLastAt) -ge $script:FreeUsageRotateGapSec) {
+        $script:FreeUsageResumePreemptLastAt = $now
+        Log-FreeUsage 'free-usage: resume preempting in-flight proactive work - asking it to yield'
+      }
     }
     return
   }
@@ -3777,6 +4351,12 @@ finally:
 # populate the session picker from opencode.db read-only history.
 # sessions with an open opencode.exe window OR manually marked are ★ active.
 function Populate-SessionPicker {
+  $script:PickerState = 'loading'
+  $script:PickerDetail = ''
+  if (-not (Get-PythonExe)) {
+    $script:PickerState = 'error'
+    $script:PickerDetail = 'python not found - picker disabled'
+  }
   $sessions = Get-RecentSessions
   $active   = Get-ActiveSessions
   $activeIds = @()
@@ -3802,6 +4382,10 @@ function Populate-SessionPicker {
     Log 'no sessions found in opencode.db'
   }
   $comboSession.SelectedIndex = 0
+  if ($script:PickerState -ne 'error') {
+    $script:PickerState = 'ready'
+    $script:PickerDetail = ("{0} session(s)" -f @($sessions).Count)
+  }
 }
 
 # A session remembers the model it was created with. If that model is gone
@@ -3969,11 +4553,16 @@ $statusTimer.Interval = 3000
 $statusTimer.Add_Tick({
   try {
     Refresh-Status
+    # Publish the lane state before the schedulers run so a rotation they launch
+    # this tick can already see a fresh idle/busy signal.
+    Write-LaneState
+    Write-PanelState
     # Advance-RcState used to run only from PendingTimer, which is stopped the
     # moment the restart command completes. Polling here lets "Restart &
     # Continue" reach the launch step after Pending has cleared.
     Advance-RcState
     Maybe-StartAfterResume
+    Advance-EgressRecovery
     Maybe-Watchdog
     Maybe-AutoScale
     Maybe-WgcfAudit

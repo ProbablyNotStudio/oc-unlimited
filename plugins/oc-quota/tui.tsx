@@ -3,9 +3,11 @@ import { createSignal } from "solid-js"
 
 const env = (globalThis as any).process?.env ?? {}
 const ENDPOINT = `${env.OC_QUOTA_GATEWAY ?? "http://127.0.0.1:8080"}/healthz`
+const DASH = env.OC_QUOTA_DASH ?? "http://127.0.0.1:8083/dashz"
 const KEY = env.OC_QUOTA_KEY ?? "local-test-key"
 const POLL_MS = 10_000
 const TIMEOUT_MS = Number(env.OC_QUOTA_TIMEOUT_MS) || 5_000
+const DASH_TIMEOUT_MS = 1_200
 const HISTORY = 24
 
 const C = {
@@ -36,6 +38,11 @@ export type Snapshot = {
   anonymous: boolean
   proxiesHealthy?: number
   proxiesTotal?: number
+  clean?: number
+  cleanTarget?: number
+  debt?: number
+  laneIdle?: boolean
+  laneKnown?: boolean
   at: number
   coolingHistory: number[]
   activeHistory: number[]
@@ -97,13 +104,14 @@ export function merge(prev: Snapshot, next: Snapshot): Snapshot {
 
 export function view(s: Snapshot): View {
   const strained = typeof s.size === "number" && typeof s.cooling === "number" && s.cooling > s.size
+  const pool = typeof s.clean === "number" ? ` · cl ${s.clean}/${s.cleanTarget ?? "?"}${s.debt ? ` d${s.debt}` : ""}` : ""
   const label = !s.ok
     ? s.http === 0
       ? "✕ GW down"
       : "✕ GW not-ready"
     : !s.warpOn
-      ? "● GW off"
-      : `${strained ? "▲" : "●"} GW ${s.active ?? "?"}/${s.size ?? "?"}${s.cooling ? ` c${s.cooling}` : ""}`
+      ? `● GW off${pool}`
+      : `${strained ? "▲" : "●"} GW ${s.active ?? "?"}/${s.size ?? "?"}${s.cooling ? ` c${s.cooling}` : ""}${pool}`
   return { ok: s.ok, label, color: !s.ok ? C.red : !s.warpOn ? C.green : strained ? C.amber : C.green }
 }
 
@@ -165,18 +173,60 @@ export async function runDoctor(): Promise<string> {
   }
 }
 
+type DashPool = { clean?: number; target?: number; debt?: number }
+type DashLane = { ok?: boolean; idle?: boolean }
+
+async function readDash(): Promise<{ pool?: DashPool; lane?: DashLane } | null> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), DASH_TIMEOUT_MS)
+  try {
+    const res = await fetch(DASH, { signal: controller.signal })
+    if (!res.ok) return null
+    const raw = await res.json().catch(() => null)
+    const safe = object(raw)
+    return { pool: object(safe.pool), lane: object(safe.lane) }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
 export async function read(): Promise<Snapshot> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS)
+  const dashPromise = readDash().catch(() => null)
   try {
     const res = await fetch(ENDPOINT, {
       signal: controller.signal,
       headers: { authorization: `Bearer ${KEY}` },
     })
     const raw = await res.json().catch(() => ({}))
-    return snapshot(raw, res.status)
+    const base = snapshot(raw, res.status)
+    const dash = await dashPromise
+    if (dash && dash.pool) {
+      if (typeof dash.pool.clean === "number") base.clean = dash.pool.clean
+      if (typeof dash.pool.target === "number") base.cleanTarget = dash.pool.target
+      if (typeof dash.pool.debt === "number") base.debt = dash.pool.debt
+    }
+    if (dash && dash.lane && typeof dash.lane.ok === "boolean") {
+      base.laneKnown = true
+      base.laneIdle = dash.lane.ok === true && dash.lane.idle === true
+    }
+    return base
   } catch {
-    return { ...snapshot({}, 0), ok: false, ready: false, http: 0 }
+    const dash = await dashPromise
+    const base: Snapshot = { ...snapshot({}, 0), ok: false, ready: false, http: 0 }
+    if (dash && dash.pool) {
+      if (typeof dash.pool.clean === "number") base.clean = dash.pool.clean
+      if (typeof dash.pool.target === "number") base.cleanTarget = dash.pool.target
+      if (typeof dash.pool.debt === "number") base.debt = dash.pool.debt
+    }
+    if (dash && dash.lane && typeof dash.lane.ok === "boolean") {
+      base.laneKnown = true
+      base.laneIdle = dash.lane.ok === true && dash.lane.idle === true
+    }
+    return base
   } finally {
     clearTimeout(timeout)
   }
@@ -225,6 +275,7 @@ export default Plugin.define({
         <text fg={C.blue}>{state().warpOn ? "WARP pool" : "WARP pool (off - external egress)"}</text>
         <text fg={accent()}>{state().warpOn ? `${gauge(state().active, state().size)}  ${state().active ?? "?"}/${state().size ?? "?"} active` : "no internal WARP pool"}</text>
         <text fg={C.text}>{state().warpOn ? `standby ${state().standby ?? "?"} · cooling ${state().cooling ?? "?"}${strained() ? "  ⚠ strained" : ""}` : "egress runs through the system route (wgcf tunnel)"}</text>
+        <text fg={C.text}>{typeof state().clean === "number" ? `wgcf clean ${state().clean}/${state().cleanTarget ?? "?"}${state().debt ? ` · debt ${state().debt}` : ""}${state().laneKnown ? ` · lane ${state().laneIdle ? "idle" : "busy"}` : ""}` : "wgcf clean —  · start ocdash for pool detail"}</text>
         <text fg={C.dim}> </text>
         <text fg={C.text}>{`models ${state().exposed ?? "?"}/${state().total ?? "?"}${state().stale ? " stale" : ""} · keys ${state().keysTotal ?? "?"}${state().anonymous ? " anon" : ""} · proxies ${state().proxiesHealthy ?? "?"}/${state().proxiesTotal ?? "?"}`}</text>
         <text fg={C.dim}> </text>

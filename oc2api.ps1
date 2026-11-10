@@ -288,7 +288,7 @@ function Sync-Models {
   }
   $changed = (($old -join "`n") -ne ($ordered -join "`n"))
   if ($changed) {
-    $tmp = "$Path.tmp"
+    $tmp = "$Path.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
     # models.txt is UTF-8 no-BOM + LF; Set-Content would add a BOM and CRLF.
     $body = @($header) + @($ordered)
     $text = ($body -join "`n") + "`n"
@@ -876,7 +876,11 @@ function Wgcf-RegisterRotated {
     return (Wgcf-Register -Add $Add)
   }
   if (-not (Test-Path $wgcfDir)) { New-Item -ItemType Directory -Path $wgcfDir -Force | Out-Null }
-  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000)) {
+  if (Test-WgcfUseRequestPending) {
+    Write-Info 'rotated register: a forced pick is pending - not registering'
+    return $false
+  }
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'register')) {
     Write-Err 'another wgcf rotation or tunnel transition is in progress; try again'
     return $false
   }
@@ -952,6 +956,12 @@ function Wgcf-RegisterRotated {
     $failedDonors = @{}
     $maxDonorTries = [Math]::Min([Math]::Max(1, $script:DonorAttemptsPerSlot), $donors.Count)
     foreach ($t in $targets) {
+      # Give the wire back the moment the operator picks an account: the picker
+      # is the interactive path and must never wait for a whole refill round.
+      if (Test-WgcfUseRequestPending) {
+        Write-Warn ("rotated register: a forced pick is pending - stopping after {0} slot(s)" -f $okCount)
+        break
+      }
       $ip = ''
       $donor = $null
       $triedThisSlot = @{}
@@ -1039,8 +1049,15 @@ function Wgcf-RegisterRotated {
     try { Repair-WgcfEndpoints | Out-Null } catch {}
 
     # Restore the pre-run egress so registration never leaves the route changed.
+    # Unless a forced pick landed while we were registering: then the pick owns
+    # the wire and restoring the old account would tear it down.
     $restored = $false
-    if ($priorName -and (Test-Path -LiteralPath $priorProf)) {
+    $stateNow = Read-WgcfState
+    $pickLanded = (Test-WgcfUseRequestPending) -or ([string]$stateNow.active -and [string]$stateNow.active -ne [string]$priorName)
+    if ($pickLanded) {
+      Write-Info 'registration: a forced pick took the wire - leaving it active'
+      $restored = $true
+    } elseif ($priorName -and (Test-Path -LiteralPath $priorProf)) {
       Write-Info ("restoring {0} after registration..." -f $priorName)
       [void](Wgcf-Resume)
       $restored = [bool](Test-WgcfTunnelActive $mode)
@@ -1112,6 +1129,13 @@ function Wgcf-List {
     $color = if ($stateLive) { 'Green' } else { 'DarkYellow' }
     Write-Host ("active: {0} via {1}{2}" -f $state.active, $state.method, $label) -ForegroundColor $color
   }
+  $lockInfo = Get-WgcfTunnelLockInfo
+  if ($lockInfo) {
+    $who = if ($lockInfo.Known -and $lockInfo.Label) { $lockInfo.Label } elseif ($lockInfo.Known) { ('pid {0}' -f $lockInfo.Pid) } else { 'another process' }
+    $for = if ($lockInfo.AgeSec -ge 0) { ' for {0}m{1:00}s' -f [int]($lockInfo.AgeSec / 60), [int]($lockInfo.AgeSec % 60) } else { '' }
+    $lc = if ($lockInfo.AgeSec -ge 480) { 'Red' } elseif ($lockInfo.AgeSec -ge 300) { 'DarkYellow' } else { 'DarkGray' }
+    Write-Host ("tunnel lock: held by {0}{1} (another tunnel change will wait or yield)" -f $who, $for) -ForegroundColor $lc
+  }
   $attemptMap = Get-AccountAttemptMap
   $epochMap = Get-AccountEpochMap
   $cleanItems = @(Get-WgcfCleanInventory)
@@ -1120,7 +1144,14 @@ function Wgcf-List {
   $cleanInv = @($cleanItems | ForEach-Object { [string]$_.Name })
   $cleanShown = @($cleanInv | Sort-Object { Get-AccountIndex $_ } | Select-Object -First 24)
   $cleanSuffix = if ($cleanInv.Count -gt $cleanShown.Count) { ', ...' } else { '' }
-  Write-Host ("clean inventory (fresh {0}m): {1}{2}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' })) -ForegroundColor DarkGreen
+  $invColor = 'DarkGreen'
+  if ($cleanInv.Count -le [int]$script:InventoryLowWater) { $invColor = 'Yellow' }
+  elseif ($cleanInv.Count -lt [int]$script:InventoryTarget) { $invColor = 'DarkYellow' }
+  Write-Host ("clean inventory (fresh {0}m): {1}/{2} (low {3}){4}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $script:InventoryTarget, $script:InventoryLowWater, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' })) -ForegroundColor $invColor
+  $refillDebt = Read-WgcfRefillDebt
+  if ($refillDebt -gt 0) {
+    Write-Host ("refill debt: {0} replacement(s) owed (pool ceiling {1})" -f $refillDebt, $script:InventoryMax) -ForegroundColor Yellow
+  }
   Write-Host 'wgcf accounts:' -ForegroundColor DarkGray
   foreach ($d in $dirs) {
     $acct = Join-Path $d.FullName 'wgcf-account.toml'
@@ -1199,13 +1230,59 @@ $script:BurnCooldownSec = 600      # skip an account burned within the last 10 m
 $script:BurnRetentionSec = 86400   # burns.log keeps one day; a longer cooldown is meaningless
 $script:QuarantineSec   = 21600    # skip an account after 3 activation errors (6 h)
 $script:AutoGrowOnExhaust = $true  # all candidates burned -> register fresh accounts
-$script:GrowBatch = 6              # accounts to add when growing the pool
-$script:PoolTarget = 20            # maintained working set: at this size only recycle/refill happens (no growth)
+$script:GrowBatch = 5              # accounts registered per refill round (creation itself is unlimited)
+# Inventory policy: the pool that matters is the set of accounts with a fresh clean
+# 200, not the number of profile directories. Untested accounts are scanned and
+# classified, clean ones are kept, dead ones are deleted as soon as a sweep proves
+# them dead. Account *creation* has no ceiling - only the stored clean inventory is
+# capped, so a thin pool refills instead of refusing to grow.
+$script:InventoryTarget   = 5      # clean accounts to keep stored (the stored target)
+$script:InventoryMax      = 50     # operator ceiling for InventoryTarget (5..50)
+$script:InventoryLowWater = 4      # at or below this many clean, start registering replacements
+$script:InventoryBatch    = 12     # accounts classified per probe round
+$script:InventoryRounds   = 6      # registration rounds per sweep: enough to lift a low-water pool to target in one pass (probes get 2x that budget)
+$script:PoolTarget = 5             # legacy alias (registration messages, dashboard)
 $script:FreshNetRetryCap = 2       # just-registered accounts: 2 port attempts (a live peer handshakes in ~1s)
 $script:DonorAttemptsPerSlot = 2   # distinct donors to try per registration slot before the direct path
+# Rotated (donor-bounced) registration is slow: it installs a tunnel per donor,
+# waits on the handshake/egress probe, and then has to restore the wire. The
+# direct path (plain `wgcf register` + generate) needs no tunnel work and matches
+# the original wireguard-only behaviour, so it is the default. Set this to $true
+# (or pass `wgcf-register -Rotate`) when the host IP is being throttled and the
+# donor detour is actually needed.
+$script:RotatedRegisterEnabled = $false
 $script:DeadAfterErrors = 3        # consecutive activation errors before an account is recycled
-$script:RecycleNetStrikes = 2      # consecutive unreachable (NET) attempts before an account is recycled
+$script:RecycleNetStrikes = 2      # evidence-based reap: NET on 2 separate attempts
+# A single NET verdict is acted on inside the sweep that produced it (rotation,
+# audit, parallel check) because Wgcf-TestAccount already retried the account on
+# 2+ ports before reporting NET. This counter is the circuit breaker for the one
+# case that policy would be wrong: the whole probe path is down, so every account
+# comes back NET and deleting them all would wipe a healthy pool. Three NETs in a
+# row with no clean outcome stops deletion for the rest of the run.
+$script:NetStormLimit = 3
 $script:AuditFreshnessSec = 900    # a 200 older than this is stale inventory, not a known-clean account
+# Lane-activity gate. The panel publishes the gateway's live request/stream
+# counts to wgcf-accounts\lane-state.json every few seconds; a rotation reads it
+# right before it tears down a healthy tunnel and drains until the lane is idle,
+# so an in-flight request or open stream is never cut by the route swap. A
+# stale/absent file degrades to a routed-log quiet check, which is advisory only
+# (request_routed lines are written at completion, so a still-open stream is
+# invisible there) - hence the conservative drain in that case.
+$script:LaneStateFile      = Join-Path $wgcfDir 'lane-state.json'
+$script:LaneStateFreshSec  = 8     # a lane-state older than this is not trusted
+$script:WgcfDrainSec       = 30    # max seconds a rotation waits for the lane to drain
+$script:WgcfDrainQuietSec  = 12    # degraded fallback: routed-log quiet required before a blind flip
+# Exhaustion refill. Every account the pool actually loses is replaced, and a
+# real quota burn (429) is over-replaced so the pool grows a buffer: one burn
+# adds +2 (net +1), a merely dead/unreachable block adds +1 (net 0). The debt
+# is a small durable ledger (wgcf-accounts\refill-debt.json) so a rotation that
+# dies mid-run, or a deletion rediscovered by the reap, is still settled by the
+# next rotation or the panel's autoscale. Growth stops at InventoryMax.
+$script:RefillOnExhaust    = $true
+$script:RefillBurnWeight   = 2     # +2 per confirmed 429 quota burn (net +1)
+$script:RefillDeadWeight   = 1     # +1 per unreachable/activation-dead account (net 0)
+$script:RefillMaxPerRun    = 12    # cap registrations one rotation will spend on debt
+$script:RefillDebtFile     = Join-Path $wgcfDir 'refill-debt.json'
 $script:StaleAccountSec = 1800     # manual wgcf-register purges accounts untouched (registered/probed) for 30 min
 $script:RegisterBackoffMinSec = 5  # first 429 backoff; doubles per consecutive strike
 $script:RegisterBackoffMaxSec = 120 # cap on any single throttle wait
@@ -1222,8 +1299,23 @@ $script:ParallelTimeoutSec = 45
 $script:ParallelBatch = 12          # default manual wgcf-parallel batch (0 = all candidates)
 $script:ParallelNetPorts = 2       # ports to try in one sweep before NET is final
 $script:InventoryPrePass = 3       # fresh-clean inventory accounts tried before a rotation scan (0 disables)
-$script:RescanIntervalSec = 600    # re-verify the stored clean inventory every 10 min (GUI timer)
-$script:RescanBatch = 6            # clean accounts re-probed per rescan tick (0 = all)
+$script:RotationPreScanBatch = 8   # accounts probed in parallel via userspace wireproxy before a rotation scan (0 disables)
+$script:RescanIntervalSec = 180    # re-verify the next 8 stored clean accounts every 3 min (GUI timer)
+$script:RescanBatch = 8            # clean accounts re-probed per rescan tick (two 4-wide waves; 0 = all)
+$script:VerifiedCleanWindow = 5    # auto-selection only considers this many freshest verified-clean accounts
+# An all-NET sweep is ambiguous: the verified blocks may have gone dark, or the
+# wireproxy probe path may be down. A control probe of one trusted, non-active
+# account resolves it; when no control account is left, this many consecutive
+# all-NET sweeps over the same names is enough to conclude the blocks are dead.
+$script:ProbeStormStreak = 3
+$script:ProbeStormFile = Join-Path $wgcfDir 'probe-net-streak.json'
+# The last sweep records whether the probe path itself carried traffic. A NET
+# streak is only evidence of a dead block when the path was healthy at the time;
+# during an outage the same streak says nothing. This file makes that health
+# durable across processes, so a reap-before-probe pass cannot act on a stale
+# streak left by a broken probe run.
+$script:ProbeHealthSec = 1800
+$script:ProbeHealthFile = Join-Path $wgcfDir 'probe-health.json'
 $script:WireproxySha256 = 'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
 $script:WireproxyCandidates = @(
   (Join-Path $env:LOCALAPPDATA 'oc-unlimited\bin\wireproxy.exe'),
@@ -1231,35 +1323,117 @@ $script:WireproxyCandidates = @(
 )
 $script:WgcfDeadDir = Join-Path $env:LOCALAPPDATA 'oc-unlimited\wgcf-accounts-dead'
 $script:WgcfMutexName = 'Local\OCUnlimitedWgcfTunnel'
+# One inventory sweep at a time. The panel scheduler and a manual run can both
+# notice a thin clean set within the same minute; without this they would each
+# register a batch, which Cloudflare throttles and the pool does not need.
+$script:InventoryMutexName = 'Local\OCUnlimitedInventory'
+# The exhaustion-debt ledger is a cross-process read-modify-write (rotation, the
+# reap and the inventory sweep all book obligations). A dedicated mutex keeps
+# those updates atomic without nesting under the inventory or tunnel locks, so a
+# rotation booking a deletion can never deadlock against a running sweep.
+$script:RefillDebtMutexName = 'Local\OCUnlimitedRefillDebt'
+# attempts.log is appended to and occasionally trimmed by rotation, the panel
+# rescan, the audit and a manual pick. A cross-process mutex makes append+trim
+# one atomic step, so a concurrent writer cannot lose the row it just wrote or
+# read a half-rewritten file.
+$script:AttemptLogMutexName = 'Local\OCUnlimitedAttemptLog'
+# burns.log is appended to and trimmed by rotation, the reap and the audit. Same
+# discipline as attempts.log: one cross-process critical section for append+trim
+# and a unique staging file, so concurrent burns cannot drop a row or expose a
+# half-written file to a reader.
+$script:BurnLogMutexName = 'Local\OCUnlimitedBurnLog'
+# A forced pick's marker is honored for this long. Defined once and used by the
+# helper and by every inline audit yield check, so the window cannot drift.
+$script:UseRequestTtlSec = 180
 $script:WgcfLock = $null
+$script:WgcfLockDepth = 0
+$script:WgcfLockOwnerFile = Join-Path $wgcfDir 'tunnel-lock.owner'
 
 # One writer at a time may install or remove the shared wgcf tunnel. Rotation,
-# cleanup and the WARP route supervisor all use this name, so a route flip can
-# never mistake a rotation's teardown for a dead tunnel. Local\ keeps it inside
-# the interactive session, which is where the elevated panel and supervisor run.
+# cleanup, the WARP route supervisor and every nested growth path use this name,
+# so a route flip can never mistake a rotation's teardown for a dead tunnel.
+# Local\ keeps it inside the interactive session, which is where the elevated
+# panel and supervisor run.
+#
+# Reentrant by design. A rotation that hits the end of the pool calls
+# Auto-ScaleWarpPool -> Repair-WgcfInventory -> Wgcf-RegisterRotated while it
+# still holds the wire. A .NET mutex is recursive per thread, but opening a
+# second handle would overwrite the bookkeeping handle and leave one acquire
+# count unreleased for the life of the process (and leak the first handle). The
+# depth counter keeps exactly one handle and one release per outermost acquire.
+# `-Label` names the holder in `tunnel-lock.owner` so `wgcf-list` can show who
+# has the wire and for how long; the named mutex stays the source of truth, so a
+# leftover file from a crashed run is ignored.
 function Enter-WgcfTunnelLock {
-  param([int]$TimeoutMs = 0)
+  param([int]$TimeoutMs = 0, [string]$Label = '', [switch]$Quiet)
+  if ($script:WgcfLockDepth -gt 0 -and $script:WgcfLock) {
+    $script:WgcfLockDepth++
+    return $true
+  }
   $m = $null
   try {
     $m = New-Object System.Threading.Mutex($false, $script:WgcfMutexName)
     $got = $false
-    try { $got = $m.WaitOne($TimeoutMs) }
-    catch [System.Threading.AbandonedMutexException] { $got = $true }
-    if ($got) { $script:WgcfLock = $m; return $true }
+    $slice = 250
+    $waited = 0
+    while ($true) {
+      $budget = if ($TimeoutMs -le 0) { 0 } else { [Math]::Min($slice, [Math]::Max(0, $TimeoutMs - $waited)) }
+      try { $got = $m.WaitOne($budget) }
+      catch [System.Threading.AbandonedMutexException] { $got = $true }
+      if ($got) { break }
+      if ($TimeoutMs -le 0 -or $waited -ge $TimeoutMs) { break }
+      $waited += $slice
+      # A long wait that prints nothing looks like a freeze. Say what it is.
+      if (-not $Quiet -and ($waited % 5000) -eq 0) {
+        $who = if ($Label) { " ($Label)" } else { '' }
+        Write-Info ("waiting for the wgcf tunnel lock{0} - {1}s" -f $who, [int]($waited / 1000))
+      }
+    }
+    if ($got) {
+      $script:WgcfLock = $m
+      $script:WgcfLockDepth = 1
+      try {
+        $o = [pscustomobject]@{
+          ts    = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+          pid   = $PID
+          label = [string]$Label
+          name  = $script:WgcfMutexName
+        }
+        Set-Content -LiteralPath $script:WgcfLockOwnerFile -Value ($o | ConvertTo-Json -Compress) -Encoding UTF8 -ErrorAction SilentlyContinue
+      } catch {}
+      return $true
+    }
   } catch {}
   if ($m) { try { $m.Dispose() } catch {} }
   return $false
 }
 
 function Exit-WgcfTunnelLock {
+  if ($script:WgcfLockDepth -gt 1) { $script:WgcfLockDepth--; return }
   if ($script:WgcfLock) {
     try { [void]$script:WgcfLock.ReleaseMutex() } catch {}
     try { $script:WgcfLock.Dispose() } catch {}
     $script:WgcfLock = $null
   }
+  $script:WgcfLockDepth = 0
+  # Only the process that wrote the file clears it; a failed parse is cleared
+  # too so a truncated file cannot survive a crash forever.
+  try {
+    if (Test-Path -LiteralPath $script:WgcfLockOwnerFile) {
+      $o = $null
+      try { $o = (Get-Content -LiteralPath $script:WgcfLockOwnerFile -Raw -ErrorAction SilentlyContinue) | ConvertFrom-Json } catch {}
+      if (-not $o -or ([int]$o.pid -eq $PID)) {
+        Remove-Item -LiteralPath $script:WgcfLockOwnerFile -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {}
 }
 
 function Test-WgcfTunnelLockHeld {
+  # True only when another process currently owns the wire. If this process
+  # already holds it (reentrant depth), a zero-wait acquire would succeed, so the
+  # answer from here is "not held by someone else".
+  if ($script:WgcfLockDepth -gt 0) { return $false }
   $m = $null
   try {
     $m = New-Object System.Threading.Mutex($false, $script:WgcfMutexName)
@@ -1269,6 +1443,162 @@ function Test-WgcfTunnelLockHeld {
     if ($got) { try { [void]$m.ReleaseMutex() } catch {}; return $false }
     return $true
   } catch { return $false } finally { if ($m) { try { $m.Dispose() } catch {} } }
+}
+
+# Who has the wire right now (best effort). The mutex is authoritative: when
+# nobody holds it a leftover owner file is stale and ignored, so a crashed run
+# cannot make the pool look permanently busy.
+function Get-WgcfTunnelLockInfo {
+  if (-not (Test-WgcfTunnelLockHeld)) { return $null }
+  $o = $null
+  try {
+    if (Test-Path -LiteralPath $script:WgcfLockOwnerFile) {
+      $raw = Get-Content -LiteralPath $script:WgcfLockOwnerFile -Raw -ErrorAction SilentlyContinue
+      if ($raw) { $o = $raw | ConvertFrom-Json }
+    }
+  } catch {}
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($o) {
+    return [pscustomobject]@{ Pid = [int]$o.pid; Label = [string]$o.label; AgeSec = [int64]($now - [int64]$o.ts); Known = $true }
+  }
+  return [pscustomobject]@{ Pid = 0; Label = ''; AgeSec = [int64]-1; Known = $false }
+}
+
+# Read the panel-published lane state (gateway active_requests/active_streams).
+# Known is only true when the file is fresh AND the panel could actually read the
+# monitor; a stale file or ok=false means "unknown", never "idle".
+function Read-LaneState {
+  $r = [pscustomobject]@{ Known = $false; Requests = 0; Streams = 0; AgeSec = [int64]::MaxValue }
+  try {
+    if (-not (Test-Path -LiteralPath $script:LaneStateFile)) { return $r }
+    $j = Get-Content -LiteralPath $script:LaneStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $r.AgeSec = [int64]($now - [int64]$j.ts)
+    if ($r.AgeSec -ge 0 -and $r.AgeSec -le [int]$script:LaneStateFreshSec -and [bool]$j.ok) {
+      $r.Known = $true
+      $r.Requests = [int]$j.requests
+      $r.Streams = [int]$j.streams
+    }
+  } catch {}
+  return $r
+}
+
+# Seconds since the last routed request (any lane) in the gateway log, or a large
+# number when it has none. request_routed lines are written at completion, so this
+# cannot see a still-open stream - it is only the degraded fallback for a blind
+# panel (CLI-only run).
+function Get-RoutedQuietSeconds {
+  $last = [int64]0
+  try {
+    if (Test-Path -LiteralPath $logFile) {
+      foreach ($ln in (Get-Content -LiteralPath $logFile -Tail 400 -ErrorAction SilentlyContinue)) {
+        if ($ln -notmatch '"event":"request_routed"') { continue }
+        if ($ln -notmatch '"time":"([^"]+)"') { continue }
+        $t = [int64]0
+        try { $t = [DateTimeOffset]::Parse($Matches[1]).ToUnixTimeSeconds() } catch { continue }
+        if ($t -gt $last) { $last = $t }
+      }
+    }
+  } catch {}
+  if ($last -le 0) { return [int64]86400 }
+  return ([int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() - $last))
+}
+
+# Block until the gateway lane is idle for two consecutive samples (no requests,
+# no open streams), or the timeout elapses. -AllowSingleRequest lets a reactive
+# rotation move while the one request that just hit a 429 is still counted.
+# Returns 'idle' or 'busy'. When the panel's lane-state is unavailable it falls
+# back to routed-log quiet so a CLI-only run still rotates.
+function Wait-LaneIdle {
+  param([int]$TimeoutSec = 30, [switch]$AllowSingleRequest)
+  $deadline = (Get-Date).AddSeconds([Math]::Max(0, $TimeoutSec))
+  $confirm = 0
+  $waited = 0
+  while ($true) {
+    $s = Read-LaneState
+    if ($s.Known) {
+      $reqOk = if ($AllowSingleRequest) { [int]$s.Requests -le 1 } else { [int]$s.Requests -eq 0 }
+      if ($reqOk -and [int]$s.Streams -eq 0) { $confirm++ } else { $confirm = 0 }
+      if ($confirm -ge 2) { return 'idle' }
+    } elseif ((Get-RoutedQuietSeconds) -ge [int]$script:WgcfDrainQuietSec) {
+      return 'idle'
+    } else {
+      $confirm = 0
+    }
+    if ((Get-Date) -ge $deadline) { break }
+    if ($waited -gt 0 -and ($waited % 5) -eq 0) {
+      $d = if ($s.Known) { 'reqs={0} streams={1}' -f $s.Requests, $s.Streams } else { 'lane-state unknown' }
+      Write-Info ('drain: waiting for lane idle ({0}) - {1}s' -f $d, $waited)
+    }
+    Start-Sleep -Milliseconds 1000
+    $waited++
+  }
+  return 'busy'
+}
+
+# The gateway dashboard stores only an argon2 hash of the password, so the panel
+# cannot derive it from config.json. Keep the plaintext out of the repo/OneDrive:
+# a local file under LOCALAPPDATA, exported as OC_UNLIMITED_WEBUI_PASSWORD so the
+# autostart panel and any child inherits it.
+$webUiSecretFile = Join-Path $env:LOCALAPPDATA 'oc-unlimited\webui-password'
+
+function Get-WebUiPasswordState {
+  $fromEnv = [bool]$env:OC_UNLIMITED_WEBUI_PASSWORD
+  $fromFile = Test-Path -LiteralPath $webUiSecretFile
+  return [pscustomobject]@{ Env = $fromEnv; File = $fromFile; Path = $webUiSecretFile }
+}
+
+function Set-WebUiPassword([string]$Value) {
+  if (-not $Value) { Write-Err 'usage: oc2api.ps1 webui-password <password>'; return $false }
+  try {
+    $dir = Split-Path -Parent $webUiSecretFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [IO.File]::WriteAllText($webUiSecretFile, $Value, (New-Object Text.UTF8Encoding($false)))
+    # Lock the file to the current user so it is not world-readable.
+    try {
+      $acl = Get-Acl -LiteralPath $webUiSecretFile
+      $acl.SetAccessRuleProtection($true, $false)
+      $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+      $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')
+      $acl.SetAccessRule($rule)
+      Set-Acl -LiteralPath $webUiSecretFile -AclObject $acl
+    } catch {}
+    [Environment]::SetEnvironmentVariable('OC_UNLIMITED_WEBUI_PASSWORD', $Value, 'User')
+    $env:OC_UNLIMITED_WEBUI_PASSWORD = $Value
+    Write-Ok ('webui password stored at {0} and set as a user environment variable' -f $webUiSecretFile)
+    Write-Info 'the running panel picks it up on next launch (or set it in this shell before starting it)'
+    return $true
+  } catch {
+    Write-Err ('could not store the webui password: ' + $_.Exception.Message)
+    return $false
+  }
+}
+
+# A forced pick (`wgcf-use`, the panel picker) drops this marker before it waits
+# for the tunnel lock. Long runners (rotation, donor registration, an inventory
+# sweep) check it between accounts and hand the wire over instead of making the
+# operator wait minutes for a clean block they can already see in the list.
+# Timestamped and self-expiring so a pick that fails to start leaves nothing
+# behind that could wedge the next sweep.
+function New-WgcfUseRequest {
+  try {
+    if (-not (Test-Path $wgcfDir)) { return }
+    Set-Content -LiteralPath $wgcfUseRequestFile -Value ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Encoding ASCII
+  } catch {}
+}
+
+function Clear-WgcfUseRequest {
+  try { Remove-Item -LiteralPath $wgcfUseRequestFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+function Test-WgcfUseRequestPending {
+  param([int]$MaxAgeSec = 0)
+  if ($MaxAgeSec -le 0) { $MaxAgeSec = [int]$script:UseRequestTtlSec }
+  if (-not (Test-Path -LiteralPath $wgcfUseRequestFile)) { return $false }
+  $raw = Get-Content -LiteralPath $wgcfUseRequestFile -Raw -ErrorAction SilentlyContinue
+  $ts = [int64]0
+  if (-not [int64]::TryParse(([string]$raw).Trim(), [ref]$ts)) { return $false }
+  return ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - $ts) -lt $MaxAgeSec)
 }
 
 # An account that fails to activate this many times is not burned, it is broken:
@@ -1387,6 +1717,30 @@ function Get-WgcfTunnelServiceStatus {
   return 'Missing'
 }
 
+# A trace ip= line answers only "something carried this request". While a tunnel
+# install races the host/WARP route it can be the host egress leaking through
+# while the account is still dead (live case: hs=none rx=0 but a non-empty ip=).
+# Activation success therefore requires the account tunnel to own the wire: the
+# service is up, the peer handshaked recently, and the interface received bytes.
+# A dead tunnel fails all three even when curl still prints an ip=.
+function Test-WgcfTunnelEgress {
+  param([string]$Ip, [string]$Method = '', [int]$MaxHandshakeAgeSec = 300)
+  if (-not $Ip) { return $false }
+  $mode = if ($Method) { $Method } else { Get-WgcfActivationMode }
+  if ($mode -eq 'wireguard') {
+    if ((Get-WgcfTunnelServiceStatus) -ne 'Running') { return $false }
+  } elseif ($mode -eq 'wg-quick') {
+    if (-not (Test-WgcfTunnelActive 'wg-quick')) { return $false }
+  } else {
+    return $false
+  }
+  $age = Get-WgcfHandshakeAge
+  if ($null -eq $age -or $age -lt 0 -or $age -gt $MaxHandshakeAgeSec) { return $false }
+  $rx = Get-WgcfTunnelRxBytes
+  if ($null -eq $rx -or $rx -le 0) { return $false }
+  return $true
+}
+
 function Get-GatewayWarpEnabled {
   if (-not (Test-Path $config)) { return $false }
   try {
@@ -1420,7 +1774,7 @@ function Write-WgcfState {
       updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
     # Write-then-rename so a crash mid-write cannot leave a truncated state file.
-    $tmp = "$wgcfStateFile.tmp"
+    $tmp = "$wgcfStateFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
     ($o | ConvertTo-Json -Compress) | Set-Content $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $wgcfStateFile -Force
   } catch {}
@@ -1464,7 +1818,7 @@ function Write-WgcfScan {
       dir     = $Dir
       updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
-    $tmp = "$wgcfScanFile.tmp"
+    $tmp = "$wgcfScanFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
     ($o | ConvertTo-Json -Compress) | Set-Content $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $wgcfScanFile -Force
   } catch {}
@@ -1706,18 +2060,37 @@ function Record-AccountAttempt {
   try {
     if (-not (Test-Path $wgcfDir)) { return }
     $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    if ($Prefix) {
-      "$ts`t$Account`t$Code`t$Prefix" | Add-Content $accountAttemptLog -Encoding UTF8
-    } else {
-      "$ts`t$Account`t$Code" | Add-Content $accountAttemptLog -Encoding UTF8
+    $line = if ($Prefix) { "$ts`t$Account`t$Code`t$Prefix" } else { "$ts`t$Account`t$Code" }
+    # The append and the 7-day trim are one cross-process critical section: two
+    # sweeps writing at once must not interleave a read-modify-write rewrite and
+    # drop the row either just appended. A unique temp keeps the atomic promote
+    # from clobbering another writer's staging file.
+    $mutex = $null
+    $held = $false
+    try {
+      $mutex = New-Object System.Threading.Mutex($false, $script:AttemptLogMutexName)
+      try { $held = $mutex.WaitOne(5000) }
+      catch [System.Threading.AbandonedMutexException] { $held = $true }
+    } catch { $mutex = $null; $held = $false }
+    try {
+      Add-Content $accountAttemptLog -Value $line -Encoding UTF8
+      $cut = $ts - 604800
+      $all = @(Get-Content $accountAttemptLog -ErrorAction SilentlyContinue)
+      $keep = @($all | Where-Object {
+        $p = $_ -split "`t"; $v = [int64]0
+        $p.Count -ge 3 -and [int64]::TryParse($p[0], [ref]$v) -and $v -ge $cut
+      })
+      if ($keep.Count -ne $all.Count) {
+        $tmp = "$accountAttemptLog.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+        Set-Content -LiteralPath $tmp -Value $keep -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $accountAttemptLog -Force
+      }
+    } finally {
+      if ($mutex) {
+        if ($held) { try { [void]$mutex.ReleaseMutex() } catch {} }
+        try { $mutex.Dispose() } catch {}
+      }
     }
-    $cut = $ts - 604800
-    $all = @(Get-Content $accountAttemptLog -ErrorAction SilentlyContinue)
-    $keep = @($all | Where-Object {
-      $p = $_ -split "`t"; $v = [int64]0
-      $p.Count -ge 3 -and [int64]::TryParse($p[0], [ref]$v) -and $v -ge $cut
-    })
-    if ($keep.Count -ne $all.Count) { Set-Content $accountAttemptLog $keep -Encoding UTF8 }
   } catch {}
 }
 
@@ -1793,6 +2166,17 @@ function Get-WgcfCleanInventory {
   return @($out | Sort-Object AgeSec)
 }
 
+# Distinct egress /64s the pool has actually been observed on (latest 200 row per
+# account), not the profile Address prefixes. The quota bucket is keyed by the
+# public egress /64, so two "clean" accounts behind the same /64 share one budget.
+function Get-WgcfObservedPrefixes {
+  $set = @{}
+  foreach ($e in @(Get-WgcfCleanInventory -FreshnessSec ([int]::MaxValue))) {
+    if ($e.Prefix) { $set[[string]$e.Prefix] = $true }
+  }
+  return @($set.Keys | Sort-Object)
+}
+
 # when the CLI is launched out of process. The file is small and rewritten in
 # place (tmp + rename) so a reader never sees a partial JSON document.
 function Write-WgcfUseResult {
@@ -1806,7 +2190,7 @@ function Write-WgcfUseResult {
       reason  = [string]$Reason
       egress  = [string]$Egress
     }
-    $tmp = "$wgcfUseResultFile.tmp"
+    $tmp = "$wgcfUseResultFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
     ($o | ConvertTo-Json -Compress) | Set-Content $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $wgcfUseResultFile -Force
   } catch {}
@@ -1851,9 +2235,188 @@ function Get-WgcfNetStreak {
     $ts = [int64]0
     if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
     if ($ts -lt $epoch) { continue }
-    if ($p[2] -eq 'NET') { $n++ } else { $n = 0 }
+    if ($p[2] -eq 'NET') { $n++ }
+    elseif ($p[2] -eq 'SUSPECT') { continue }
+    else { $n = 0 }
   }
   return $n
+}
+
+# Consecutive 429 attempts for one account. A 429 is evidence about the egress
+# /64 the key landed on, not about the key: WARP hands out the public block per
+# session and the same key alternates 200/429 across sessions. The pool cools a
+# single 429 and only recycles after two in a row, symmetric with the NET
+# two-strike reaper.
+function Get-Wgcf429Streak {
+  param([string]$Account)
+  $n = 0
+  if (-not $Account -or -not (Test-Path $accountAttemptLog)) { return 0 }
+  $epochs = Get-AccountEpochMap
+  if (-not $epochs.ContainsKey($Account)) { return 0 }
+  $epoch = [int64]$epochs[$Account]
+  foreach ($line in Get-Content $accountAttemptLog -ErrorAction SilentlyContinue) {
+    $p = $line -split "`t"
+    if ($p.Count -lt 3 -or $p[1] -ne $Account) { continue }
+    $ts = [int64]0
+    if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
+    if ($ts -lt $epoch) { continue }
+    if ($p[2] -eq '429') { $n++ }
+    elseif ($p[2] -eq 'SUSPECT') { continue }
+    else { $n = 0 }
+  }
+  return $n
+}
+
+# ---- exhaustion refill ledger ---------------------------------------------
+# A durable count of replacements the pool owes because accounts were actually
+# removed. It is deliberately small (a JSON {debt,updated}) so a crash between
+# deleting a burned account and registering its replacement cannot lose the
+# obligation. Weights: a confirmed 429 burn is +2 (the pool grows a buffer), an
+# unreachable/activation-dead block is +1 (pure replacement). Growth is always
+# clamped to InventoryMax at consume time.
+function Read-WgcfRefillDebt {
+  $d = [int64]0
+  try {
+    if (Test-Path -LiteralPath $script:RefillDebtFile) {
+      $j = Get-Content -LiteralPath $script:RefillDebtFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      if ($null -ne $j.debt) { $d = [int64]$j.debt }
+    }
+  } catch {}
+  if ($d -lt 0) { $d = 0 }
+  $cap = [int64]([Math]::Max(1, [int]$script:InventoryMax) * 2)
+  if ($d -gt $cap) { $d = $cap }
+  return $d
+}
+
+function Write-WgcfRefillDebt([int64]$Debt) {
+  try {
+    $dir = Split-Path -Parent $script:RefillDebtFile
+    if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $o = [pscustomobject]@{ debt = [int64][Math]::Max(0, $Debt); updated = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+    # A unique temp name keeps two writers that ever race (mutex timed out) from
+    # clobbering each other's staging file; the final move is still atomic.
+    $tmp = "$script:RefillDebtFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding ASCII -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $script:RefillDebtFile -Force -ErrorAction Stop
+  } catch {}
+}
+
+function Add-WgcfRefillDebt {
+  param([int]$Count = 0, [string]$Reason = '')
+  if (-not $script:RefillOnExhaust -or $Count -le 0) { return }
+  # Rotation, the reap and the inventory sweep all book obligations, so this
+  # read-modify-write must be atomic across processes. A dedicated ledger mutex
+  # (never the inventory or tunnel lock) keeps it from nesting inside a lock a
+  # sweep already holds, which would deadlock a rotation booking a deletion.
+  $mutex = $null
+  $held = $false
+  try {
+    $mutex = New-Object System.Threading.Mutex($false, $script:RefillDebtMutexName)
+    try { $held = $mutex.WaitOne(5000) }
+    catch [System.Threading.AbandonedMutexException] { $held = $true }
+  } catch { $mutex = $null; $held = $false }
+  try {
+    $before = Read-WgcfRefillDebt
+    $after = $before + [int64]$Count
+    Write-WgcfRefillDebt $after
+  } finally {
+    if ($mutex) {
+      if ($held) { try { [void]$mutex.ReleaseMutex() } catch {} }
+      try { $mutex.Dispose() } catch {}
+    }
+  }
+  $cap = [int64]([Math]::Max(1, [int]$script:InventoryMax) * 2)
+  $shown = [Math]::Min($after, $cap)
+  Write-Info ("refill: +{0} debt ({1}); owed {2}" -f $Count, $Reason, $shown)
+}
+
+# Settle debt under the same ledger mutex Add-WgcfRefillDebt uses, so a rotation
+# and the panel's inventory sweep settling at the same time cannot both subtract
+# from a stale read and leave phantom (or negative) debt. Returns what is owed.
+function Pay-WgcfRefillDebt {
+  param([int]$Count = 0)
+  if ($Count -le 0) { return (Read-WgcfRefillDebt) }
+  $mutex = $null
+  $held = $false
+  try {
+    $mutex = New-Object System.Threading.Mutex($false, $script:RefillDebtMutexName)
+    try { $held = $mutex.WaitOne(5000) }
+    catch [System.Threading.AbandonedMutexException] { $held = $true }
+  } catch { $mutex = $null; $held = $false }
+  try {
+    $before = Read-WgcfRefillDebt
+    $left = [Math]::Max([int64]0, [int64]$before - [int64]$Count)
+    Write-WgcfRefillDebt $left
+    return [int64]$left
+  } finally {
+    if ($mutex) {
+      if ($held) { try { [void]$mutex.ReleaseMutex() } catch {} }
+      try { $mutex.Dispose() } catch {}
+    }
+  }
+}
+
+# Profiles actually on disk (a directory without a profile is work, not a slot).
+function Get-WgcfProfileCount {
+  if (-not (Test-Path $wgcfDir)) { return 0 }
+  return [int]@(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^account_\d+$' -and (Test-Path (Join-Path $_.FullName 'wgcf-profile.conf')) }).Count
+}
+
+# How many replacements a sweep should register now: the larger of the target
+# deficit and the exhaustion debt, never past the ceiling or a caller's batch cap.
+# Using max() (not sum) is what stops a deletion from being paid twice when it is
+# both a target deficit and a ledger entry.
+function Get-WgcfRefillNeed {
+  param([int]$Clean = 0, [int]$Target = 0, [int64]$Debt = 0, [int]$Profiles = 0, [int]$Ceiling = 0, [int]$MaxBatch = 0)
+  if ($Ceiling -le 0) { $Ceiling = [int]$script:InventoryMax }
+  $room = [Math]::Max(0, [int]$Ceiling - [int]$Profiles)
+  $need = [Math]::Max([Math]::Max(0, [int]$Target - [int]$Clean), [int]$Debt)
+  $need = [Math]::Min($need, $room)
+  if ($MaxBatch -gt 0) { $need = [Math]::Min($need, $MaxBatch) }
+  return [Math]::Max(0, $need)
+}
+
+# Settle exhaustion debt by registering replacements. Caller is normally a
+# rotation (already holding the tunnel lock, after a clean block is active) or
+# the inventory sweep. Donor registration flips the wire, so drain the lane first,
+# then restore is handled by Wgcf-RegisterRotated from state.json. Partial
+# success only consumes the debt it actually paid down.
+function Invoke-WgcfRefillDebt {
+  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$Max = 0)
+  if (-not $script:RefillOnExhaust) { return 0 }
+  if ($Max -le 0) { $Max = [int]$script:RefillMaxPerRun }
+  $debt = Read-WgcfRefillDebt
+  if ($debt -le 0) { return 0 }
+  if (Test-WgcfUseRequestPending) {
+    Write-Info 'refill: a forced pick is pending - leaving the debt for the next sweep'
+    return 0
+  }
+  $mode = Get-WgcfActivationMode
+  if ($mode -ne 'wireguard' -and $mode -ne 'wg-quick') {
+    Write-Info ("refill: debt {0} held - growth needs WireGuard (mode: {1})" -f $debt, $mode)
+    return 0
+  }
+  $profiles = Get-WgcfProfileCount
+  $want = Get-WgcfRefillNeed -Clean 0 -Target 0 -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch $Max
+  if ($want -le 0) {
+    if ($profiles -ge [int]$script:InventoryMax) {
+      Write-Warn ("refill: debt {0} held - pool is at the ceiling ({1})" -f $debt, $script:InventoryMax)
+    }
+    return 0
+  }
+  if ([int]$script:WgcfDrainSec -gt 0) { [void](Wait-LaneIdle -TimeoutSec ([int]$script:WgcfDrainSec)) }
+  Write-Info ("refill: registering {0} replacement(s) for {1} owed" -f $want, $debt)
+  $ok = if ($script:RotatedRegisterEnabled -and (Test-Elevated)) { Wgcf-RegisterRotated -Add $want } else { Wgcf-Register -Add $want }
+  $after = Get-WgcfProfileCount
+  $added = [Math]::Max(0, $after - $profiles)
+  if ($added -gt 0) {
+    $left = Pay-WgcfRefillDebt -Count $added
+    Write-Ok ("refill: registered {0} replacement(s); {1} still owed" -f $added, $left)
+    return $added
+  }
+  Write-Warn ("refill: registration added nothing for {0} owed (rate limited or failed) - will retry" -f $debt)
+  return 0
 }
 
 # Permanently remove one account from the pool. The active account and pinned
@@ -1862,7 +2425,7 @@ function Get-WgcfNetStreak {
 # gone. Attempt/burn rows are left in place: account indices are never reused,
 # and the logs self-trim, so stale rows cannot poison a future account.
 function Remove-WgcfAccount {
-  param([string]$Name, [string]$Reason = '', [string]$Active = '')
+  param([string]$Name, [string]$Reason = '', [string]$Active = '', [int]$RefillWeight = 0)
   if (-not $Name -or $Name -notmatch '^account_\d+$') { return $false }
   if (Test-WgcfAccountPinned $Name $Active) {
     Write-Info ("  {0}: kept as active/pinned backup ({1})" -f $Name, $Reason)
@@ -1888,6 +2451,9 @@ function Remove-WgcfAccount {
       $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       "$ts`t$Name`t$Reason" | Add-Content -LiteralPath $wgcfRecycleLog -Encoding UTF8
     } catch {}
+    # Only a deletion that really happened books a refill obligation; a refused
+    # active/pinned/last-two removal must not grow the pool.
+    if ($RefillWeight -gt 0) { Add-WgcfRefillDebt -Count $RefillWeight -Reason ("recycled {0} ({1})" -f $Name, $Reason) }
     return $true
   } catch {
     Write-Warn ("  {0}: could not recycle: {1}" -f $Name, $_.Exception.Message)
@@ -1995,7 +2561,11 @@ function Invoke-WgcfPoolReap {
     # pool is disposable and the operator wants burned /64s purged permanently
     # so a fresh block replaces them. A burn from the current pass is recorded
     # after this snapshot, so it is reaped on the next tick/pass.
-    if ($burnMap.ContainsKey($d.Name)) {
+    # A 429 is evidence about the ephemeral egress /64, not the key: the same key
+    # alternates 200/429 across sessions. Reap only after two consecutive 429
+    # verdicts; a single burn stays cooling so the next session can re-land it on
+    # a clean block instead of wasting a registration.
+    if ($burnMap.ContainsKey($d.Name) -and (Get-Wgcf429Streak $d.Name) -ge 2) {
       $ageMin = [int](($now - [int64]$burnMap[$d.Name]) / 60)
       $reason = ("burned {0}m ago" -f $ageMin)
     } elseif ($attemptMap.ContainsKey($d.Name) -and
@@ -2004,10 +2574,18 @@ function Invoke-WgcfPoolReap {
       $reason = 'quarantined'
     } else {
       $streak = Get-WgcfNetStreak $d.Name
-      if ($streak -ge $script:RecycleNetStrikes) { $reason = ("unreachable {0}x in a row" -f $streak) }
+      if ($streak -ge $script:RecycleNetStrikes) {
+        # A fresh "path is down" verdict means the streak was accumulated while
+        # probes could not carry traffic; those NETs are an outage, not a dead
+        # /64. Burn/quarantine reaps above are unaffected because a 429 or an
+        # activation failure is real regardless of the probe path.
+        if (Test-WgcfProbePathDown) { continue }
+        $reason = ("unreachable {0}x in a row" -f $streak)
+      }
     }
     if (-not $reason) { continue }
-    if (Remove-WgcfAccount $d.Name $reason $Active) { $removed++ }
+    $w = if ($reason -match '^burned') { [int]$script:RefillBurnWeight } else { [int]$script:RefillDeadWeight }
+    if (Remove-WgcfAccount $d.Name $reason $Active -RefillWeight $w) { $removed++ }
   }
   if ($removed -gt 0) {
     Write-Warn ("reap: recycled {0} dead account(s) for opencode/{1}" -f $removed, $Model)
@@ -2094,16 +2672,37 @@ function Record-AccountBurn {
   try {
     if (-not (Test-Path $wgcfDir)) { return }
     $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    "$ts`t$Account`t$Model`t$Code" | Add-Content $accountBurnLog -Encoding UTF8
-    # keep the file small: drop anything older than the retention window
-    $cut = $ts - $script:BurnRetentionSec
-    $keep = @(Get-Content $accountBurnLog -ErrorAction SilentlyContinue | Where-Object {
-      $p = $_ -split "`t"
-      $v = [int64]0
-      $p.Count -ge 3 -and [int64]::TryParse($p[0], [ref]$v) -and $v -ge $cut
-    })
-    if ($keep.Count -ne (Get-Content $accountBurnLog -ErrorAction SilentlyContinue).Count) {
-      Set-Content $accountBurnLog $keep -Encoding UTF8
+    # The append and the retention trim are one cross-process critical section,
+    # and the rewrite stages to a unique temp before the atomic promote: two
+    # sweeps burning at once can neither drop a just-appended row nor let a
+    # reader catch a partially written file (the old in-place Set-Content did).
+    $mutex = $null
+    $held = $false
+    try {
+      $mutex = New-Object System.Threading.Mutex($false, $script:BurnLogMutexName)
+      try { $held = $mutex.WaitOne(5000) }
+      catch [System.Threading.AbandonedMutexException] { $held = $true }
+    } catch { $mutex = $null; $held = $false }
+    try {
+      Add-Content $accountBurnLog -Value ("$ts`t$Account`t$Model`t$Code") -Encoding UTF8
+      # keep the file small: drop anything older than the retention window
+      $cut = $ts - $script:BurnRetentionSec
+      $all = @(Get-Content $accountBurnLog -ErrorAction SilentlyContinue)
+      $keep = @($all | Where-Object {
+        $p = $_ -split "`t"
+        $v = [int64]0
+        $p.Count -ge 3 -and [int64]::TryParse($p[0], [ref]$v) -and $v -ge $cut
+      })
+      if ($keep.Count -ne $all.Count) {
+        $tmp = "$accountBurnLog.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+        Set-Content -LiteralPath $tmp -Value $keep -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $accountBurnLog -Force
+      }
+    } finally {
+      if ($mutex) {
+        if ($held) { try { [void]$mutex.ReleaseMutex() } catch {} }
+        try { $mutex.Dispose() } catch {}
+      }
     }
   } catch {}
 }
@@ -2158,9 +2757,24 @@ function Wgcf-TestAccount {
       Write-Info "  activating $name via wg-quick ($endpoint)..."
       Copy-Item $prof $conf -Force -ErrorAction SilentlyContinue
       [void](Set-WgcfEndpointIpv4 -Path $conf -Endpoint $endpoint)
+      # Mirror the WireGuard path: tear down any interface still bound to the
+      # previous account, bring this profile up, then prove the interface
+      # actually exists. `wg-quick up` can fail (elevation, a stale iface, a bad
+      # conf) and used to be reported as success unconditionally, which turned
+      # an activation failure into a phantom NET strike. Require both the up
+      # exit code and `wg show` to agree before calling it activated.
+      & wg-quick.exe down $conf *>$null 2>&1
       & wg-quick.exe up $conf *>$null 2>&1
+      $upOk = ($LASTEXITCODE -eq 0)
       Start-Sleep -Seconds 3
-      $activated = $true
+      $ifOk = $false
+      $wgExe = Get-Command wg.exe -ErrorAction SilentlyContinue
+      if ($wgExe) {
+        & $wgExe.Source show $script:WgcfTunnelName *>$null
+        $ifOk = ($LASTEXITCODE -eq 0)
+      }
+      $activated = ($upOk -and $ifOk)
+      if (-not $activated) { Write-Warn "  ${name}: wg-quick interface did not come up" }
     }
     Write-RotateTiming ("{0} activate" -f $name) $actSw.Elapsed.TotalSeconds
 
@@ -2202,7 +2816,10 @@ function Wgcf-TestAccount {
   while ((Get-Date) -lt $stop) {
     $trace = & curl.exe @traceArgs $traceUrl 2>$null
     $ip = ((@($trace) | Where-Object { $_ -match '^ip=' }) -replace '^ip=','') -join ''
-    if ($ip) { break }
+    # An ip= from the host/WARP route is not proof the account tunnel carries
+    # traffic; require a fresh handshake and bytes on the account interface.
+    if ($ip -and (Test-WgcfTunnelEgress -Ip $ip -Method $mode)) { break }
+    $ip = ''
     $elapsed = ((Get-Date) - $startedAt).TotalSeconds
     # A cold tunnel install can take several seconds to complete its first
     # handshake, but an unreachable peer stays dark. The first attempt gets the
@@ -2301,7 +2918,7 @@ function Wgcf-TestAccount {
     return [pscustomobject]@{ Code = 'MODEL'; Method = $mode }
   }
   Write-Warn ("  {0} on {1} - burned" -f $code, $ip)
-  return [pscustomobject]@{ Code = $code; Method = $mode }
+  return [pscustomobject]@{ Code = $code; Method = $mode; Prefix = (Get-EgressPrefixFromIp $ip) }
   }
 
   return [pscustomobject]@{ Code = 'NET'; Method = $mode }
@@ -2328,7 +2945,7 @@ function Reset-WarpBlockWgcf {
     return $false
   }
 
-  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000)) {
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'rotation')) {
     Write-Err 'another wgcf rotation or tunnel transition is in progress; try again'
     return $false
   }
@@ -2364,6 +2981,26 @@ function Reset-WarpBlockWgcf {
     if ($prePrefix) { Write-Info ("proactive rotate: current block {0}" -f $prePrefix) }
   }
 
+  # Lane-drain: a healthy tunnel is about to be replaced. Wait for the gateway
+  # lane to go idle so an in-flight request or open stream is not cut by the
+  # route swap. A proactive rotation (-Rotate) defers and keeps the current clean
+  # account if the lane stays busy; a forced rotation (wgcf-fresh / a burned
+  # block) drains best-effort and then proceeds, since moving off the bad block
+  # matters more than one cut.
+  if ($wgcfActive) {
+    $proactive = [bool]$Rotate
+    $drain = Wait-LaneIdle -TimeoutSec ([int]$script:WgcfDrainSec) -AllowSingleRequest:(-not $proactive)
+    if ($drain -ne 'idle') {
+      if ($proactive) {
+        Write-Warn 'rotation: gateway lane still busy - deferring (keeping the current clean account)'
+        return $true
+      }
+      Write-Warn 'rotation: gateway lane still busy - proceeding (forced rotation)'
+    } else {
+      Write-Info 'rotation: gateway lane idle - proceeding'
+    }
+  }
+
   # A WireGuard tunnel owns the default route; warp-cli must let go first.
   # Remember whether it was connected so we can restore it if rotation fails.
   # Stop-WarpCliForTunnel waits for it to actually leave Connected; Always On
@@ -2379,7 +3016,17 @@ function Reset-WarpBlockWgcf {
   }
 
   $regSw = [System.Diagnostics.Stopwatch]::StartNew()
-  Wgcf-Register -Count $MaxCycles | Out-Null
+  # Growth belongs to the clean-inventory policy (InventoryTarget), not to the
+  # rotation's MaxCycles budget: topping the profile count up to MaxCycles here
+  # created a second, conflicting target. A rotation now only bootstraps a truly
+  # empty pool and otherwise reuses what the inventory already provisioned;
+  # running out of accounts during the scan is handled by Auto-ScaleWarpPool
+  # -Force below. MaxCycles=0 stays preflight-only and never grows.
+  if ($MaxCycles -gt 0 -and (Get-WgcfProfileCount) -le 0) {
+    Wgcf-Register -Count 1 | Out-Null
+  } else {
+    try { Repair-WgcfEndpoints | Out-Null } catch { }
+  }
   Write-RotateTiming 'register' $regSw.Elapsed.TotalSeconds
 
   # Delete accounts already proven dead by earlier runs before this pass maps the
@@ -2436,6 +3083,8 @@ function Reset-WarpBlockWgcf {
     if ($idx -gt $maxIdx) { $maxIdx = $idx }
     if ($minIdx -eq 0 -or $idx -lt $minIdx) { $minIdx = $idx }
   }
+  $byName = @{}
+  foreach ($k in @($byIndex.Keys)) { $byName[$byIndex[$k].Name] = $byIndex[$k] }
   $coolingCount = @($all | Where-Object { (& $isBurned $_) -and -not (& $isQuarantined $_) }).Count
   $quarantinedCount = @($all | Where-Object { & $isQuarantined $_ }).Count
   if ($coolingCount -gt 0) {
@@ -2470,6 +3119,8 @@ function Reset-WarpBlockWgcf {
   $burned = @{}
   $stop = $false
   $success = $false
+  $probeDown = $false
+  $netRun = 0
 
   # Inventory-first pre-pass: a fresh clean 200 the audit already recorded is the
   # cheapest path to a different block. Try a bounded set whose recorded /64 is
@@ -2482,7 +3133,7 @@ function Reset-WarpBlockWgcf {
     $ap = Get-WgcfActivePrefix $state.active
     if ($ap) { $avoid += $ap }
     $preTries = 0
-    foreach ($e in @(Get-WgcfCleanInventory)) {
+    foreach ($e in @(Get-WgcfCleanInventory | Select-Object -First ([Math]::Max(1, [int]$script:VerifiedCleanWindow)))) {
       if ($success -or $stop -or $preTries -ge $preMax) { break }
       $preName = [string]$e.Name
       if (-not $preName -or $preName -eq $state.active) { continue }
@@ -2503,29 +3154,100 @@ function Reset-WarpBlockWgcf {
       Record-AccountAttempt $preName $code $pfx
       if ($code -eq '200') { $success = $true; break }
       if ($code -eq 'MODEL') { $stop = $true; break }
-      if ($code -eq '429') { Record-AccountBurn $preName $Model $code; $burned[$preName] = $true; continue }
+      if ($code -eq '429') {
+        Record-AccountBurn $preName $Model $code
+        $burned[$preName] = $true
+        if ((Get-Wgcf429Streak $preName) -ge 2) {
+          [void](Remove-WgcfAccount $preName 'burned (quota)' $state.active -RefillWeight $script:RefillBurnWeight)
+        } else {
+          Write-Info ("  {0}: 429 strike 1/2 - cooling, keeping the key" -f $preName)
+        }
+        continue
+      }
     }
   }
 
-  while (-not $success -and -not $stop -and $next -ge 1 -and $next -le $maxIdx -and $attempts -lt $MaxCycles) {
-    $idxNow = $next
-    $next = $idxNow + 1
-    $d = if ($byIndex.ContainsKey($idxNow)) { $byIndex[$idxNow] } else { $null }
+  # Userspace parallel pre-scan: the serial scan installs a tunnel per account
+  # (~7-13s each), so a stale clean window costs minutes before a live block is
+  # found. Probe a bounded set through wireproxy first - no tunnel, no route
+  # change - and try only the /64s that answered 200. The real activation test
+  # stays authoritative: the pre-scan never deletes or burns anything, it only
+  # orders the scan.
+  $prefer = New-Object System.Collections.ArrayList
+  $preScanMax = [int]$script:RotationPreScanBatch
+  if (-not $success -and -not $stop -and $preScanMax -gt 0 -and $byIndex.Count -gt 1) {
+    $wpExe = Get-WireproxyExe
+    if ($wpExe) {
+      $scanCands = New-Object System.Collections.ArrayList
+      foreach ($k in @($byIndex.Keys | Sort-Object)) {
+        if ($scanCands.Count -ge $preScanMax) { break }
+        $cd = $byIndex[$k]
+        if (-not $cd) { continue }
+        if ($cd.Name -eq $state.active) { continue }
+        if ($tested.ContainsKey($cd.Name)) { continue }
+        if ($burned.ContainsKey($cd.Name)) { continue }
+        if (& $isBurned $cd) { continue }
+        if (& $isQuarantined $cd) { continue }
+        if (Test-WgcfAccountPinned $cd.Name $state.active) { continue }
+        if (-not (Test-Path (Join-Path $cd.FullName 'wgcf-profile.conf'))) { continue }
+        [void]$scanCands.Add([pscustomobject]@{ Name = $cd.Name; Dir = $cd.FullName })
+      }
+      if ($scanCands.Count -gt 1) {
+        Write-Info ("rotation pre-scan: probing {0} account(s) via userspace wireproxy..." -f $scanCands.Count)
+        $wave = @(Invoke-WgcfParallelWave -Accounts @($scanCands) -Model $Model -Wireproxy $wpExe)
+        foreach ($wr in $wave) {
+          if ($wr.Code -ne '200') { continue }
+          if ($tested.ContainsKey([string]$wr.Name)) { continue }
+          [void]$prefer.Add([string]$wr.Name)
+          Record-AccountAttempt ([string]$wr.Name) '200' ([string]$wr.Prefix)
+        }
+        if ($prefer.Count -gt 0) {
+          Write-Info ("rotation pre-scan: {0} account(s) answered 200 - activating them first" -f $prefer.Count)
+        } else {
+          Write-Info 'rotation pre-scan: no clean block in the batch - falling back to the serial scan'
+        }
+      }
+    }
+  }
+
+  $preferIdx = 0
+  while (-not $success -and -not $stop -and $attempts -lt $MaxCycles -and
+         (($preferIdx -lt $prefer.Count) -or ($next -ge 1 -and $next -le $maxIdx))) {
+    # Drain the parallel pre-scan hits before touching the cursor, so a verified
+    # clean /64 is activated in one tunnel install instead of walking dead ones.
+    $d = $null
+    while ($preferIdx -lt $prefer.Count) {
+      $pn = [string]$prefer[$preferIdx]
+      $preferIdx++
+      if ($tested.ContainsKey($pn)) { continue }
+      if ($byName.ContainsKey($pn)) { $d = $byName[$pn]; break }
+    }
+    if (-not $d) {
+      $idxNow = $next
+      $next = $idxNow + 1
+      $d = if ($byIndex.ContainsKey($idxNow)) { $byIndex[$idxNow] } else { $null }
+    }
     if (-not $d) { continue }
     if ($tested.ContainsKey($d.Name)) { continue }
     # Recycle, don't just skip: a quarantined or still-burned account only
     # wastes a slot. The active account and pinned backups are refused inside
-    # Remove-WgcfAccount, and a fresh 429 from this pass is not in $burnMap yet,
-    # so a just-burned account survives to be recycled by a later pass.
+    # Remove-WgcfAccount. Each successful removal books a refill obligation (a
+    # burn is over-replaced so the pool grows a buffer; a dead block is simply
+    # replaced).
     if (& $isQuarantined $d) {
       Write-Info ("  {0}: quarantined - recycling" -f $d.Name)
-      [void](Remove-WgcfAccount $d.Name 'quarantined' $state.active)
+      [void](Remove-WgcfAccount $d.Name 'quarantined' $state.active -RefillWeight $script:RefillDeadWeight)
       continue
     }
     if (& $isBurned $d) {
       Write-Info ("  {0}: still burned - recycling" -f $d.Name)
-      [void](Remove-WgcfAccount $d.Name 'burned' $state.active)
+      [void](Remove-WgcfAccount $d.Name 'burned' $state.active -RefillWeight $script:RefillBurnWeight)
       continue
+    }
+    if (Test-WgcfUseRequestPending) {
+      Write-Warn '  a forced pick is pending - stopping rotation so the pick can take the wire'
+      $stop = $true
+      break
     }
     $tested[$d.Name] = $true
     $attempts++
@@ -2534,10 +3256,22 @@ function Reset-WarpBlockWgcf {
     $code = $res.Code
     $pfx = if ($res.PSObject.Properties['Prefix']) { [string]$res.Prefix } else { '' }
     Record-AccountAttempt $d.Name $code $pfx
+    if ($code -ne 'NET') { $netRun = 0 }
     if ($code -eq '200') { $success = $true; break }
     if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
     if ($code -eq 'MODEL') { $stop = $true; break }
-    if ($code -eq '429') { Record-AccountBurn $d.Name $Model $code; $burned[$d.Name] = $true; continue }
+    if ($code -eq '429') {
+      Record-AccountBurn $d.Name $Model $code
+      $burned[$d.Name] = $true
+      # One 429 is an ephemeral block assignment, not a dead key: keep it cooling
+      # and only recycle after the second consecutive 429.
+      if ((Get-Wgcf429Streak $d.Name) -ge 2) {
+        [void](Remove-WgcfAccount $d.Name 'burned (quota)' $state.active -RefillWeight $script:RefillBurnWeight)
+      } else {
+        Write-Info ("  {0}: 429 strike 1/2 - cooling, keeping the key" -f $d.Name)
+      }
+      continue
+    }
     if ($code -eq 'ACT') {
       $rec = if ($attemptMap.ContainsKey($d.Name)) { $attemptMap[$d.Name] } else { @{ Last = [int64]0; Err = 0; Act = 0 } }
       $rec.Err = [int]$rec.Err + 1
@@ -2545,17 +3279,27 @@ function Reset-WarpBlockWgcf {
       $rec.Last = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       $attemptMap[$d.Name] = $rec
       if ([int]$rec.Err -ge $script:DeadAfterErrors) {
-        [void](Remove-WgcfAccount $d.Name ("{0} activation errors" -f [int]$rec.Err) $state.active)
+        [void](Remove-WgcfAccount $d.Name ("{0} activation errors" -f [int]$rec.Err) $state.active -RefillWeight $script:RefillDeadWeight)
       }
       continue
     }
     if ($code -eq 'NET') {
-      $streak = Get-WgcfNetStreak $d.Name
-      if ($streak -ge $script:RecycleNetStrikes) {
-        [void](Remove-WgcfAccount $d.Name ("unreachable {0}x in a row" -f $streak) $state.active)
-      } else {
-        Write-Info ("  {0}: unreachable ({1}/{2}) - recycling on the next strike" -f $d.Name, $streak, $script:RecycleNetStrikes)
+      # Wgcf-TestAccount already cycled 2+ ports before reporting NET, but a
+      # tunnel NET can also be warp-cli reclaiming the route mid-install. Recycle
+      # only when the probe path is healthy and this is the second separate
+      # failure. Three NET verdicts in a row with no clean outcome is the probe
+      # path, not the pool, so stop deleting and let the restore put the wire back.
+      $netRun++
+      if ($netRun -ge [int]$script:NetStormLimit) {
+        Write-Warn ("  {0}: {1} NET verdicts in a row with no clean block - probe path looks down; keeping the rest of the pool" -f $d.Name, $netRun)
+        $probeDown = $true
+        break
       }
+      if (-not (Test-WgcfNetDeletable $d.Name)) {
+        Write-Info ("  {0}: NET not proven dead twice (or probe path suspect) - keeping the key" -f $d.Name)
+        continue
+      }
+      [void](Remove-WgcfAccount $d.Name 'unreachable (rotation)' $state.active -RefillWeight $script:RefillDeadWeight)
     }
   }
 
@@ -2563,7 +3307,7 @@ function Reset-WarpBlockWgcf {
   # sweep already dropped accounts that stayed burned or unreachable; growth now
   # registers a fresh batch (evicting a dead account first when the pool is at
   # the cap) and the next pass re-sweeps from the lowest surviving index.
-  if (-not $success -and -not $stop -and $next -gt $maxIdx -and $MaxCycles -gt 0 -and $script:AutoGrowOnExhaust) {
+  if (-not $success -and -not $stop -and -not $probeDown -and $next -gt $maxIdx -and $MaxCycles -gt 0 -and $script:AutoGrowOnExhaust) {
     Write-WgcfScan ($maxIdx + 1) $scanPass $maxIdx 'asc'
     Write-Warn 'ascending scan reached the last account with no clean block - growing the wgcf pool'
     Auto-ScaleWarpPool -Model $Model -Force
@@ -2576,12 +3320,14 @@ function Reset-WarpBlockWgcf {
     }
     # Rebuild the index map: Auto-Scale may have recycled accounts below the top.
     $byIndex = @{}
+    $byName = @{}
     $minIdx = 0
     foreach ($d in @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
       Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-profile.conf') })) {
       $idx = Get-AccountIndex $d.Name
       if ($idx -lt 1) { continue }
       $byIndex[$idx] = $d
+      $byName[$d.Name] = $d
       if ($minIdx -eq 0 -or $idx -lt $minIdx) { $minIdx = $idx }
     }
     if ($newMax -gt $oldMax) {
@@ -2593,6 +3339,11 @@ function Reset-WarpBlockWgcf {
         $d = if ($byIndex.ContainsKey($j)) { $byIndex[$j] } else { $null }
         if (-not $d -or -not (Test-Path (Join-Path $d.FullName 'wgcf-profile.conf'))) { continue }
         if ($tested.ContainsKey($d.Name)) { continue }
+        if (Test-WgcfUseRequestPending) {
+          Write-Warn '  a forced pick is pending - stopping the fresh batch so the pick can take the wire'
+          $stop = $true
+          break
+        }
         $tested[$d.Name] = $true
         $growTests++
         Write-Info ("wgcf grow cycle {0}: testing {1}..." -f $growTests, $d.Name)
@@ -2600,10 +3351,20 @@ function Reset-WarpBlockWgcf {
         $code = $res.Code
         $pfx = if ($res.PSObject.Properties['Prefix']) { [string]$res.Prefix } else { '' }
         Record-AccountAttempt $d.Name $code $pfx
+        if ($code -ne 'NET') { $netRun = 0 }
         if ($code -eq '200') { $success = $true; break }
         if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
         if ($code -eq 'MODEL') { $stop = $true; break }
-        if ($code -eq '429') { Record-AccountBurn $d.Name $Model $code; $burned[$d.Name] = $true; continue }
+        if ($code -eq '429') {
+      Record-AccountBurn $d.Name $Model $code
+      $burned[$d.Name] = $true
+      if ((Get-Wgcf429Streak $d.Name) -ge 2) {
+        [void](Remove-WgcfAccount $d.Name 'burned (quota)' $state.active -RefillWeight $script:RefillBurnWeight)
+      } else {
+        Write-Info ("  {0}: 429 strike 1/2 - cooling, keeping the key" -f $d.Name)
+      }
+      continue
+    }
         if ($code -eq 'ACT') {
           $rec = if ($attemptMap.ContainsKey($d.Name)) { $attemptMap[$d.Name] } else { @{ Last = [int64]0; Err = 0; Act = 0 } }
           $rec.Err = [int]$rec.Err + 1
@@ -2611,15 +3372,22 @@ function Reset-WarpBlockWgcf {
           $rec.Last = [DateTimeOffset]::Now.ToUnixTimeSeconds()
           $attemptMap[$d.Name] = $rec
           if ([int]$rec.Err -ge $script:DeadAfterErrors) {
-            [void](Remove-WgcfAccount $d.Name ("{0} activation errors" -f [int]$rec.Err) $state.active)
+            [void](Remove-WgcfAccount $d.Name ("{0} activation errors" -f [int]$rec.Err) $state.active -RefillWeight $script:RefillDeadWeight)
           }
           continue
         }
         if ($code -eq 'NET') {
-          $streak = Get-WgcfNetStreak $d.Name
-          if ($streak -ge $script:RecycleNetStrikes) {
-            [void](Remove-WgcfAccount $d.Name ("unreachable {0}x in a row" -f $streak) $state.active)
+          $netRun++
+          if ($netRun -ge [int]$script:NetStormLimit) {
+            Write-Warn ("  {0}: {1} NET verdicts in a row - probe path looks down; keeping the rest of the fresh batch" -f $d.Name, $netRun)
+            $probeDown = $true
+            break
           }
+          if (-not (Test-WgcfNetDeletable $d.Name)) {
+            Write-Info ("  {0}: NET not proven dead twice (or probe path suspect) - keeping the key" -f $d.Name)
+            continue
+          }
+          [void](Remove-WgcfAccount $d.Name 'unreachable (fresh)' $state.active -RefillWeight $script:RefillDeadWeight)
         }
       }
     }
@@ -2630,13 +3398,30 @@ function Reset-WarpBlockWgcf {
   if (-not $stop) { Write-WgcfScan ([Math]::Max($next, 1)) $scanPass $maxIdx 'asc' }
 
   $ErrorActionPreference = $prev
-  if ($success) { return $true }
+  if ($success) {
+    # End-of-pass refill point: a clean block now holds the wire, so any
+    # exhaustion debt booked this run (or by an earlier crashed sweep) can be
+    # settled. Donor registration flips the tunnel, which is why it waits until
+    # traffic is safe on a verified account.
+    if ($script:RefillOnExhaust) { [void](Invoke-WgcfRefillDebt -Model $Model) }
+    return $true
+  }
   if ($stop) {
+    if (Test-WgcfUseRequestPending) {
+      Write-Info 'rotation: a forced pick is pending - leaving the wire to it'
+      return $false
+    }
     if ($warpWasConnected -and (Test-Path $warp)) {
       Write-Info 'restoring warp-cli egress...'
       & $warp --accept-tos connect *>$null 2>&1
     }
     Write-Err 'model error is not a burned block; stopping rotation'
+    return $false
+  }
+  # A pick that landed during the pass already put its account on the wire.
+  # Restoring the pre-run account here would silently undo the operator's choice.
+  if (Test-WgcfUseRequestPending) {
+    Write-Info 'rotation: a forced pick took the wire - not restoring a previous account'
     return $false
   }
 
@@ -2706,7 +3491,7 @@ function Wgcf-Resume {
     Write-Warn 'activating a WireGuard tunnel needs an elevated shell (Run as Administrator)'
     return $false
   }
-  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000)) {
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'resume')) {
     Write-Err 'another wgcf rotation or tunnel transition is in progress; try again'
     return $false
   }
@@ -2745,12 +3530,13 @@ function Wgcf-Resume {
       while ((Get-Date) -lt $deadline) {
         $trace = & curl.exe -6 -s --noproxy '*' --max-time 4 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null
         $ip = ((@($trace) | Where-Object { $_ -match '^ip=' }) -replace '^ip=', '') -join ''
-        if ($ip) { break }
+        if ($ip -and (Test-WgcfTunnelEgress -Ip $ip -Method $mode)) { break }
+        $ip = ''
         Start-Sleep -Milliseconds 400
       }
     }
 
-    if ($started -and $ip) {
+    if ($started -and $ip -and (Test-WgcfTunnelEgress -Ip $ip -Method $mode)) {
       Write-WgcfState $state.active $mode
       Write-Ok ("wgcf account {0} restored (egress {1})" -f $state.active, $ip)
       return $true
@@ -2808,6 +3594,10 @@ function New-WgcfWireproxyConf {
   if ($pm.Success) { $hostPart = $pm.Groups[1].Value }
   $endpoint = '{0}:{1}' -f $hostPart, $EndpointPort
   $text = [regex]::Replace($text, '(?m)^\s*Endpoint\s*=[^\r\n]*', ('Endpoint = ' + $endpoint))
+  # Force an IPv4 resolver inside the probe tunnel. wgcf profiles list the IPv6
+  # 1.1.1.1 resolvers first, and name resolution over those times out inside many
+  # short-lived userspace tunnels, which turns a healthy block into a false NET.
+  $text = [regex]::Replace($text, '(?m)^\s*DNS\s*=[^\r\n]*', 'DNS = 1.1.1.1, 1.0.0.1')
   $text = $text.TrimEnd() + "`r`n`r`n[http]`r`nBindAddress = 127.0.0.1:$Port`r`n"
   $conf = Join-Path $Dir ("wp-{0}-{1}.conf" -f $EndpointPort, $Port)
   [System.IO.File]::WriteAllText($conf, $text, (New-Object System.Text.UTF8Encoding($false)))
@@ -2841,6 +3631,13 @@ function Invoke-WgcfParallelWave {
   $results = New-Object System.Collections.ArrayList
   try {
     for ($start = 0; $start -lt $Accounts.Count; $start += $Concurrency) {
+      # A forced pick outranks the sweep. Userspace probes do not hold the
+      # tunnel lock, so without this a pick could land mid-wave and then be
+      # overwritten by the sweep's restore. Stop before the next group.
+      if (Test-WgcfUseRequestPending) {
+        Write-Info '  a forced pick is pending - stopping the probe wave'
+        break
+      }
       $end = [Math]::Min($start + $Concurrency, $Accounts.Count) - 1
       $slice = @($Accounts[$start..$end])
       $slots = New-Object System.Collections.ArrayList
@@ -2974,24 +3771,182 @@ function Invoke-WgcfParallelWave {
 # delete evidence: a probe or model error is not a dead account. Remove-WgcfAccount
 # still enforces the active/pinned/last-two guards.
 function Invoke-WgcfParallelAction {
-  param([string]$Name, [string]$Code, [string]$Prefix = '', [string]$Model = 'deepseek-v4.1-flash-free', [string]$Active = '', [switch]$NoDelete)
+  param([string]$Name, [string]$Code, [string]$Prefix = '', [string]$Model = 'deepseek-v4.1-flash-free', [string]$Active = '', [switch]$NoDelete, [switch]$Suspect)
   if (-not $Name) { return }
-  Record-AccountAttempt $Name $Code $Prefix
+  # A NET coming from a sweep that could not prove the probe path is healthy says
+  # nothing about the account. Do not write it to attempts.log: the streak counter
+  # and the reap both read that log, so recording an outage as a strike turns a
+  # temporary probe failure into a permanent "unreachable 2x" delete.
+  if ($Suspect -and $Code -eq 'NET') {
+    Write-Info ("  {0}: unreachable (probe path suspect - verdict not recorded)" -f $Name)
+    return
+  }
+  # -NoDelete is observation only: no attempts/burns rows, because both feed the
+  # reap. A read-only refresh must not poison the next pass into deleting a key.
+  if (-not $NoDelete) { Record-AccountAttempt $Name $Code $Prefix }
+  # A forced pick can land mid-slice (userspace probes hold no tunnel lock), so
+  # never delete the account that owns the wire right now.
+  $activeNow = [string](Read-WgcfState).active
+  $guard = if ($Active) { $Active } else { $activeNow }
+  $isActive = ([bool]$activeNow -and $Name -eq $activeNow) -or ([bool]$guard -and $Name -eq $guard)
   switch ($Code) {
     '200'   { Write-Ok ("  {0}: clean inventory ({1})" -f $Name, $Prefix) }
     '429'   {
       Write-Warn ("  {0}: burned (429)" -f $Name)
+      if ($NoDelete) { Write-Info ("  {0}: 429 (kept, no-delete)" -f $Name); break }
       Record-AccountBurn $Name $Model '429'
-      if (-not $NoDelete) { [void](Remove-WgcfAccount $Name 'burned (parallel)' $Active) }
+      # One 429 is an ephemeral block assignment, not a dead key; recycle only on
+      # the second consecutive 429 for the key (see Get-Wgcf429Streak).
+      if ($isActive) { Write-Info ("  {0}: 429 but on the wire - keeping" -f $Name) }
+      elseif ((Get-Wgcf429Streak $Name) -ge 2) {
+        [void](Remove-WgcfAccount $Name 'burned (parallel)' $guard -RefillWeight $script:RefillBurnWeight)
+      } else {
+        Write-Info ("  {0}: 429 strike 1/2 - cooling, keeping the key" -f $Name)
+      }
     }
     'NET'   {
       if ($NoDelete) { Write-Info ("  {0}: unreachable (kept, no-delete)" -f $Name) }
-      else { [void](Remove-WgcfAccount $Name 'unreachable (parallel)' $Active) }
+      elseif ($isActive) { Write-Info ("  {0}: unreachable but on the wire - keeping" -f $Name) }
+      else { [void](Remove-WgcfAccount $Name 'unreachable (parallel)' $guard -RefillWeight $script:RefillDeadWeight) }
     }
     'MODEL' { Write-Warn ("  {0}: model unavailable - kept" -f $Name) }
     'ACT'   { Write-Info ("  {0}: activation error - kept" -f $Name) }
     default { Write-Info ("  {0}: {1} - kept" -f $Name, $Code) }
   }
+}
+
+# Pick an account the pool already trusts to probe when an entire batch comes
+# back NET. It must never be the account on the wire: a second tunnel with the
+# same key can steal the peer endpoint and cut the live egress. Pinned keep
+# accounts are preferred (they are the last known-good backups and are not on the
+# wire), then the freshest stored-clean account that the sweep did not test.
+# Durable probe-path health, written by every userspace sweep. ok=false means the
+# last run could not prove the path carries traffic (every probe NET with no
+# healthy control), so NET streaks from that window are not proof of a dead /64.
+function Write-WgcfProbeHealth {
+  param([bool]$Ok, [string]$Detail = '')
+  try {
+    if (-not (Test-Path $wgcfDir)) { return }
+    $o = [ordered]@{ ts = [DateTimeOffset]::Now.ToUnixTimeSeconds(); ok = [bool]$Ok; detail = [string]$Detail }
+    $tmp = "$script:ProbeHealthFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:ProbeHealthFile -Force
+  } catch {}
+}
+
+function Read-WgcfProbeHealth {
+  $r = @{ Ok = $null; Ts = [int64]0; Detail = '' }
+  if (-not (Test-Path -LiteralPath $script:ProbeHealthFile)) { return $r }
+  try {
+    $j = Get-Content -LiteralPath $script:ProbeHealthFile -Raw | ConvertFrom-Json
+    if ($j.PSObject.Properties.Name -contains 'ok') { $r.Ok = [bool]$j.ok }
+    if ($j.PSObject.Properties.Name -contains 'ts') { $r.Ts = [int64]$j.ts }
+    if ($j.PSObject.Properties.Name -contains 'detail') { $r.Detail = [string]$j.detail }
+  } catch {}
+  return $r
+}
+
+# True only while the newest sweep's "path is down" verdict is still fresh. A
+# stale or optimistic record never blocks a reap, so real deaths are still
+# collected once a healthy sweep proves them.
+function Test-WgcfProbePathDown {
+  $h = Read-WgcfProbeHealth
+  if ($null -eq $h.Ok -or $h.Ok) { return $false }
+  $age = ([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$h.Ts
+  return ($age -lt [int64]$script:ProbeHealthSec)
+}
+
+# Rotation sees a NET only after Wgcf-TestAccount cycled its ports. That is enough
+# for the userspace sweep (wireproxy egress is authoritative), but a tunnel NET
+# can also be warp-cli reclaiming the route mid-install. Recycle only when the
+# probe path was healthy and the account has now failed two separate tests,
+# matching the evidence-based reaper.
+function Test-WgcfNetDeletable {
+  param([string]$Name)
+  if (-not $Name) { return $false }
+  if (Test-WgcfProbePathDown) { return $false }
+  return ((Get-WgcfNetStreak $Name) -ge [int]$script:RecycleNetStrikes)
+}
+
+function Get-WgcfProbeControlAccount {
+  param([object[]]$Exclude = @())
+  $skip = @{}
+  foreach ($n in @($Exclude)) { if ($n) { $skip[[string]$n] = $true } }
+  $active = [string](Read-WgcfState).active
+  if ($active) { $skip[$active] = $true }
+  foreach ($n in @($script:KeepAccounts)) {
+    if ($skip.ContainsKey($n)) { continue }
+    if (Test-Path (Join-Path (Join-Path $wgcfDir $n) 'wgcf-profile.conf')) { return $n }
+  }
+  foreach ($e in @(Get-WgcfCleanInventory)) {
+    if ($skip.ContainsKey($e.Name)) { continue }
+    if (Test-Path (Join-Path (Join-Path $wgcfDir $e.Name) 'wgcf-profile.conf')) { return $e.Name }
+  }
+  return ''
+}
+
+function Read-WgcfProbeStorm {
+  $r = @{ Count = 0; Names = '' }
+  if (-not (Test-Path -LiteralPath $script:ProbeStormFile)) { return $r }
+  try {
+    $j = Get-Content -LiteralPath $script:ProbeStormFile -Raw | ConvertFrom-Json
+    if ($j.PSObject.Properties.Name -contains 'count') { $r.Count = [int]$j.count }
+    if ($j.PSObject.Properties.Name -contains 'names') { $r.Names = [string]$j.names }
+  } catch {}
+  return $r
+}
+
+function Write-WgcfProbeStorm([int]$Count, [string]$Names) {
+  try {
+    if (-not (Test-Path $wgcfDir)) { return }
+    $o = [pscustomobject]@{ ts = [DateTimeOffset]::Now.ToUnixTimeSeconds(); count = [int]$Count; names = [string]$Names }
+    $tmp = "$script:ProbeStormFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:ProbeStormFile -Force
+  } catch {}
+}
+
+# Decide whether an all-NET sweep is a probe-path outage (keep the pool) or real
+# per-account deaths (reap them and let the refill loop replace them). Returns a
+# scalar [bool] that is $true only when the deaths are believed real; logs go to
+# the host so a caller's return value stays a scalar.
+function Test-WgcfNetDeathsReal {
+  param([object[]]$Exclude = @(), [string]$Model = 'deepseek-v4.1-flash-free', [string]$Wireproxy = '')
+  $names = (@($Exclude) | Sort-Object) -join ','
+  $streak = Read-WgcfProbeStorm
+  $count = if ($streak.Names -eq $names) { [int]$streak.Count + 1 } else { 1 }
+  $control = Get-WgcfProbeControlAccount -Exclude $Exclude
+  if ($control) {
+    if (-not $Wireproxy) { $Wireproxy = Get-WireproxyExe }
+    $dir = Join-Path $wgcfDir $control
+    $r = @(Invoke-WgcfParallelWave -Accounts @([pscustomobject]@{ Name = $control; Dir = $dir }) -Model $Model -Wireproxy $Wireproxy)
+    $code = if ($r.Count -gt 0) { [string]$r[0].Code } else { 'ERR' }
+    if ($code -eq '200') {
+      Write-WgcfProbeStorm 0 ''
+      Write-Info ("  probe-path control: {0} carried traffic - the NET verdicts are real per-account deaths" -f $control)
+      return $true
+    }
+    Write-Info ("  probe-path control: {0} returned {1} - the probe path looks down" -f $control, $code)
+  } else {
+    Write-Info '  probe-path control: no trusted non-active account to test'
+  }
+  # A fresh durable "path is down" verdict outranks the local streak. During an
+  # outage every sweep is all-NET, so three of them in a row over the same blocks
+  # must not be read as real deaths - that is exactly the mass-reap we are
+  # guarding against. Reset the streak so it starts clean once the path recovers.
+  if (Test-WgcfProbePathDown) {
+    Write-Info '  probe path: a recent sweep saw the path down - keeping the pool'
+    Write-WgcfProbeStorm 0 ''
+    return $false
+  }
+  Write-WgcfProbeStorm $count $names
+  if ($count -ge [int]$script:ProbeStormStreak) {
+    Write-Warn ("  probe path: {0} consecutive all-NET sweep(s) over the same accounts - treating the blocks as dead" -f $count)
+    Write-WgcfProbeStorm 0 ''
+    return $true
+  }
+  Write-Info ("  probe path: all-NET sweep {0}/{1} - keeping the pool until a later sweep confirms" -f $count, [int]$script:ProbeStormStreak)
+  return $false
 }
 
 # Fill the clean inventory without touching the wire. Candidates are the ones
@@ -3045,31 +4000,46 @@ function Invoke-WgcfParallelCheck {
   if ($Batch -gt 0 -and $candidates.Count -gt $Batch) { $candidates = @($candidates | Select-Object -First $Batch) }
   if ($candidates.Count -eq 0) {
     Write-Info $(if ($Rescan) { 'rescan: no stored clean accounts to test' } else { 'parallel check: nothing to test' })
-    return [pscustomobject]@{ Tested = 0; Clean = 0; Dead = 0; Inventory = [int]@(Get-WgcfCleanAccounts).Count }
+    return [pscustomobject]@{ Tested = 0; Clean = 0; Dead = 0; Inventory = [int]@(Get-WgcfCleanAccounts).Count; ProbeDown = $false }
   }
   $accts = @($candidates | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Dir = $_.FullName } })
   $label = if ($Rescan) { 'rescan' } else { 'parallel check' }
   Write-Info ("{0}: {1} account(s), {2} at a time, {3} port(s)" -f $label, $accts.Count, $script:ParallelConcurrency, $script:ParallelNetPorts)
   $results = @(Invoke-WgcfParallelWave -Accounts $accts -Model $Model -Wireproxy $wp)
-  # A sweep where every probe came back NET is almost always the probe path
-  # (wireproxy / nested WireGuard / a transient endpoint outage), not the
-  # accounts: keep them rather than wipe a healthy pool on infrastructure
-  # failure. Real per-account NETs (a mixed sweep) still delete.
+  # A sweep where every probe came back NET is ambiguous: the blocks may all be
+  # dead, or the probe path (wireproxy / nested WireGuard / a transient endpoint
+  # outage) may be down. A control probe of a trusted account resolves it, so a
+  # genuinely dead verified window is reaped and refilled instead of being
+  # mistaken for a permanent probe outage.
   $netCount = @($results | Where-Object { $_.Code -eq 'NET' }).Count
-  $probeDown = ($results.Count -ge 2 -and $netCount -eq $results.Count)
-  if ($probeDown) {
-    Write-Warn ("{0}: all {1} probe(s) returned NET - treating as probe-path failure; keeping accounts" -f $label, $netCount)
+  # Any sweep with a meaningful NET share is ambiguous: a single NET during an
+  # outage must not be read as a dead /64, and a partial mix can also be a shared
+  # endpoint outage. Probe a trusted control when at least half the batch is NET.
+  $needsControl = ($results.Count -ge 1 -and $netCount -gt 0 -and $netCount -ge [int][Math]::Ceiling($results.Count / 2))
+  $probeDown = $false
+  if ($needsControl -and -not $NoDelete) {
+    $real = Test-WgcfNetDeathsReal -Exclude @($results | ForEach-Object { $_.Name }) -Model $Model -Wireproxy $wp
+    if ($real) {
+      Write-Warn ("{0}: {1}/{2} probe(s) returned NET, confirmed by a control probe or repeated identical sweeps - reaping the dead blocks" -f $label, $netCount, $results.Count)
+    } else {
+      $probeDown = $true
+      Write-Warn ("{0}: {1}/{2} probe(s) returned NET and the probe path is suspect - keeping accounts" -f $label, $netCount, $results.Count)
+    }
   }
+  # Persist the path verdict so a later reap-before-probe pass (autoscale) can
+  # tell an outage streak from a genuine death streak across processes. A
+  # read-only sweep never writes it.
+  if (-not $NoDelete) { Write-WgcfProbeHealth (-not $probeDown) ("{0}: {1}/{2} NET" -f $label, $netCount, $results.Count) }
   $skipDelete = [bool]($NoDelete -or $probeDown)
   foreach ($r in $results) {
-    Invoke-WgcfParallelAction -Name $r.Name -Code $r.Code -Prefix $r.Prefix -Model $Model -Active $active -NoDelete:$skipDelete
+    Invoke-WgcfParallelAction -Name $r.Name -Code $r.Code -Prefix $r.Prefix -Model $Model -Active $active -NoDelete:$skipDelete -Suspect:$probeDown
   }
   $reaped = if ($skipDelete) { 0 } else { Invoke-WgcfPoolReap -Model $Model -Active $active }
   $clean = @($results | Where-Object { $_.Code -eq '200' }).Count
   $dead = @($results | Where-Object { $_.Code -eq 'NET' -or $_.Code -eq '429' }).Count
   $inv = [int]@(Get-WgcfCleanAccounts).Count
   Write-Host ("[oc2api] {0}: tested={1} clean={2} dead={3} reaped={4} inventory={5}" -f $label, $results.Count, $clean, $dead, $reaped, $inv)
-  return [pscustomobject]@{ Tested = $results.Count; Clean = $clean; Dead = $dead; Reaped = $reaped; Inventory = $inv }
+  return [pscustomobject]@{ Tested = $results.Count; Clean = $clean; Dead = $dead; Reaped = $reaped; Inventory = $inv; ProbeDown = [bool]$probeDown }
 }
 
 # Inventory sweep: test a small batch of non-active, non-pinned accounts to keep
@@ -3092,7 +4062,7 @@ function Wgcf-Audit {
       if (Test-Path -LiteralPath $wgcfUseRequestFile) {
         $ts = [int64]0
         $raw = Get-Content -LiteralPath $wgcfUseRequestFile -Raw -ErrorAction SilentlyContinue
-        if ([int64]::TryParse(([string]$raw).Trim(), [ref]$ts) -and ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - $ts) -lt 120)) {
+        if ([int64]::TryParse(([string]$raw).Trim(), [ref]$ts) -and ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - $ts) -lt [int]$script:UseRequestTtlSec)) {
           Write-Info 'audit: a forced pick is pending - yielding'
           return [pscustomobject]@{ Tested = 0; Clean = 0; Dead = 0; Reaped = 0; Inventory = [int]@(Get-WgcfCleanAccounts).Count; Yielded = $true }
         }
@@ -3100,7 +4070,10 @@ function Wgcf-Audit {
     } catch {}
     $pr = Invoke-WgcfParallelCheck -Model $Model -Batch $Batch
     if ($pr) {
-      $reaped = Invoke-WgcfPoolReap -Model $Model
+      # Only reap when the sweep proved the probe path healthy; an all-NET sweep
+      # is an outage (the check already kept the accounts), so reaping now would
+      # delete blocks on a streak that a broken probe produced.
+      $reaped = if ([bool]$pr.ProbeDown) { 0 } else { Invoke-WgcfPoolReap -Model $Model }
       return [pscustomobject]@{ Tested = $pr.Tested; Clean = $pr.Clean; Dead = $pr.Dead; Reaped = $reaped; Inventory = $pr.Inventory; Yielded = $false }
     }
   }
@@ -3158,6 +4131,7 @@ function Wgcf-Audit {
   $clean = 0
   $dead = 0
   $yielded = $false
+  $netAccounts = @()
   foreach ($d in $candidates) {
     if ($tested -ge $Batch) { break }
     # A forced pick writes this marker before waiting for the lock; step aside so
@@ -3166,7 +4140,7 @@ function Wgcf-Audit {
       if (Test-Path -LiteralPath $wgcfUseRequestFile) {
         $ts = [int64]0
         $raw = Get-Content -LiteralPath $wgcfUseRequestFile -Raw -ErrorAction SilentlyContinue
-        if ([int64]::TryParse(([string]$raw).Trim(), [ref]$ts) -and (($now - $ts) -lt 120)) {
+        if ([int64]::TryParse(([string]$raw).Trim(), [ref]$ts) -and (($now - $ts) -lt [int]$script:UseRequestTtlSec)) {
           Write-Info 'audit: a forced pick is pending - yielding'
           $yielded = $true
           break
@@ -3175,7 +4149,7 @@ function Wgcf-Audit {
     } catch {}
     # Never hold the tunnel while another transition owns it. Zero wait keeps the
     # audit non-blocking; it simply resumes on a later sweep.
-    if (-not (Enter-WgcfTunnelLock -TimeoutMs 0)) {
+    if (-not (Enter-WgcfTunnelLock -TimeoutMs 0 -Label 'audit')) {
       Write-Info 'audit: tunnel is busy - yielding'
       $yielded = $true
       break
@@ -3189,16 +4163,32 @@ function Wgcf-Audit {
       Record-AccountAttempt $d.Name $code $pfx
       if ($code -eq '200') { $clean++ }
       elseif ($code -eq '429') { Record-AccountBurn $d.Name $Model $code; $dead++ }
-      elseif ($code -eq 'NET' -or $code -eq 'ACT') { $dead++ }
+      elseif ($code -eq 'NET') { $dead++; $netAccounts += $d.Name }
+      elseif ($code -eq 'ACT') { $dead++ }
       elseif ($code -eq 'MODEL') { Write-Warn 'audit: model unavailable - stopping'; break }
     } finally { Exit-WgcfTunnelLock }
+  }
+
+  # A final NET verdict already cycled 2 ports inside Wgcf-TestAccount, so the
+  # account is dead as far as this sweep can prove: delete it in the same sweep.
+  # The one exception is a sweep where every single test returned NET - then the
+  # probe path is down (wireproxy / endpoint outage), and deleting would wipe a
+  # healthy pool. Same guard as the parallel path.
+  if ($netAccounts.Count -gt 0) {
+    if ($tested -gt $netAccounts.Count) {
+      foreach ($n in $netAccounts) { [void](Remove-WgcfAccount $n 'unreachable (audit)' $active -RefillWeight $script:RefillDeadWeight) }
+    } else {
+      Write-Warn 'audit: every test returned NET - treating as probe-path failure; keeping accounts'
+    }
   }
 
   # Delete whatever the fresh evidence proves dead, then put the account that was
   # on the wire before the sweep back. Resume is a no-op when it is already up.
   $reaped = Invoke-WgcfPoolReap -Model $Model -Active $active
   $restored = $false
-  if ($active) {
+  $pickPending = Test-WgcfUseRequestPending
+  if ($pickPending) { Write-Info 'audit: a forced pick took the wire - leaving it active' }
+  if (-not $pickPending -and $active) {
     $prof = Join-Path (Join-Path $wgcfDir $active) 'wgcf-profile.conf'
     if (Test-Path -LiteralPath $prof) {
       if (-not (Test-WgcfTunnelActive $mode)) {
@@ -3208,7 +4198,7 @@ function Wgcf-Audit {
       $restored = [bool](Test-WgcfTunnelActive $mode)
     }
   }
-  if (-not $restored -and $warpWasConnected -and (Test-Path $warp)) {
+  if (-not $pickPending -and -not $restored -and $warpWasConnected -and (Test-Path $warp)) {
     Write-Info 'audit: restoring warp-cli egress'
     & $warp --accept-tos connect *>$null 2>&1
   }
@@ -3224,19 +4214,40 @@ function Wgcf-Audit {
 # the scheduler would skip it. The tunnel is kept only when it actually carries
 # traffic; otherwise the previous account (or warp-cli) is restored so a forced
 # pick cannot leave the host without egress.
+# Freshest clean account that is not already on the wire. Used by `wgcf-use`
+# with no argument so an exhausted lane can be moved to a stored clean block in
+# one command, even while an inventory refill is still filling the rest of the
+# pool. Returns $null when there is nothing fresh-clean.
+function Get-WgcfUsePick {
+  param([string]$Active = '')
+  $window = [Math]::Max(1, [int]$script:VerifiedCleanWindow)
+  $inv = @(Get-WgcfCleanInventory | Select-Object -First $window)
+  if ($Active) {
+    $pick = $inv | Where-Object { [string]$_.Name -ne $Active } | Select-Object -First 1
+    if ($pick) { return $pick }
+  }
+  return ($inv | Select-Object -First 1)
+}
+
 function Wgcf-Use {
   param([string]$Account, [switch]$Probe, [string]$Model = 'deepseek-v4.1-flash-free')
 
-  if (-not $Account) { Write-Err 'usage: wgcf-use <account>  (e.g. 64 or account_64)'; return $false }
-  $name = $Account.Trim()
+  $name = if ($Account) { $Account.Trim() } else { '' }
+  if (-not $name -or $name -match '^(?i:next|clean|auto)$') {
+    $pick = Get-WgcfUsePick -Active ([string](Read-WgcfState).active)
+    if (-not $pick) {
+      Write-Err 'no fresh-clean account to pick - run wgcf-inventory to classify the pool'
+      Set-WgcfUseOutcome '' $false 'no fresh-clean account'
+      return $false
+    }
+    $name = [string]$pick.Name
+    Write-Info ("picked {0} (clean {1}m ago, {2})" -f $name, [int]([Math]::Floor($pick.AgeSec / 60)), $pick.Prefix)
+  }
   if ($name -match '^\d+$') { $name = 'account_' + $name }
   if ($name -notmatch '^account_\d+$') {
     Write-Err ("'{0}' is not an account name (expected account_N or N)" -f $Account)
     return $false
   }
-  # Tell a background audit to yield. Timestamped and self-expiring, so an
-  # aborted pick leaves nothing that can wedge the sweep.
-  try { Set-Content -LiteralPath $wgcfUseRequestFile -Value ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Encoding ASCII } catch {}
   $dir = Join-Path $wgcfDir $name
   $profile = Join-Path $dir 'wgcf-profile.conf'
   if (-not (Test-Path -LiteralPath $dir)) { Write-Err ("no such account: {0}" -f $name); Set-WgcfUseOutcome $name $false 'no such account'; return $false }
@@ -3253,11 +4264,30 @@ function Wgcf-Use {
     Set-WgcfUseOutcome $name $false 'needs an elevated shell'
     return $false
   }
-  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000)) {
-    Write-Err 'another wgcf rotation or tunnel transition is in progress; try again'
-    Set-WgcfUseOutcome $name $false 'another tunnel transition is in progress'
+  # Ask a running rotation/sweep to hand the wire over, then wait long enough for
+  # it to finish the account it is on (a donor restore takes a few seconds). This
+  # is what keeps the picker usable while an inventory refill is still running:
+  # the sweep stops at its next checkpoint instead of blocking the pick for
+  # minutes, and the clean accounts already in the list can be used right away.
+  New-WgcfUseRequest
+  $lockOk = Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'use'
+  if (-not $lockOk) {
+    Write-Info 'tunnel is busy - the running rotation/sweep is yielding to this pick...'
+    $lockOk = Enter-WgcfTunnelLock -TimeoutMs 70000 -Label 'use'
+  }
+  if (-not $lockOk) {
+    Clear-WgcfUseRequest
+    Write-Err 'a rotation is still restarting the tunnel; try again in a few seconds'
+    Set-WgcfUseOutcome $name $false 'another tunnel transition is still running'
     return $false
   }
+  # Keep the marker alive for its full grace window after a successful pick.
+  # A sweep can be inside a userspace probe wave that does not hold the tunnel
+  # lock, so it only sees the request at its next checkpoint - possibly after
+  # this pick already has the wire. Leaving the marker up makes that sweep stop
+  # and, critically, skip its end-of-run restore instead of clobbering the pick.
+  # It self-expires, so a successful pick never wedges the scheduler for long.
+  New-WgcfUseRequest
   try {
     $prev = Read-WgcfState
     $prevProfile = if ($prev.active) { Join-Path (Join-Path $wgcfDir $prev.active) 'wgcf-profile.conf' } else { '' }
@@ -3321,7 +4351,8 @@ function Wgcf-Use {
       while ((Get-Date) -lt $stop) {
         $trace = & curl.exe -6 -s --noproxy '*' --max-time 4 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null
         $ip = (ConvertFrom-TraceIp @($trace))
-        if ($ip) { break }
+        if ($ip -and (Test-WgcfTunnelEgress -Ip $ip -Method $mode)) { break }
+        $ip = ''
         $elapsed = ((Get-Date) - $startedAt).TotalSeconds
         if (-not $sawHandshake -and $elapsed -ge 3) {
           $age = Get-WgcfHandshakeAge
@@ -3350,7 +4381,7 @@ function Wgcf-Use {
       }
     }
 
-    if ($everStarted -and $ip) {
+    if ($everStarted -and $ip -and (Test-WgcfTunnelEgress -Ip $ip -Method $mode)) {
       Write-WgcfState $name $mode
       Set-WgcfUseOutcome $name $true '' $ip '200'
       Write-Ok ("account {0} is now active (egress {1})" -f $name, $ip)
@@ -3366,6 +4397,7 @@ function Wgcf-Use {
     }
 
     Write-Warn ("account {0} did not produce egress; restoring previous egress" -f $name)
+    Clear-WgcfUseRequest
     if (-not $everStarted) {
       Set-WgcfUseOutcome $name $false 'tunnel did not start' '' 'ACT'
     } else {
@@ -3427,7 +4459,7 @@ function Wgcf-Use {
 # Cancel or crash can kill rotation before it tears its tunnel down. Restore a
 # sane egress: remove the account tunnel, then reconnect warp-cli if it is off.
 function Wgcf-Cleanup {
-  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000)) {
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'cleanup')) {
     Write-Warn 'another wgcf rotation or tunnel transition is in progress; cleanup skipped'
     return $false
   }
@@ -3592,24 +4624,223 @@ function Record-Burn {
 # to the target; at or above it we register nothing (0) - the pool only recycles
 # and refills dead slots there, it does not grow past the target.
 function Get-WgcfGrowBatch {
-  param([int]$Existing = 0)
-  if ($script:PoolTarget -gt 0) {
-    if ($Existing -ge $script:PoolTarget) { return 0 }
-    return [Math]::Max(0, [Math]::Min([int]$script:GrowBatch, [int]$script:PoolTarget - $Existing))
-  }
-  return [int]$script:GrowBatch
+  param([int]$Existing = 0, [int]$Deficit = -1)
+  # $Existing is the clean-inventory count at the call site. A caller that passes
+  # only -Existing still behaves: the deficit is target minus clean.
+  if ($Deficit -lt 0) { $Deficit = [Math]::Max(0, [int]$script:InventoryTarget - $Existing) }
+  if ($Deficit -le 0) { return 0 }
+  # One round registers at most GrowBatch; the refill loop repeats. This is a cap
+  # on work per round, not a cap on creation.
+  return [Math]::Max(1, [Math]::Min([int]$script:GrowBatch, $Deficit))
 }
 
-# How many accounts a manual `wgcf-register N` may add. Like the grow batch it
-# tops up only to the target, so a manual run after a reap refills the freed
-# slots instead of pushing the pool past 20. PoolTarget 0 means unlimited.
+# How many accounts a manual `wgcf-register N` may add. Creation is uncapped: the
+# operator asks for N and gets N. The stored clean inventory is what has a ceiling
+# (InventoryTarget, at most InventoryMax), and the reap/refill loop keeps that
+# honest, so refusing to register here would only leave the pool thin.
 function Get-WgcfRegisterRoom {
   param([int]$Existing = 0, [int]$Requested = 0)
   if ($Requested -lt 0) { $Requested = 0 }
-  if ($script:PoolTarget -gt 0) {
-    return [Math]::Max(0, [Math]::Min($Requested, [int]$script:PoolTarget - $Existing))
-  }
   return $Requested
+}
+
+# Should a sweep spend work on the pool right now? The low-water mark is a
+# threshold you act *at*, not only below: a pool sitting on 5 clean accounts with
+# a low water of 5 is exactly the "only about 5 left, start refilling" case. A
+# pool already at the stored target needs nothing; above the mark but below
+# target it is drained by ordinary probe evidence first, and the next sweep that
+# drops it to the mark starts the refill.
+function Test-WgcfInventoryRefillDue {
+  param([int]$Clean = 0, [int]$Target = 0, [int]$LowWater = 0, [int64]$Debt = 0, [switch]$Force)
+  if ($Force) { return $true }
+  # Owed replacements outrank the target check: an account was actually deleted
+  # and its replacement has not been registered yet, so the pool must grow even
+  # while the clean set still looks healthy.
+  if ($Debt -gt 0) { return $true }
+  if ($Clean -ge $Target) { return $false }
+  return ($Clean -le $LowWater)
+}
+
+# Inventory refill: keep the *clean* account set at InventoryTarget. This is the
+# policy the operator asked for - an unreachable account is deleted in the sweep
+# that proved it dead, a clean one is kept, and when the clean set falls below
+# InventoryLowWater the pool registers replacements until it is back at the
+# target. Account creation itself is uncapped; only the stored clean set is.
+#
+# The sweep is userspace (wireproxy): it never installs a tunnel, never changes
+# the route, and never touches the live egress. A forced pick or another lock
+# holder is yielded to by Invoke-WgcfParallelCheck itself. Probing runs until the
+# target is reached or the pool has nothing left to classify; only then does it
+# register, so a pool with untested accounts is classified before money (and
+# Cloudflare registration quota) is spent on new identities.
+function Repair-WgcfInventory {
+  param(
+    [string]$Model = 'deepseek-v4.1-flash-free',
+    [int]$Target = 0,
+    [int]$LowWater = -1,
+    [int]$Batch = 0,
+    [switch]$Force,
+    [switch]$DryRun
+  )
+  $Target = if ($Target -gt 0) { [int]$Target } else { [int]$script:InventoryTarget }
+  $Target = [Math]::Max(1, [Math]::Min($Target, [int]$script:InventoryMax))
+  if ($LowWater -lt 0) { $LowWater = [int]$script:InventoryLowWater }
+  $LowWater = [Math]::Max(0, [Math]::Min($LowWater, $Target - 1))
+  if ($Batch -le 0) { $Batch = [int]$script:InventoryBatch }
+
+  $empty = [pscustomobject]@{ Tested = 0; Clean = 0; Reaped = 0; Registered = 0; Inventory = 0; Target = $Target; LowWater = $LowWater; Rounds = 0; Storm = $false; DryRun = [bool]$DryRun }
+  if (-not (Test-Path $wgcfDir)) { Write-Info 'no wgcf accounts directory'; return $empty }
+
+  $mode = Get-WgcfActivationMode
+  $canGrow = ($mode -eq 'wireguard' -or $mode -eq 'wg-quick')
+  $clean = [int]@(Get-WgcfCleanAccounts).Count
+  $debt = Read-WgcfRefillDebt
+  $profiles = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^account_\d+$' -and (Test-Path (Join-Path $_.FullName 'wgcf-profile.conf')) }).Count
+  Write-Info ("inventory: clean={0} distinct-src={1} target={2} low-water={3} profiles={4} mode={5} debt={6}" -f $clean, @(Get-WgcfObservedPrefixes).Count, $Target, $LowWater, $profiles, $mode, $debt)
+
+  if (-not (Test-WgcfInventoryRefillDue -Clean $clean -Target $Target -LowWater $LowWater -Debt $debt -Force:$Force)) {
+    $why = if ($clean -ge $Target) { "at the stored target ({0})" -f $Target } else { "above the low-water mark ({0})" -f $LowWater }
+    Write-Info ("inventory: {0} clean account(s) {1} - nothing to refill" -f $clean, $why)
+    return [pscustomobject]@{ Tested = 0; Clean = 0; Reaped = 0; Registered = 0; Inventory = $clean; Target = $Target; LowWater = $LowWater; Rounds = 0; Storm = $false; DryRun = [bool]$DryRun }
+  }
+
+  if ($DryRun) {
+    $deficit = [Math]::Max(0, $Target - $clean)
+    $growRounds = 0
+    $deficitLeft = Get-WgcfRefillNeed -Clean $clean -Target $Target -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch ([int]$script:InventoryMax)
+    while ($deficitLeft -gt 0 -and $growRounds -lt [int]$script:InventoryRounds) {
+      $g = Get-WgcfGrowBatch -Existing 0 -Deficit $deficitLeft
+      if ($g -le 0) { break }
+      $deficitLeft -= $g
+      $growRounds++
+    }
+    Write-Info ("inventory dry run: {0} clean (low {1}), debt {2} - refill due; deficit {3}, up to {4} registration round(s) of {5}, wireproxy sweep would classify untested accounts first" -f $clean, $LowWater, $debt, $deficit, $growRounds, $script:GrowBatch)
+    return [pscustomobject]@{ Tested = 0; Clean = 0; Reaped = 0; Registered = 0; Inventory = $clean; Target = $Target; LowWater = $LowWater; Rounds = 0; Storm = $false; DryRun = $true }
+  }
+
+  if (-not (Get-WireproxyExe)) {
+    Write-Err 'inventory: wireproxy is missing (run wgcf-download); no safe sweep without it'
+    return $empty
+  }
+
+  $tested = 0
+  $cleanFound = 0
+  $reaped = 0
+  $deleted = 0
+  $registered = 0
+  $rounds = 0
+  $storm = $false
+  # Serialize sweeps across processes (panel scheduler + a manual run).
+  $invMutex = $null
+  try {
+    try {
+      $invMutex = New-Object System.Threading.Mutex($false, $script:InventoryMutexName)
+      $got = $false
+      try { $got = $invMutex.WaitOne(0) }
+      catch [System.Threading.AbandonedMutexException] { $got = $true }
+      if (-not $got) {
+        Write-Info 'inventory: another sweep is already running - yielding'
+        return $empty
+      }
+    } catch { $invMutex = $null }
+    # Two budgets: registration rounds (the expensive, rate-limited step the
+    # operator bounds with InventoryRounds) and probe rounds, which are cheap and
+    # only need enough calls to walk whatever is untested (Batch accounts each).
+    # Counting a probe as a registration round used to stop a refill at one batch,
+    # so a pool that dipped to the low-water mark crawled back instead of
+    # returning to the target.
+    $maxProbes = [Math]::Max(4, [int]$script:InventoryRounds * 2)
+    $probes = 0
+    while ($rounds -lt [int]$script:InventoryRounds -and $probes -lt $maxProbes) {
+      $clean = [int]@(Get-WgcfCleanAccounts).Count
+      $debt = Read-WgcfRefillDebt
+      # -Force means re-classify untested/stale accounts even when the clean set
+      # already meets the target; it does not force registration past the target.
+      if (-not $Force -and $clean -ge $Target -and $debt -le 0) { break }
+      # An operator pick outranks the refill: hand the wire over immediately and
+      # leave the sweep for the next tick. Everything found so far stays stored.
+      if (Test-WgcfUseRequestPending) {
+        Write-Info 'inventory: a forced pick is pending - stopping the sweep so it can take the wire'
+        break
+      }
+
+      # 1. Classify whatever is untested/stale. The userspace sweep deletes a real
+      #    NET/429 account as it finds it and keeps the pool when the whole probe
+      #    path is down (its own all-NET guard).
+      $r = Invoke-WgcfParallelCheck -Model $Model -Batch $Batch
+      if ($r -is [pscustomobject]) {
+        $tested += [int]$r.Tested
+        $cleanFound += [int]$r.Clean
+        $reaped += [int]$r.Reaped
+        $deleted += [int]$r.Dead
+        if ([int]$r.Tested -ge 2 -and [bool]$r.ProbeDown) {
+          Write-Warn 'inventory: every probe returned NET and the probe path is suspect - keeping accounts and stopping'
+          $storm = $true
+          break
+        }
+        if ([int]$r.Tested -gt 0) {
+          $probes++
+          # A confirmed-dead all-NET batch has already been reaped by the check.
+          # Fall through to registration instead of re-probing the same leftovers
+          # (the last-two guard can keep two of them) forever.
+          if (-not ([int]$r.Clean -eq 0 -and [int]$r.Dead -eq [int]$r.Tested)) { continue }
+        }
+      }
+      # 2. Nothing left to classify: register replacements if the pool owes a
+      #    refill or is still below target. Debt from an account a rotation
+      #    deleted (429 burn or dead block) is settled here too, so a crash that
+      #    missed its end-of-pass refill is caught by the next inventory sweep.
+      $clean = [int]@(Get-WgcfCleanAccounts).Count
+      $debt = Read-WgcfRefillDebt
+      if ($clean -ge $Target -and $debt -le 0) { break }
+      if (-not $canGrow) {
+        Write-Warn ("inventory: {0} clean, debt {1}, but growth needs WireGuard (mode: {2}) - not registering" -f $clean, $debt, $mode)
+        break
+      }
+      $profilesNow = Get-WgcfProfileCount
+      $grow = Get-WgcfRefillNeed -Clean $clean -Target $Target -Debt $debt -Profiles $profilesNow -Ceiling $script:InventoryMax -MaxBatch $script:GrowBatch
+      if ($grow -le 0) {
+        if ($debt -gt 0) { Write-Warn ("inventory: debt {0} held - pool is at the ceiling ({1})" -f $debt, $script:InventoryMax) }
+        break
+      }
+      if (Test-WgcfUseRequestPending) {
+        Write-Info 'inventory: a forced pick is pending - not registering a replacement batch'
+        break
+      }
+      $rounds++
+      $before = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^account_\d+$' -and (Test-Path (Join-Path $_.FullName 'wgcf-account.toml')) }).Count
+      Write-Info ("inventory: {0} clean of {1} (debt {2}) - registering {3} replacement(s)" -f $clean, $Target, $debt, $grow)
+      $ok = if ($script:RotatedRegisterEnabled -and (Test-Elevated)) { Wgcf-RegisterRotated -Add $grow } else { Wgcf-Register -Add $grow }
+      $after = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^account_\d+$' -and (Test-Path (Join-Path $_.FullName 'wgcf-account.toml')) }).Count
+      $added = [Math]::Max(0, $after - $before)
+      $registered += $added
+      if ($debt -gt 0 -and $added -gt 0) {
+        $left = Pay-WgcfRefillDebt -Count $added
+        Write-Info ("inventory: paid {0} of {1} refill debt; {2} still owed" -f $added, $debt, $left)
+      }
+      if (-not $ok -or $added -le 0) {
+        Write-Warn 'inventory: registration added nothing (rate limited or failed) - stopping this sweep'
+        break
+      }
+    }
+
+    $cleanNow = [int]@(Get-WgcfCleanAccounts).Count
+    $color = if ($cleanNow -ge $Target) { 'Green' } elseif ($cleanNow -ge $LowWater) { 'DarkYellow' } else { 'Yellow' }
+    Write-Host ("[oc2api] inventory: clean={0}/{1} (low {2}) tested={3} clean-found={4} deleted={5} reaped={6} registered={7} rounds={8}{9}" -f `
+        $cleanNow, $Target, $LowWater, $tested, $cleanFound, $deleted, $reaped, $registered, $rounds, $(if ($storm) { ' storm' } else { '' })) -ForegroundColor $color
+    return [pscustomobject]@{
+      Tested = $tested; Clean = $cleanFound; Deleted = $deleted; Reaped = $reaped; Registered = $registered
+      Inventory = $cleanNow; Target = $Target; LowWater = $LowWater; Rounds = $rounds; Storm = $storm; DryRun = $false
+    }
+  } finally {
+    if ($invMutex) {
+      try { [void]$invMutex.ReleaseMutex() } catch {}
+      try { $invMutex.Dispose() } catch {}
+    }
+  }
 }
 
 function Auto-ScaleWarpPool {
@@ -3667,70 +4898,28 @@ function Auto-ScaleWarpPool {
       }
     } catch {}
   }
-  # Growth is a last resort, gated on the ascending-scan cursor: while any
-  # account in the pass remainder [next..maxIdx] is still testable (has a
-  # profile, not burned within the cooldown, not quarantined), rotation still
-  # has candidates and must not grow. Growth happens only after the pass swept
-  # past the last index with none left - a full sweep of unreachable/blocked
-  # peers is the one case where fresh registrations can recover egress. This is
-  # what makes "scan 1 -> 177, then autoscale" one bounded event per pass instead
-  # of endless registration churn (Cloudflare 429) while good accounts remain.
+  # Refill is driven by the clean inventory, not by profile count or the scan
+  # cursor. A profile directory that has never produced a fresh 200 is not an
+  # asset: it is work. So the sweep classifies untested accounts (deleting the
+  # ones that come back unreachable/burned), keeps the clean ones, and only
+  # registers replacements when the clean set is below the low-water mark.
+  # Creation is uncapped; the stored clean set is what the target bounds.
+  $clean = [int]@(Get-WgcfCleanAccounts).Count
+  $debt = Read-WgcfRefillDebt
   $profiles = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
-    Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-profile.conf') })
-  $maxIdx = 0
-  $minIdx = 0
-  foreach ($d in $profiles) {
-    $idx = Get-AccountIndex $d.Name
-    if ($idx -lt 1) { continue }
-    if ($idx -gt $maxIdx) { $maxIdx = $idx }
-    if ($minIdx -eq 0 -or $idx -lt $minIdx) { $minIdx = $idx }
-  }
-  $scan = Read-WgcfScan
-  # An exhausted pass records next = maxIdx + 1, which keeps ready at 0 so the
-  # growth branch runs; a fresh/unset cursor means the whole pool is untried.
-  $scanNext = if ($null -eq $scan.next -or $scan.dir -ne 'asc') { [Math]::Max($minIdx, 1) } else { [int]$scan.next }
-  $ready = 0
-  if ($scanNext -gt 0 -and $scanNext -le $maxIdx) {
-    $burnMap = Get-AccountBurnMap $Model
-    $attemptMap = Get-AccountAttemptMap
-    foreach ($d in $profiles) {
-      $idx = Get-AccountIndex $d.Name
-      if ($idx -lt $scanNext -or $idx -gt $maxIdx) { continue }
-      $q = $attemptMap.ContainsKey($d.Name) -and ([int]$attemptMap[$d.Name].Err -ge 3) -and (($now - [int64]$attemptMap[$d.Name].Last) -lt $script:QuarantineSec)
-      if ($q) { continue }
-      $b = if ($burnMap.ContainsKey($d.Name)) { [int64]$burnMap[$d.Name] } else { [int64]0 }
-      if ($b -gt 0 -and (($now - $b) -lt $script:BurnCooldownSec)) { continue }
-      $ready++
-    }
-  }
-  if ($ready -eq 0) {
-    Write-Warn ("auto-scale: ascending scan exhausted ({0} profile(s), cursor {1}) - growing wgcf account pool" -f $profiles.Count, $(if ($null -eq $scan.next) { 'new' } else { [string]$scan.next }))
-    $existing = 0
-    if (Test-Path $wgcfDir) {
-      $existing = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-account.toml') }).Count
-    }
-    $grow = Get-WgcfGrowBatch -Existing $existing
-    if ($grow -le 0) {
-      # The reap above already removed provably-dead accounts, so reaching the
-      # target here means every remaining account looks clean. Never evict a
-      # healthy account just to register another: leave the pool alone and try
-      # again on the next tick, after rotation/scheduler evidence marks a slot
-      # dead (that tick reaps it, then refills back to the target).
-      Write-Warn ("auto-scale: pool at target ({0}/{1}) with no dead account to recycle - not growing" -f $existing, $script:PoolTarget)
-      return
-    }
-    # In an elevated WireGuard panel, grow through donor /64s so growth is not
-    # blocked by the single host IP's registration throttle.
-    if (Test-Elevated) { [void](Wgcf-RegisterRotated -Add $grow) }
-    else { [void](Wgcf-Register -Add $grow) }
-    $after = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
-      Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-account.toml') }).Count
-    if ($after -gt $existing) {
-      $capText = if ($script:PoolTarget -gt 0) { [string]$script:PoolTarget } else { 'unlimited' }
-      Write-Ok ("auto-scale: pool {0} -> {1} (target {2})" -f $existing, $after, $capText)
+    Where-Object { $_.Name -match '^account_\d+$' -and (Test-Path (Join-Path $_.FullName 'wgcf-profile.conf')) })
+  if (Test-WgcfInventoryRefillDue -Clean $clean -Target $script:InventoryTarget -LowWater $script:InventoryLowWater -Debt $debt -Force:$Force) {
+    if ($debt -gt 0) {
+      Write-Warn ("auto-scale: refill debt {0} - settling replacements (clean {1}/{2})" -f $debt, $clean, $script:InventoryTarget)
     } else {
-      Write-Warn 'auto-scale: no new accounts were registered (wgcf register failed or rate limited)'
+      Write-Warn ("auto-scale: clean inventory {0} at or below low water {1} - refilling toward {2}" -f $clean, $script:InventoryLowWater, $script:InventoryTarget)
+    }
+    $rep = Repair-WgcfInventory -Model $Model -Force:$Force
+    if ($rep -is [pscustomobject]) {
+      if ([int]$rep.Registered -gt 0) {
+        Write-Ok ("auto-scale: registered {0} replacement(s), inventory {1}/{2}" -f $rep.Registered, $rep.Inventory, $rep.Target)
+      }
+      if ($rep.Storm) { Write-Warn 'auto-scale: probe path looked down - refill stopped without deleting accounts' }
     }
     if (Test-Path $burnLog) {
       Get-Content $burnLog | Where-Object {
@@ -3738,9 +4927,9 @@ function Auto-ScaleWarpPool {
         if ($parts.Count -ge 2) { [int]$parts[0] -gt $cutoff }
       } | Set-Content $burnLog -Encoding UTF8
     }
-  } else {
-    Write-Info ("auto-scale: {0} untried account(s) remain in this ascending pass (cursor {1}, acctBurns={2}, modelBurns={3}, gateway status={4}) - not growing" -f $ready, $(if ($null -eq $scan.next) { 'new' } else { [string]$scan.next }), $acctBurns, $burnCount, $status)
+    return
   }
+  Write-Info ("auto-scale: clean inventory {0}/{1} (low {2}, {3} profile(s), distinct-src={4}, debt={5}, acctBurns={6}, modelBurns={7}, gateway status={8}) - not refilling" -f $clean, $script:InventoryTarget, $script:InventoryLowWater, $profiles.Count, @(Get-WgcfObservedPrefixes).Count, $debt, $acctBurns, $burnCount, $status)
 }
 
 # ---- WARP exit diversity diagnostics ---------------------------------------
@@ -3765,27 +4954,22 @@ function Show-WarpDiag {
     Write-Info 'source_ipv6: (unset) - gateway uses the tunnel address; set a routed /64 only if you have one'
   }
 
-  $prefixes = @()
-  if (Test-Path $wgcfDir) {
-    foreach ($d in Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue) {
-      $prof = Join-Path $d.FullName 'wgcf-profile.conf'
-      if (-not (Test-Path $prof)) { continue }
-      $line = (Get-Content $prof | Select-String '^Address\s*=' | Select-Object -First 1)
-      if (-not $line) { continue }
-      $m = [regex]::Match($line.Line, '([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){3,7})/\d+')
-      if ($m.Success) {
-        $parts = $m.Groups[1].Value -split ':'
-        if ($parts.Count -ge 4) { $prefixes += (($parts[0..3] -join ':') + '::/64') }
-      }
-    }
-  }
-  $uniq = @($prefixes | Select-Object -Unique)
-  Write-Host ("wgcf accounts with a profile: {0}   distinct /64 prefixes: {1}" -f @($prefixes).Count, $uniq.Count) -ForegroundColor DarkGray
+  # Report the /64s the pool has actually egressed on (latest clean 200 per
+  # account), not the profile Address prefixes. Cloudflare NATs the assigned /128
+  # to an ephemeral public block, so the profile address says nothing about the
+  # quota bucket, and two accounts behind the same egress /64 share one budget.
+  $uniq = @(Get-WgcfObservedPrefixes)
+  $profiles = if (Test-Path $wgcfDir) { @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-profile.conf') }).Count } else { 0 }
+  $live = Get-EgressPrefix
+  Write-Host ("wgcf accounts with a profile: {0}   distinct observed egress /64s: {1}" -f $profiles, $uniq.Count) -ForegroundColor DarkGray
   foreach ($p in $uniq) { Write-Host "  $p" -ForegroundColor DarkGray }
+  if ($live -and ($uniq -contains $live)) {
+    Write-Warn ("live egress /64 {0} is shared by a stored-clean account" -f $live)
+  }
   if ($uniq.Count -lt 2) {
-    Write-Warn 'low exit diversity - run: wgcf-register 10'
+    Write-Warn 'low observed exit diversity - run: wgcf-register 10'
   } else {
-    Write-Ok 'exit diversity looks healthy'
+    Write-Ok 'observed exit diversity looks healthy'
   }
 }
 
@@ -4480,6 +5664,294 @@ function Invoke-SessionResume {
   return $code
 }
 
+# ---- explicit state model ----------------------------------------------
+# The app is a set of cooperating state machines that used to be implicit in
+# scattered booleans, log strings and files. This table names every machine, its
+# legal states and the component that owns it. It is documentation-as-data: the
+# `state` command, the snapshot and the regression tests all read the same rows,
+# so a machine cannot be renamed in one place and forgotten in another. Nothing
+# here changes behaviour; it observes and names what the engines already do.
+$script:StateMachines = @(
+  [pscustomobject]@{ Name = 'gateway';         Scope = 'engine';     States = @('stopped', 'starting', 'ready', 'draining', 'degraded');                 Summary = 'gateway process and /healthz readiness' }
+  [pscustomobject]@{ Name = 'wgcfTunnel';      Scope = 'engine';     States = @('active', 'stale', 'none');                                                Summary = 'WireGuard account tunnel vs warp-cli' }
+  [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'degraded', 'unknown');                                    Summary = 'warp-failover route ownership' }
+  [pscustomobject]@{ Name = 'inventory';       Scope = 'engine';     States = @('healthy', 'refill-due', 'sweeping');                                      Summary = 'clean wgcf account pool' }
+  [pscustomobject]@{ Name = 'queue';           Scope = 'engine';     States = @('off', 'listening', 'busy', 'overflow');                                   Summary = 'node queue proxy' }
+  [pscustomobject]@{ Name = 'scheduler';       Scope = 'panel';      States = @('off', 'idle', 'due', 'rotating');                                         Summary = 'direct-lane wgcf rotation scheduler' }
+  [pscustomobject]@{ Name = 'pending';         Scope = 'panel';      States = @('idle', 'queued', 'running-user', 'running-background');                   Summary = 'panel command pipeline' }
+  [pscustomobject]@{ Name = 'egressRecovery';  Scope = 'panel';      States = @('inactive', 'armed', 'holding', 'released', 'preempted', 'timeout');       Summary = '429 egress recovery gate' }
+  [pscustomobject]@{ Name = 'freeUsage';       Scope = 'panel';      States = @('off', 'idle', 'busy', 'recovered');                                       Summary = 'free-usage resume watcher' }
+  [pscustomobject]@{ Name = 'restartContinue'; Scope = 'panel';      States = @('idle', 'restarting', 'waiting', 'probing', 'done');                       Summary = 'restart + continue flow' }
+  [pscustomobject]@{ Name = 'window';          Scope = 'panel';      States = @('visible', 'hidden', 'minimized', 'tray', 'restoring');                     Summary = 'panel window / tray visibility' }
+  [pscustomobject]@{ Name = 'sessionPicker';   Scope = 'panel';      States = @('idle', 'loading', 'ready', 'error');                                      Summary = 'opencode.db session picker' }
+)
+
+# One row in the snapshot. Scope comes from the registry; healthy is decided per
+# state so a consumer can gate on a single boolean instead of re-implementing the
+# table. Unknown states are never healthy - the honest answer beats a guess.
+function New-MachineState {
+  param([string]$Name, [string]$State, [string]$Detail = '', [string]$Next = '')
+  $def = @($script:StateMachines | Where-Object { $_.Name -eq $Name }) | Select-Object -First 1
+  $scope = if ($def) { [string]$def.Scope } else { 'unknown' }
+  $healthy = switch ($State) {
+    'ready'              { $true }
+    'active'             { $true }
+    'none'               { $true }
+    'healthy'            { $true }
+    'listening'          { $true }
+    'off'                { $true }
+    'idle'               { $true }
+    'wgcf'               { $true }
+    'warp'               { $true }
+    'busy'               { $true }
+    'sweeping'           { $true }
+    'rotating'           { $true }
+    'armed'              { $true }
+    'holding'            { $true }
+    'released'           { $true }
+    'recovered'          { $true }
+    'restarting'         { $true }
+    'waiting'            { $true }
+    'probing'            { $true }
+    'done'               { $true }
+    'visible'            { $true }
+    'hidden'             { $true }
+    'minimized'          { $true }
+    'tray'               { $true }
+    'restoring'          { $true }
+    'running-user'       { $true }
+    'running-background' { $true }
+    'queued'             { $true }
+    'loading'            { $true }
+    default              { $false }
+  }
+  [pscustomobject]@{
+    name    = $Name
+    scope   = $scope
+    state   = $State
+    healthy = [bool]$healthy
+    detail  = $Detail
+    next    = $Next
+  }
+}
+
+# Pure classifier: it only reads the supplied signal bag, so tests can drive
+# every transition without a gateway, tunnel or panel. Unknown keys fall back to
+# a conservative default instead of throwing.
+function Get-StateSnapshot {
+  param([hashtable]$Signals = @{})
+  $sig = { param($k, $d) if ($Signals.ContainsKey($k) -and $null -ne $Signals[$k]) { $Signals[$k] } else { $d } }
+  $machines = New-Object System.Collections.ArrayList
+
+  $gwPid = [int](& $sig 'Pid' 0)
+  $ready = [bool](& $sig 'Ready' $false)
+  $reachable = [bool](& $sig 'HealthReachable' ($gwPid -ne 0))
+  $warpEnabled = [bool](& $sig 'WarpEnabled' $false)
+  $warpBlock = [bool](& $sig 'WarpBlock' $true)
+  if ($gwPid -eq 0) {
+    [void]$machines.Add((New-MachineState 'gateway' 'stopped' 'no pid file or process' 'oc2api.ps1 start'))
+  } elseif ($ready) {
+    if ($warpEnabled -and -not $warpBlock) {
+      [void]$machines.Add((New-MachineState 'gateway' 'degraded' 'warp.enabled but /healthz has no warp block' 'oc2api.ps1 warp-diag'))
+    } else {
+      [void]$machines.Add((New-MachineState 'gateway' 'ready' ("ready (PID {0})" -f $gwPid) ''))
+    }
+  } elseif ($reachable) {
+    [void]$machines.Add((New-MachineState 'gateway' 'draining' 'responding but not ready (exits exhausted)' 'wait for drain or oc2api.ps1 restart'))
+  } else {
+    [void]$machines.Add((New-MachineState 'gateway' 'starting' ("process up (PID {0}) but /healthz not reachable" -f $gwPid) 'wait up to 90s, then oc2api.ps1 restart'))
+  }
+
+  $tunnel = [string](& $sig 'TunnelStatus' 'Missing')
+  $warpCli = [bool](& $sig 'WarpCliConnected' $false)
+  $ws = & $sig 'WgcfState' $null
+  $activeAcct = ''
+  if ($ws -and $ws.PSObject.Properties['active']) { $activeAcct = [string]$ws.active }
+  if ($tunnel -eq 'Running' -and -not $warpCli) {
+    [void]$machines.Add((New-MachineState 'wgcfTunnel' 'active' (("WireGuard tunnel up{0}" -f $(if ($activeAcct) { " (account $activeAcct)" } else { '' }))) ''))
+  } elseif ($activeAcct) {
+    [void]$machines.Add((New-MachineState 'wgcfTunnel' 'stale' ("recorded account {0} but the tunnel is not running" -f $activeAcct) 'oc2api.ps1 wgcf-resume'))
+  } else {
+    [void]$machines.Add((New-MachineState 'wgcfTunnel' 'none' 'no wgcf tunnel recorded or running' ''))
+  }
+
+  $routeMode = [string](& $sig 'RouteMode' 'unknown')
+  $routeFail = [int](& $sig 'RouteFailures' 0)
+  $routeState = switch ($routeMode) {
+    'wgcf'          { 'wgcf' }
+    'warp'          { 'warp' }
+    'degraded'      { 'degraded' }
+    'wgcf-degraded' { 'degraded' }
+    default         { 'unknown' }
+  }
+  $routeNext = if ($routeState -eq 'degraded') { 'oc2api.ps1 warp-diag' } elseif ($routeState -eq 'unknown') { 'run warp-failover.ps1 once' } else { '' }
+  [void]$machines.Add((New-MachineState 'route' $routeState ("mode {0}, failures {1}" -f $routeMode, $routeFail) $routeNext))
+
+  $clean = [int](& $sig 'Clean' 0)
+  $debt = [int](& $sig 'Debt' 0)
+  $target = [int](& $sig 'Target' 5)
+  $lowWater = [int](& $sig 'LowWater' 4)
+  $sweeping = [bool](& $sig 'Sweeping' $false)
+  if ($sweeping) {
+    [void]$machines.Add((New-MachineState 'inventory' 'sweeping' ("clean {0}/{1}, debt {2}" -f $clean, $target, $debt) ''))
+  } elseif ($debt -gt 0 -or $clean -le $lowWater) {
+    [void]$machines.Add((New-MachineState 'inventory' 'refill-due' ("clean {0}/{1} (low-water {2}), debt {3}" -f $clean, $target, $lowWater, $debt) 'oc2api.ps1 autoscale'))
+  } else {
+    [void]$machines.Add((New-MachineState 'inventory' 'healthy' ("clean {0}/{1}, debt {2}" -f $clean, $target, $debt) ''))
+  }
+
+  $queuePid = [int](& $sig 'QueuePid' 0)
+  $qs = & $sig 'QueueStats' $null
+  if ($queuePid -eq 0) {
+    [void]$machines.Add((New-MachineState 'queue' 'off' 'queue proxy not running' ''))
+  } elseif (-not $qs) {
+    [void]$machines.Add((New-MachineState 'queue' 'listening' ("proxy PID {0}, /_queue unreadable" -f $queuePid) 'oc2api.ps1 queue status'))
+  } elseif ([int]$qs.rejected -gt 0) {
+    [void]$machines.Add((New-MachineState 'queue' 'overflow' ("rejected {0}, peak queued {1}" -f $qs.rejected, $qs.peakQueued) 'raise queue depth or lower concurrency'))
+  } elseif ([int]$qs.queued -gt 0 -or [int]$qs.active -gt 0) {
+    [void]$machines.Add((New-MachineState 'queue' 'busy' ("active {0}, queued {1}" -f $qs.active, $qs.queued) ''))
+  } else {
+    [void]$machines.Add((New-MachineState 'queue' 'listening' ("active 0, queued 0 (PID {0})" -f $queuePid) ''))
+  }
+
+  # Panel-owned machines are published by the GUI to wgcf-accounts\panel-state.json
+  # every status tick. When the panel is closed the state is honestly unknown
+  # instead of a stale guess.
+  $panel = & $sig 'Panel' $null
+  $panelVal = {
+    param($obj, $name)
+    if ($obj -and $obj.PSObject.Properties[$name] -and $null -ne $obj.$name) { return $obj.$name }
+    return $null
+  }
+  $hasSchedSignal = $Signals.ContainsKey('SchedulerOn')
+  $schedOn = [bool](& $sig 'SchedulerOn' $false)
+  $schedReported = if ($null -ne $panel) { & $panelVal $panel 'scheduler' } else { $null }
+  if ($schedReported -and $schedReported.state) {
+    [void]$machines.Add((New-MachineState 'scheduler' ([string]$schedReported.state) ([string]$schedReported.detail) ''))
+  } elseif ($hasSchedSignal -and -not $schedOn) {
+    [void]$machines.Add((New-MachineState 'scheduler' 'off' 'scheduler disabled in gui-state' ''))
+  } else {
+    $schedRow = New-MachineState 'scheduler' 'unknown' 'panel not publishing (scheduler only runs in the panel)' ''
+    $schedRow.healthy = $true
+    [void]$machines.Add($schedRow)
+  }
+
+  # Panel-owned machines are informational when the panel is not publishing: a
+  # closed panel is not a fault, so they must not inflate the "needs attention"
+  # count. They still appear in the snapshot with an honest state.
+  $panelMissing = ($null -eq $panel)
+  foreach ($name in @('pending', 'egressRecovery', 'freeUsage', 'restartContinue', 'window', 'sessionPicker')) {
+    $reported = if (-not $panelMissing) { & $panelVal $panel $name } else { $null }
+    $st = if ($reported -and $reported.state) { [string]$reported.state } elseif ($reported -is [string]) { [string]$reported } else { 'unknown' }
+    $detail = ''
+    $next = ''
+    if ($reported -and $reported.detail) { $detail = [string]$reported.detail }
+    if ($name -eq 'pending' -and $st -like 'running-*') { $next = 'wait, or Cancel in the panel' }
+    elseif ($name -eq 'sessionPicker' -and $st -eq 'error') { $next = 'install Python 3 (picker needs sqlite3)' }
+    $row = New-MachineState $name $st $detail $next
+    if ($panelMissing) {
+      $row.state = 'unknown'
+      $row.healthy = $true
+      $row.detail = 'panel not running - state not published'
+      $row.next = ''
+    }
+    [void]$machines.Add($row)
+  }
+
+  $unhealthy = @($machines | Where-Object { -not $_.healthy }).Count
+  [pscustomobject]@{
+    generated = (Get-Date).ToString('o')
+    healthy   = [int]($machines.Count - $unhealthy)
+    unhealthy = [int]$unhealthy
+    machines  = @($machines)
+  }
+}
+
+# Best-effort live signal gatherer. Every read is guarded so a missing file or a
+# closed panel degrades to a default instead of failing the whole snapshot.
+function Get-StateSignals {
+  $s = @{}
+  try { $s.Pid = [int](Get-GatewayPid) } catch { $s.Pid = 0 }
+  $h = ''
+  try { $h = [string](Get-Health) } catch { $h = '' }
+  $s.HealthReachable = [bool]($h -and $h.Trim())
+  $s.Ready = [bool]($h -match '"ready"\s*:\s*true')
+  try {
+    if ($h) {
+      $j = $h | ConvertFrom-Json
+      $s.WarpBlock = [bool]$j.warp
+    }
+  } catch {}
+  try { $s.WarpEnabled = [bool](Get-GatewayWarpEnabled) } catch { $s.WarpEnabled = $false }
+  try { $s.TunnelStatus = [string](Get-WgcfTunnelServiceStatus) } catch { $s.TunnelStatus = 'Missing' }
+  try { $s.WgcfState = Read-WgcfState } catch { $s.WgcfState = $null }
+  try {
+    $rs = $null
+    $rsp = Join-Path $root 'warp-failover-state.json'
+    if (Test-Path -LiteralPath $rsp) { $rs = Get-Content -LiteralPath $rsp -Raw -ErrorAction Stop | ConvertFrom-Json }
+    if ($rs) { $s.RouteMode = [string]$rs.mode; $s.RouteFailures = [int]$rs.failures } else { $s.RouteMode = 'unknown'; $s.RouteFailures = 0 }
+  } catch { $s.RouteMode = 'unknown'; $s.RouteFailures = 0 }
+  try { $s.Clean = [int]@(Get-WgcfCleanInventory).Count } catch { $s.Clean = 0 }
+  try { $s.Debt = [int](Read-WgcfRefillDebt) } catch { $s.Debt = 0 }
+  $s.Target = [int]$script:InventoryTarget
+  $s.LowWater = [int]$script:InventoryLowWater
+  try {
+    $inv = New-Object System.Threading.Mutex($false, 'Local\OCUnlimitedInventory')
+    $free = $inv.WaitOne(0)
+    $s.Sweeping = -not $free
+    if ($free) { try { $inv.ReleaseMutex() } catch {} }
+    $inv.Dispose()
+  } catch { $s.Sweeping = $false }
+  try { $s.QueuePid = [int](Get-QueuePid) } catch { $s.QueuePid = 0 }
+  try { $s.QueueStats = Get-QueueStats } catch { $s.QueueStats = $null }
+  try {
+    $gs = Join-Path $root 'gui-state.json'
+    if (Test-Path -LiteralPath $gs) {
+      $gj = Get-Content -LiteralPath $gs -Raw -ErrorAction Stop | ConvertFrom-Json
+      if ($gj.PSObject.Properties['wgcfScheduler']) { $s.SchedulerOn = [bool]$gj.wgcfScheduler }
+    }
+  } catch {}
+  try {
+    $pp = Join-Path $wgcfDir 'panel-state.json'
+    if (Test-Path -LiteralPath $pp) { $s.Panel = Get-Content -LiteralPath $pp -Raw -ErrorAction Stop | ConvertFrom-Json }
+  } catch {}
+  return $s
+}
+
+# `state` command: human summary by default, `state --json` for agents and
+# scripts. JSON is a single object with one row per machine, so an agent can poll
+# one command instead of grepping two 200k-line scripts.
+function Show-State {
+  param([switch]$Json)
+  $signals = Get-StateSignals
+  $snap = Get-StateSnapshot -Signals $signals
+  if ($Json) {
+    $active = ''
+    if ($signals.WgcfState -and $signals.WgcfState.PSObject.Properties['active']) { $active = [string]$signals.WgcfState.active }
+    $pool = [pscustomobject]@{
+      active    = $active
+      clean     = [int]$signals.Clean
+      target    = [int]$signals.Target
+      lowWater  = [int]$signals.LowWater
+      debt      = [int]$signals.Debt
+      sweeping  = [bool]$signals.Sweeping
+      scheduler = [bool]$signals.SchedulerOn
+    }
+    $snap | Add-Member -NotePropertyName pool -NotePropertyValue $pool -Force
+    $snap | ConvertTo-Json -Depth 8
+    return
+  }
+  Write-Host ("OpenCode Unlimited state - {0}" -f (Get-Date).ToString('s'))
+  foreach ($m in @($snap.machines)) {
+    $flag = if ($m.healthy) { 'ok' } else { '!!' }
+    $color = if ($m.healthy) { 'DarkGray' } else { 'Yellow' }
+    Write-Host ("  [{0}] {1,-16} {2,-16} {3}" -f $flag, $m.name, $m.state, $m.detail) -ForegroundColor $color
+    if (-not $m.healthy -and $m.next) { Write-Host ("       next: {0}" -f $m.next) -ForegroundColor DarkGray }
+  }
+  if ($snap.unhealthy -gt 0) { Write-Warn ("{0} machine(s) need attention" -f $snap.unhealthy) }
+  else { Write-Ok 'all machines healthy' }
+}
+
 # ---- dispatch -----------------------------------------------------------
 $cmd = if ($Args -and $Args.Count -gt 0) { $Args[0].ToLower() } else { 'status' }
 $rest = @()
@@ -4498,6 +5970,11 @@ switch ($cmd) {
   'stop'    { Stop-Gateway; exit 0 }
   'restart' { Stop-Gateway; $sw=[Diagnostics.Stopwatch]::StartNew(); while($sw.Elapsed.TotalSeconds -lt 10 -and (Get-GatewayPid)){Start-Sleep -Milliseconds 500}; if (Start-Gateway) { exit 0 } else { exit 1 } }
   'status'  { Show-Status; exit 0 }
+  'state'   {
+    $json = @($rest | Where-Object { $_ -match '(?i)^--?json$' }).Count -gt 0
+    Show-State -Json:$json
+    exit 0
+  }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
   'testall' {
     if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
@@ -4583,9 +6060,9 @@ switch ($cmd) {
     $c = Get-WgcfRegisterRoom -Existing $existing -Requested $c
     $added = 0
     if ($c -le 0) {
-      Write-Info ("wgcf-register: pool already at or above target ({0}/{1}) - nothing to add" -f $existing, $script:PoolTarget)
+      Write-Info 'wgcf-register: nothing requested - add a count (e.g. wgcf-register 6)'
     } else {
-      Write-Info ("wgcf-register: {0} usable account(s), adding {1} to reach target {2}" -f $existing, $c, $script:PoolTarget)
+      Write-Info ("wgcf-register: {0} usable account(s), adding {1} (creation is uncapped; clean inventory target {2})" -f $existing, $c, $script:InventoryTarget)
       $ok = if ($rotate) { Wgcf-RegisterRotated -Add $c } else { Wgcf-Register -Add $c }
       if (-not $ok) { exit 1 }
       $added = $c
@@ -4600,7 +6077,32 @@ switch ($cmd) {
     # already keeps the pool safe on a probe-path outage, so a fresh 429 or a real
     # per-account NET still deletes immediately as the pool policy requires.
     [void](Invoke-WgcfParallelCheck -Batch $fill)
+    # Then converge: if the clean set has reached the low-water mark, classify
+    # what is left and register replacements until the target is met.
+    $cleanNow = [int]@(Get-WgcfCleanAccounts).Count
+    if (Test-WgcfInventoryRefillDue -Clean $cleanNow -Target $script:InventoryTarget -LowWater $script:InventoryLowWater) {
+      [void](Repair-WgcfInventory)
+    } else {
+      Write-Info ("wgcf-register: clean inventory {0}/{1} - no refill needed" -f $cleanNow, $script:InventoryTarget)
+    }
     exit 0
+  }
+  'wgcf-inventory' {
+    # Keep the clean account set at the target: classify untested/stale accounts
+    # (deleting the dead ones as they are proven), keep the clean ones, and when
+    # the clean set is below the low-water mark register replacements. Creation is
+    # uncapped; only the stored clean set is capped (InventoryMax).
+    $t = 0; $lw = -1; $dry = $false; $force = $false
+    foreach ($x in @($rest)) {
+      if ($x -match '^\d+$') {
+        if ($t -eq 0) { $t = [int]$x } else { $lw = [int]$x }
+        continue
+      }
+      if ($x -match '(?i)^-?-?dryrun$') { $dry = $true; continue }
+      if ($x -match '(?i)^-?-?force$') { $force = $true; continue }
+    }
+    $res = Repair-WgcfInventory -Target $t -LowWater $lw -DryRun:$dry -Force:$force
+    if ($res -is [pscustomobject]) { exit 0 } else { exit 1 }
   }
   'wgcf-list'   { Wgcf-List; exit 0 }
   'wgcf-setup'  { if (Wgcf-Setup) { exit 0 } else { exit 1 } }
@@ -4670,14 +6172,16 @@ switch ($cmd) {
   }
   'wgcf-rescan' {
     # Re-verify the stored clean inventory (userspace wireproxy, no tunnel/route
-    # change). Rows whose /64 is still 200 get their freshness refreshed; a block
-    # that now returns 429 or is dark is burned/deleted. Batch defaults to
-    # RescanBatch; -NoDelete keeps it observation-only.
+    # change). Rows whose /64 is still 200 get their freshness refreshed. This is
+    # the read-only verifier - the panel runs it on a timer - so it does NOT
+    # delete by default; -Delete opts in to reaping a block that now returns 429
+    # or is dark. Batch defaults to RescanBatch.
     $b = 0
-    $noDel = $false
+    $noDel = $true
     foreach ($x in @($rest)) {
       if ($x -match '^\d+$') { $b = [int]$x; continue }
       if ($x -match '(?i)^-?-?nodelete$') { $noDel = $true }
+      elseif ($x -match '(?i)^-?-?delete$') { $noDel = $false }
     }
     $res = Invoke-WgcfParallelCheck -Batch $b -NoDelete:$noDel -Rescan
     if ($res -is [pscustomobject]) { exit 0 } else { exit 1 }
@@ -4726,6 +6230,21 @@ switch ($cmd) {
     $t = if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { '' }
     if (Move-SecretsOffOneDrive -Target $t) { exit 0 } else { exit 1 }
   }
+  'webui-password' {
+    # Store the dashboard password outside the repo/OneDrive so the panel can read
+    # live request/stream counts (config only keeps an argon2 hash). No arg = status.
+    $val = if ($rest.Count -ge 1 -and $rest[0]) { [string]$rest[0] } else { '' }
+    if (-not $val) {
+      $s = Get-WebUiPasswordState
+      if ($s.Env -or $s.File) {
+        Write-Ok ("webui password configured (file: {0}; env set: {1})" -f $s.File, $s.Env)
+        exit 0
+      }
+      Write-Warn 'webui password not configured - the panel cannot read live lane metrics; run: oc2api.ps1 webui-password <password>'
+      exit 1
+    }
+    if (Set-WebUiPassword $val) { exit 0 } else { exit 1 }
+  }
   'autoscale' {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
     Auto-ScaleWarpPool -Model $m
@@ -4751,7 +6270,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
