@@ -2072,7 +2072,7 @@ Describe 'rotation parallel pre-scan' {
   function Stop-WarpCliForTunnel { param([string]$Warp) return $false }
   function Wgcf-Register { param([int]$Count, [int]$Parallel, [int]$Add) if ($null -ne $global:RegisterCalls) { [void]$global:RegisterCalls.Add([pscustomobject]@{ Count = $Count; Add = $Add }) }; return $true }
   function Invoke-WgcfPoolReap { param([string]$Model, [string]$Active) return 0 }
-  function Get-AccountBurnMap { param([string]$Model) return @{} }
+  function Get-AccountBurnMap { param([string]$Model) return $script:BurnMap }
   function Get-AccountAttemptMap { return @{} }
   function Get-AccountIndex { param([string]$Name) $m = [regex]::Match($Name, '^account_(\d+)$'); if ($m.Success) { return [int]$m.Groups[1].Value }; return 0 }
   function Read-WgcfScan { return @{ next = 2; pass = 1; dir = 'asc'; top = 6 } }
@@ -2098,7 +2098,7 @@ Describe 'rotation parallel pre-scan' {
     return [pscustomobject]@{ Code = '200'; Method = 'wireguard'; Prefix = ('p_' + $n) }
   }
   function Record-AccountBurn { param([string]$Name, [string]$Model, [string]$Code) }
-  function Remove-WgcfAccount { param([string]$Name, [string]$Reason, [string]$Active, [int]$RefillWeight) return [pscustomobject]@{ Removed = 1 } }
+  function Remove-WgcfAccount { param([string]$Name, [string]$Reason, [string]$Active, [int]$RefillWeight) [void]$script:Removed.Add([pscustomobject]@{ Name = $Name; Reason = $Reason }); return [pscustomobject]@{ Removed = 1 } }
   function Test-WgcfUseRequestPending { return $false }
   function Auto-ScaleWarpPool { param([string]$Model, [switch]$Force) }
   function Invoke-WgcfRefillDebt { param([string]$Model) }
@@ -2108,6 +2108,8 @@ Describe 'rotation parallel pre-scan' {
 
   BeforeEach {
     $script:ActivationOrder = New-Object System.Collections.ArrayList
+    $script:Removed = New-Object System.Collections.ArrayList
+    $script:BurnMap = @{}
     $global:RegisterCalls = New-Object System.Collections.ArrayList
     $script:PreScanClean = 'account_05'
     $script:wgcfDir = Join-Path $TestDrive 'wgcf-accounts'
@@ -2156,6 +2158,14 @@ Describe 'rotation parallel pre-scan' {
     [void](Reset-WarpBlockWgcf -Model 'deepseek-v4.1-flash-free' -MaxCycles 10 -Force)
     $after = @(Get-ChildItem -LiteralPath $script:wgcfDir -Directory).Count
     $after | Should Be $before
+  }
+  It 'skips a cooling single-strike account instead of deleting it' {
+    $script:RotationPreScanBatch = 0
+    $script:BurnMap = @{ 'account_02' = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+    $ok = Reset-WarpBlockWgcf -Model 'deepseek-v4.1-flash-free' -MaxCycles 10 -Force
+    $ok | Should Be $true
+    @($script:Removed | Where-Object { $_.Name -eq 'account_02' }).Count | Should Be 0
+    $script:ActivationOrder[0] | Should Be 'account_03'
   }
   It 'does not top the pool up to MaxCycles when profiles already exist' {
     [void](Reset-WarpBlockWgcf -Model 'deepseek-v4.1-flash-free' -MaxCycles 10 -Force)
@@ -2446,6 +2456,21 @@ Describe 'wgcf tunnel egress gate' {
   }
 }
 
+Describe 'wgcf probe-code classification' {
+  It 'classifies a quota body that also carries a text field as 429' {
+    (Get-WgcfProbeCode '{"type":"text","text":"Free usage limit reached for this model"}') | Should Be '429'
+  }
+  It 'classifies a model error that also carries a text field as MODEL' {
+    (Get-WgcfProbeCode '{"type":"text","text":"model not found"}') | Should Be 'MODEL'
+  }
+  It 'classifies a plain text body as 200' {
+    (Get-WgcfProbeCode '{"type":"text","text":"hello"}') | Should Be '200'
+  }
+  It 'classifies an unknown body as ERR' {
+    (Get-WgcfProbeCode 'boom') | Should Be 'ERR'
+  }
+}
+
 Describe 'wgcf 429 strike accounting' {
   BeforeEach {
     $script:old429 = @($script:wgcfDir, $script:accountAttemptLog)
@@ -2486,6 +2511,15 @@ Describe 'wgcf 429 strike accounting' {
       ("{0}`taccount_01`t429" -f ($ts - 3)),
       ("{0}`taccount_01`tSUSPECT" -f ($ts - 2)),
       ("{0}`taccount_01`t429" -f ($ts - 1))
+    ) -Encoding UTF8
+    (Get-Wgcf429Streak 'account_01') | Should Be 2
+  }
+  It 'ignores a DPX row instead of resetting the streak' {
+    $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Set-Content -LiteralPath $script:accountAttemptLog -Value @(
+      ("{0}`taccount_01`t429`t2a09:bac1:5aa0:8::/64" -f ($ts - 3)),
+      ("{0}`taccount_01`tDPX`t2a09:bac1:5aa0:8::/64" -f ($ts - 2)),
+      ("{0}`taccount_01`t429`t2a09:bac5:4faf:2e1e::/64" -f ($ts - 1))
     ) -Encoding UTF8
     (Get-Wgcf429Streak 'account_01') | Should Be 2
   }
@@ -2571,6 +2605,15 @@ Describe 'wgcf net deletable gate' {
     Set-Content -LiteralPath $script:ProbeHealthFile -Value ('{"ok":false,"ts":' + $ts + ',"detail":"down"}') -Encoding ASCII
     (Get-WgcfNetStreak 'account_01') | Should Be 2
     (Test-WgcfNetDeletable 'account_01') | Should Be $false
+  }
+  It 'ignores a DPX row instead of resetting the NET streak' {
+    $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Set-Content -LiteralPath $script:accountAttemptLog -Value @(
+      ("{0}`taccount_01`tNET" -f ($ts - 3)),
+      ("{0}`taccount_01`tDPX`t2a09:bac1:5aa0:8::/64" -f ($ts - 2)),
+      ("{0}`taccount_01`tNET" -f ($ts - 1))
+    ) -Encoding UTF8
+    (Get-WgcfNetStreak 'account_01') | Should Be 2
   }
   It 'keeps a single strike and deletes on the second' {
     $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -2846,6 +2889,38 @@ Describe 'wgcf audit books refill debt for unreachable blocks' {
         $script:RefillOnExhaust = $script:oldAud[6]
       }
     }
+  }
+}
+
+Describe 'read-only parallel sweep still records a clean 200' {
+  BeforeEach {
+    $script:oldRo = @($script:wgcfDir, $script:accountAttemptLog, $script:WgcfDeadPrefixCache)
+    $script:wgcfDir = Join-Path $TestDrive ('ro-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:wgcfDir -Force | Out-Null
+    $d = New-Item -ItemType Directory -Path (Join-Path $script:wgcfDir 'account_01') -Force
+    $f = Join-Path $d.FullName 'wgcf-account.toml'
+    Set-Content -LiteralPath $f 'x' -Encoding ASCII
+    (Get-Item -LiteralPath $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
+    $script:accountAttemptLog = Join-Path $script:wgcfDir 'attempts.log'
+    $script:WgcfDeadPrefixCache = $null
+  }
+  AfterEach {
+    if ($script:oldRo) {
+      $script:wgcfDir = $script:oldRo[0]
+      $script:accountAttemptLog = $script:oldRo[1]
+      $script:WgcfDeadPrefixCache = $script:oldRo[2]
+    }
+  }
+  It 'writes the 200 row under -NoDelete so freshness is refreshed' {
+    Invoke-WgcfParallelAction -Name 'account_01' -Code '200' -Prefix '2a09:bac1:5aa0:8::/64' -NoDelete
+    $rows = @(Get-Content -LiteralPath $script:accountAttemptLog -ErrorAction SilentlyContinue)
+    @($rows | Where-Object { ($_ -split "`t")[2] -eq '200' }).Count | Should Be 1
+    (@(Get-WgcfCleanAccounts) -contains 'account_01') | Should Be $true
+  }
+  It 'still suppresses a failure row under -NoDelete' {
+    Invoke-WgcfParallelAction -Name 'account_01' -Code '429' -Prefix '2a09:bac5:4faf:2e1e::/64' -NoDelete
+    $rows = @(Get-Content -LiteralPath $script:accountAttemptLog -ErrorAction SilentlyContinue)
+    $rows.Count | Should Be 0
   }
 }
 

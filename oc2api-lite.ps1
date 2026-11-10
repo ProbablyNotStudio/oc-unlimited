@@ -2,7 +2,7 @@
   FROZEN ENGINE COPY - OpenCode Unlimited Lite
   Source : oc2api.ps1
   Frozen : 2026-11-10
-  SHA256 : 94D0E2CB8D3B110E0BB420A11946723B03B2885F6EBD13B22E0E2CB7D5964435
+  SHA256 : 65BA3F4C27DA5F07A0DF240C20ED4D51A5F768993A6ED5AFB758169CA2810431
 
   This file is the stability boundary for the Lite fallback. Do not edit it.
   Refresh deliberately: copy a tested oc2api.ps1 over this file, update the
@@ -242,8 +242,8 @@ function Test-ChatRaw([string]$model) {
   Set-Content $tmp $body -NoNewline
   $out = & curl.exe -s --noproxy '*' --max-time 90 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
   Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-  if ("$out" -match '"content"') { return '200' }
   if ("$out" -match 'Free usage limit') { return '429' }
+  if ("$out" -match '"content"') { return '200' }
   return 'ERR'
 }
 
@@ -416,9 +416,12 @@ function Test-SystemBlock([string]$model) {
     if ($null -eq $oldDb) { Remove-Item Env:\OPENCODE_DB -ErrorAction SilentlyContinue }
     else { $env:OPENCODE_DB = $oldDb }
   }
-  if ($o -match '"text"') { return '200' }
+  # Failure markers first: a quota/error body can itself contain "text" (the JSON
+  # envelope), so checking the success marker first would misclassify a burned
+  # block as 200 and hide the burn.
   if ($o -match 'Free usage limit') { return '429' }
   if ($o -match 'Model unavailable|model not found|No such model|unknown model|invalid model') { return 'MODEL' }
+  if ($o -match '"text"') { return '200' }
   # Ambiguous failure: drop the throwaway DB so the next probe rebuilds it clean.
   & $dropProbeDb
   return 'ERR'
@@ -1270,6 +1273,17 @@ $script:RecycleNetStrikes = 2      # evidence-based reap: NET on 2 separate atte
 # comes back NET and deleting them all would wipe a healthy pool. Three NETs in a
 # row with no clean outcome stops deletion for the rest of the run.
 $script:NetStormLimit = 3
+# A 429 can be evidence about the egress /64 rather than the key. WARP hands out
+# a public block per tunnel install, and some blocks answer 429 for every key
+# that lands on them, while the same key gets 200 on another block. Parse
+# attempts.log for /64s many distinct accounts have 429'd on with no 200 in the
+# window; a draw on one of those re-rolls the same key onto a fresh block
+# instead of spending a strike against the account.
+$script:DeadPrefixMinAccounts = 8      # distinct accounts 429'd on one /64 before it is blacklisted
+$script:DeadPrefixWindowSec   = 21600  # only 429/DPX evidence inside this window counts (6 h)
+$script:DeadPrefixRerolls     = 2      # same-key re-rolls allowed when it draws a dead prefix
+$script:DeadPrefixCacheSec    = 30     # per-process cache for the parsed blacklist
+$script:WgcfDeadPrefixCache   = $null  # { Ts, Set } - see Get-WgcfDeadPrefixSet
 $script:AuditFreshnessSec = 900    # a 200 older than this is stale inventory, not a known-clean account
 # Lane-activity gate. The panel publishes the gateway's live request/stream
 # counts to wgcf-accounts\lane-state.json every few seconds; a rotation reads it
@@ -2187,6 +2201,51 @@ function Get-WgcfObservedPrefixes {
   return @($set.Keys | Sort-Object)
 }
 
+# Egress /64s the pool has empirical proof are dead: many distinct accounts
+# 429'd on the block inside the window and not one 200 ever landed on it. The
+# quota bucket is keyed by the public egress /64, so a block that fails every
+# key is the block's fault, not the keys'. Returns a hashtable (prefix -> $true)
+# computed from attempts.log, cached per process for a few seconds so a wave of
+# parallel probes does not re-read the log once per account.
+function Get-WgcfDeadPrefixSet {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:WgcfDeadPrefixCache -and (($now - [int64]$script:WgcfDeadPrefixCache.Ts) -lt [int64]$script:DeadPrefixCacheSec)) {
+    return $script:WgcfDeadPrefixCache.Set
+  }
+  $accounts = @{}
+  $clean = @{}
+  if (Test-Path $accountAttemptLog) {
+    foreach ($line in Get-Content $accountAttemptLog -ErrorAction SilentlyContinue) {
+      $p = $line -split "`t"
+      if ($p.Count -lt 4) { continue }
+      if (-not $p[1]) { continue }
+      $ts = [int64]0
+      if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
+      if (($now - $ts) -gt [int64]$script:DeadPrefixWindowSec) { continue }
+      $pfx = [string]$p[3]
+      if (-not $pfx) { continue }
+      if ($p[2] -eq '200') { $clean[$pfx] = $true; continue }
+      if ($p[2] -eq '429' -or $p[2] -eq 'DPX') {
+        if (-not $accounts.ContainsKey($pfx)) { $accounts[$pfx] = @{} }
+        $accounts[$pfx][[string]$p[1]] = $true
+      }
+    }
+  }
+  $set = @{}
+  foreach ($pfx in @($accounts.Keys)) {
+    if ($clean.ContainsKey($pfx)) { continue }
+    if ($accounts[$pfx].Count -ge [int]$script:DeadPrefixMinAccounts) { $set[[string]$pfx] = $true }
+  }
+  $script:WgcfDeadPrefixCache = @{ Ts = $now; Set = $set }
+  return $set
+}
+
+function Test-WgcfDeadPrefix([string]$Prefix) {
+  if (-not $Prefix) { return $false }
+  $set = Get-WgcfDeadPrefixSet
+  return [bool]$set.ContainsKey([string]$Prefix)
+}
+
 # when the CLI is launched out of process. The file is small and rewritten in
 # place (tmp + rename) so a reader never sees a partial JSON document.
 function Write-WgcfUseResult {
@@ -2246,7 +2305,7 @@ function Get-WgcfNetStreak {
     if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
     if ($ts -lt $epoch) { continue }
     if ($p[2] -eq 'NET') { $n++ }
-    elseif ($p[2] -eq 'SUSPECT') { continue }
+    elseif ($p[2] -eq 'SUSPECT' -or $p[2] -eq 'DPX') { continue }
     else { $n = 0 }
   }
   return $n
@@ -2271,7 +2330,7 @@ function Get-Wgcf429Streak {
     if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
     if ($ts -lt $epoch) { continue }
     if ($p[2] -eq '429') { $n++ }
-    elseif ($p[2] -eq 'SUSPECT') { continue }
+    elseif ($p[2] -eq 'SUSPECT' -or $p[2] -eq 'DPX') { continue }
     else { $n = 0 }
   }
   return $n
@@ -2753,8 +2812,16 @@ function Wgcf-TestAccount {
   # full budget (a NET is one strike per test either way, so recycling still
   # needs two consecutive NET verdicts).
   $maxAttempts = Get-WgcfTestAttempts -Audit:$Audit -Fresh:$Fresh
+  # A 429 on a block many other keys already failed on is the block's fault, not
+  # this key's. Re-install the same account on the next port (a fresh block)
+  # before spending a strike, bounded so a key that keeps drawing dead blocks
+  # still returns to the caller. NET retries stay on their own budget.
+  $rerollBudget = [Math]::Max(0, [int]$script:DeadPrefixRerolls)
+  $rerolls = 0
+  $netTries = 0
+  $totalAttempts = $maxAttempts + $rerollBudget
 
-  for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {
+  for ($attempt = 0; $attempt -lt $totalAttempts; $attempt++) {
     $endpoint = Get-WgcfRetryEndpoint -PeerHost $hostPart -Attempt $attempt -Ports $ports
     $activated = $false
     $actSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2869,9 +2936,10 @@ function Wgcf-TestAccount {
     # state per attempt). Only the final verdict is written to attempts.log, so
     # two retries inside one test do not fake a 3-strike recycle streak; a truly
     # dark account still accrues one NET per test across rotations.
-    if ($attempt -lt ($maxAttempts - 1)) {
+    $netTries++
+    if ($netTries -lt $maxAttempts) {
       $nextEp = Get-WgcfRetryEndpoint -PeerHost $hostPart -Attempt ($attempt + 1) -Ports $ports
-      Write-Info ("  {0}: unreachable on {1} - retrying on {2} ({3}/{4})" -f $name, $endpoint, $nextEp, ($attempt + 1), ($maxAttempts - 1))
+      Write-Info ("  {0}: unreachable on {1} - retrying on {2} ({3}/{4})" -f $name, $endpoint, $nextEp, $netTries, $maxAttempts)
       continue
     }
     return [pscustomobject]@{ Code = 'NET'; Method = $mode }
@@ -2922,6 +2990,28 @@ function Wgcf-TestAccount {
   # Do not clear state.json here. A failed candidate must not erase the last
   # known-good account; the tunnel is down, and a relaunch should resume that
   # account rather than fall back to the host IP / warp-cli.
+
+  # A 429 on a block the pool already knows is dead says nothing about this key.
+  # Record it as DPX evidence (so the block stays blacklisted) but never as a
+  # 429 strike, and re-roll the same account onto a fresh block while budget is
+  # left. An exhausted budget still returns DPX, not 429, because the prefix -
+  # not the key - was proven bad.
+  if ($code -eq '429') {
+    $deadPfx = Get-EgressPrefixFromIp $ip
+    if ($deadPfx -and (Test-WgcfDeadPrefix $deadPfx)) {
+      if ($rerolls -lt $rerollBudget) {
+        # Record the dead-block evidence for this reroll attempt here; the
+        # terminal DPX is recorded by the caller, so recording it here too would
+        # duplicate the last row.
+        Record-AccountAttempt $name 'DPX' $deadPfx
+        $rerolls++
+        Write-Warn ("  {0}: 429 on dead egress {1} - re-rolling the same key ({2}/{3})" -f $name, $deadPfx, $rerolls, $rerollBudget)
+        continue
+      }
+      Write-Warn ("  {0}: 429 on dead egress {1} - block blamed, key kept" -f $name, $deadPfx)
+      return [pscustomobject]@{ Code = 'DPX'; Method = $mode; Prefix = $deadPfx }
+    }
+  }
 
   if ($code -eq 'MODEL') {
     Write-Err ("  model '{0}' is not available to the opencode client - not a burned block" -f $Model)
@@ -3098,7 +3188,7 @@ function Reset-WarpBlockWgcf {
   $coolingCount = @($all | Where-Object { (& $isBurned $_) -and -not (& $isQuarantined $_) }).Count
   $quarantinedCount = @($all | Where-Object { & $isQuarantined $_ }).Count
   if ($coolingCount -gt 0) {
-    Write-Info ("{0} account(s) burned within the last {1} min will be recycled as the scan reaches them" -f $coolingCount, [int]($CooldownSec / 60))
+    Write-Info ("{0} account(s) burned within the last {1} min will be skipped while cooling" -f $coolingCount, [int]($CooldownSec / 60))
   }
   if ($quarantinedCount -gt 0) {
     Write-Info ("{0} account(s) quarantined after repeated activation errors will be recycled" -f $quarantinedCount)
@@ -3239,19 +3329,19 @@ function Reset-WarpBlockWgcf {
     }
     if (-not $d) { continue }
     if ($tested.ContainsKey($d.Name)) { continue }
-    # Recycle, don't just skip: a quarantined or still-burned account only
-    # wastes a slot. The active account and pinned backups are refused inside
-    # Remove-WgcfAccount. Each successful removal books a refill obligation (a
-    # burn is over-replaced so the pool grows a buffer; a dead block is simply
-    # replaced).
+    # A quarantined account is dead (repeated activation errors), so recycle it.
+    # A still-cooling account is not dead: one 429 is an ephemeral block draw,
+    # and the two-strike rule already had the reap delete a real burn. Skipping
+    # it preserves the key and lets it return after the cooldown; the pass still
+    # advances and grows the pool if nothing is clean.
     if (& $isQuarantined $d) {
       Write-Info ("  {0}: quarantined - recycling" -f $d.Name)
       [void](Remove-WgcfAccount $d.Name 'quarantined' $state.active -RefillWeight $script:RefillDeadWeight)
       continue
     }
     if (& $isBurned $d) {
-      Write-Info ("  {0}: still burned - recycling" -f $d.Name)
-      [void](Remove-WgcfAccount $d.Name 'burned' $state.active -RefillWeight $script:RefillBurnWeight)
+      $ageMin = [int]((($now - [int64]$burnMap[$d.Name])) / 60)
+      Write-Info ("  {0}: cooling ({1}m since last 429) - skipping, keeping the key" -f $d.Name, $ageMin)
       continue
     }
     if (Test-WgcfUseRequestPending) {
@@ -3588,9 +3678,12 @@ function Get-WgcfParallelPort {
 }
 
 function Get-WgcfProbeCode([string]$Text) {
-  if ($Text -match '"text"') { return '200' }
+  # Failure markers must win: the gateway's quota/error body is JSON that also
+  # contains a "text" field, so a success-first check reports a burned block as
+  # clean and the pool keeps drawing the dead /64.
   if ($Text -match 'Free usage limit') { return '429' }
   if ($Text -match 'Model unavailable|model not found|No such model|unknown model|invalid model') { return 'MODEL' }
+  if ($Text -match '"text"') { return '200' }
   return 'ERR'
 }
 
@@ -3793,7 +3886,18 @@ function Invoke-WgcfParallelAction {
   }
   # -NoDelete is observation only: no attempts/burns rows, because both feed the
   # reap. A read-only refresh must not poison the next pass into deleting a key.
-  if (-not $NoDelete) { Record-AccountAttempt $Name $Code $Prefix }
+  # A 429 on a /64 the pool already knows is dead is the block's fault, not the
+  # key's: downgrade it to DPX evidence so the streak is untouched and the
+  # account is neither burned nor reaped.
+  if ($Code -eq '429' -and $Prefix -and (Test-WgcfDeadPrefix $Prefix)) {
+    Write-Warn ("  {0}: 429 on dead egress {1} - blaming the block, not the key" -f $Name, $Prefix)
+    $Code = 'DPX'
+  }
+  # A clean 200 is positive evidence, so it is recorded even for a read-only
+  # sweep: that row is what refreshes the account's freshness and keeps the
+  # periodic rescan from silently letting the whole clean set age out. Only
+  # failure codes feed the reap, so those are the ones -NoDelete suppresses.
+  if (-not $NoDelete -or $Code -eq '200') { Record-AccountAttempt $Name $Code $Prefix }
   # A forced pick can land mid-slice (userspace probes hold no tunnel lock), so
   # never delete the account that owns the wire right now.
   $activeNow = [string](Read-WgcfState).active
@@ -3984,7 +4088,7 @@ function Invoke-WgcfParallelCheck {
         $n = $_.Name
         (Test-Path (Join-Path (Join-Path $wgcfDir $n) 'wgcf-profile.conf')) -and
         -not (Test-WgcfAccountPinned $n $active) -and
-        -not $burnMap.ContainsKey($n) -and
+        -not ($burnMap.ContainsKey($n) -and (($now - [int64]$burnMap[$n]) -lt $script:BurnCooldownSec)) -and
         -not ($attemptMap.ContainsKey($n) -and
               ([int]$attemptMap[$n].Err -ge $script:DeadAfterErrors) -and
               (($now - [int64]$attemptMap[$n].Last) -lt $script:QuarantineSec))
@@ -4046,7 +4150,12 @@ function Invoke-WgcfParallelCheck {
   }
   $reaped = if ($skipDelete) { 0 } else { Invoke-WgcfPoolReap -Model $Model -Active $active }
   $clean = @($results | Where-Object { $_.Code -eq '200' }).Count
-  $dead = @($results | Where-Object { $_.Code -eq 'NET' -or $_.Code -eq '429' }).Count
+  # A 429 already re-blamed on a known-dead /64 (DPX) is the block's fault, not
+  # a dead account, so it must not inflate the dead tally.
+  $dead = @($results | Where-Object {
+      $_.Code -eq 'NET' -or
+      ($_.Code -eq '429' -and -not (Test-WgcfDeadPrefix $_.Prefix))
+    }).Count
   $inv = [int]@(Get-WgcfCleanAccounts).Count
   Write-Host ("[oc2api] {0}: tested={1} clean={2} dead={3} reaped={4} inventory={5}" -f $label, $results.Count, $clean, $dead, $reaped, $inv)
   return [pscustomobject]@{ Tested = $results.Count; Clean = $clean; Dead = $dead; Reaped = $reaped; Inventory = $inv; ProbeDown = [bool]$probeDown }

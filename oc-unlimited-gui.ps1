@@ -786,6 +786,14 @@ $lblElevation.TextAlign = 'MiddleRight'
 $lblElevation.ForeColor = $C.Dim; $lblElevation.BackColor = $C.Card
 $form.Controls.Add($lblElevation)
 
+$lblOcVer = New-Object Windows.Forms.Label
+$lblOcVer.Text = 'opencode: checking'
+$lblOcVer.Font = New-Object Drawing.Font('Consolas', 8)
+$lblOcVer.Location = New-Object Drawing.Point(700, 38); $lblOcVer.Size = New-Object Drawing.Size(190, 16)
+$lblOcVer.TextAlign = 'MiddleRight'
+$lblOcVer.ForeColor = $C.Dim; $lblOcVer.BackColor = $C.Card
+$form.Controls.Add($lblOcVer)
+
 # --- gateway card
 New-Card 'Gateway' 20 88 900 80 $C.Green | Out-Null
 $bStart = New-Btn 'Start Gateway' 40 120 150 32 $C.Green
@@ -1932,6 +1940,146 @@ function Get-HealthSync {
     $script:HealthSnapshotAt = [Environment]::TickCount64
     Reset-HealthClient
     return $null
+  }
+}
+
+# opencode binary version, read-only. The installed version runs locally once
+# and is cached against the exe mtime; the "latest" feed is fetched async and
+# cached on disk for 6h, so a status tick never blocks on the network.
+$script:OcVerCachePath = Join-Path $env:LOCALAPPDATA 'oc-unlimited\opencode-version.json'
+$script:OcVerTtlSec = 21600
+$script:OcExeVersion = $null
+$script:OcExeVersionAt = [int64]0
+$script:OcExeVersionMtime = [int64]0
+$script:OcLatestVersion = $null
+$script:OcLatestAt = [int64]0
+$script:OcFeedClient = $null
+$script:OcFeedTask = $null
+$script:OcFeedTaskAt = [int64]0
+$script:OcFeedDiskLoaded = $false
+
+function Get-OpenCodeInstalledVersion {
+  $exe = $script:Exe
+  if (-not (Test-Path -LiteralPath $exe)) { return $null }
+  $mtime = [int64]0
+  try { $mtime = (Get-Item -LiteralPath $exe).LastWriteTimeUtc.Ticks } catch {}
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:OcExeVersion -and $mtime -eq $script:OcExeVersionMtime -and ($now - $script:OcExeVersionAt) -lt 3600) {
+    return $script:OcExeVersion
+  }
+  $ver = $null
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    if ($p.WaitForExit(4000)) {
+      $out = [string]$p.StandardOutput.ReadToEnd() + ' ' + [string]$p.StandardError.ReadToEnd()
+      $m = [regex]::Match($out, '\d+\.\d+\.\d+')
+      if ($m.Success) { $ver = $m.Value }
+    } else {
+      try { $p.Kill() } catch {}
+    }
+    try { $p.Dispose() } catch {}
+  } catch { $ver = $null }
+  $script:OcExeVersion = $ver
+  $script:OcExeVersionAt = $now
+  $script:OcExeVersionMtime = $mtime
+  return $ver
+}
+
+function Read-OpenCodeVersionCache {
+  if ($script:OcFeedDiskLoaded) { return }
+  $script:OcFeedDiskLoaded = $true
+  try {
+    if (-not (Test-Path -LiteralPath $script:OcVerCachePath)) { return }
+    $j = Get-Content -LiteralPath $script:OcVerCachePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ([string]$j.latest -match '^\d+\.\d+\.\d+$') {
+      $script:OcLatestVersion = [string]$j.latest
+      $script:OcLatestAt = [int64]$j.checkedAt
+    }
+  } catch {}
+}
+
+function Save-OpenCodeVersionCache {
+  try {
+    $dir = Split-Path -Parent $script:OcVerCachePath
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    $obj = [ordered]@{ checkedAt = $script:OcLatestAt; latest = $script:OcLatestVersion }
+    $json = $obj | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($script:OcVerCachePath, $json, (New-Object System.Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Initialize-OcFeedClient {
+  if ($script:OcFeedClient) { return }
+  try {
+    # PS 5.1 does not preload System.Net.Http in every host and still defaults
+    # to old TLS; force both so the update feed can actually answer.
+    try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {}
+    try {
+      $cur = [Net.ServicePointManager]::SecurityProtocol
+      [Net.ServicePointManager]::SecurityProtocol = $cur -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(8)
+    $script:OcFeedClient = $client
+  } catch { $script:OcFeedClient = $null }
+}
+
+function Update-OpenCodeLatestVersion {
+  Read-OpenCodeVersionCache
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:OcFeedTask) {
+    if (-not $script:OcFeedTask.IsCompleted) { return }
+    $task = $script:OcFeedTask
+    $script:OcFeedTask = $null
+    try {
+      $r = $task.GetAwaiter().GetResult()
+      try {
+        $text = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $j = $text | ConvertFrom-Json
+        if ([string]$j.version -match '^\d+\.\d+\.\d+$') {
+          $script:OcLatestVersion = [string]$j.version
+          $script:OcLatestAt = $now
+          Save-OpenCodeVersionCache
+        }
+      } finally { $r.Dispose() }
+    } catch {
+      try { $script:OcFeedClient.Dispose() } catch {}
+      $script:OcFeedClient = $null
+    }
+    return
+  }
+  if (($now - $script:OcLatestAt) -lt $script:OcVerTtlSec) { return }
+  if (($now - $script:OcFeedTaskAt) -lt 300) { return }
+  $script:OcFeedTaskAt = $now
+  try {
+    Initialize-OcFeedClient
+    if ($script:OcFeedClient) {
+      $script:OcFeedTask = $script:OcFeedClient.GetAsync('https://opencode.ai/update/api/latest/cli/opencode/')
+    }
+  } catch {
+    $script:OcFeedTask = $null
+    try { $script:OcFeedClient.Dispose() } catch {}
+    $script:OcFeedClient = $null
+  }
+}
+
+function Get-OpenCodeVersionStatus {
+  $installed = Get-OpenCodeInstalledVersion
+  Update-OpenCodeLatestVersion
+  $latest = $script:OcLatestVersion
+  return [pscustomobject]@{
+    installed       = $installed
+    latest          = $latest
+    updateAvailable = [bool]($installed -and $latest -and $latest -ne $installed)
   }
 }
 
@@ -3921,6 +4069,22 @@ function Refresh-StatusCore {
       Dim    = [Drawing.Color]::FromArgb(138,143,163)
     }
   }
+  try {
+    $vs = Get-OpenCodeVersionStatus
+    if ($vs.installed) {
+      if ($vs.updateAvailable) {
+        $lblOcVer.Text = "opencode $($vs.installed) -> $($vs.latest)"
+        $lblOcVer.ForeColor = $script:C.Yellow
+      } else {
+        $suffix = if ($vs.latest) { ' (latest)' } else { '' }
+        $lblOcVer.Text = "opencode $($vs.installed)$suffix"
+        $lblOcVer.ForeColor = $script:C.Dim
+      }
+    } else {
+      $lblOcVer.Text = 'opencode: not found'
+      $lblOcVer.ForeColor = $script:C.Dim
+    }
+  } catch {}
   $h = Get-Health
   if (-not $h) {
     if ($script:Pending -and ([string]$script:Pending.Label -match 'start|restart|retry')) {
