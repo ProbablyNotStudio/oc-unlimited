@@ -198,7 +198,10 @@ backend changes.
 - a `gateway_status` tool the agent can call instead of curling `/healthz`
 
 Re-running setup updates the plugin only when the shipped files differ and keeps
-the previous copy as `oc-quota.bak-<timestamp>`.
+the previous copy under `%USERPROFILE%\.config\opencode\plugin-backups\` as
+`oc-quota.bak-<timestamp>`. Backups are deliberately kept out of
+`plugins\` because Opencode scans every directory there as a plugin and would
+load a backup as a failed duplicate.
 
 Verified end to end:
 

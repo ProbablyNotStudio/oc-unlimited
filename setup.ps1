@@ -46,6 +46,7 @@ $script:LogFile = Join-Path $script:Root 'setup.log'
 $script:WgcfDir = Join-Path $script:Root 'wgcf-accounts'
 $script:PluginSrc = Join-Path $script:Root 'plugins\oc-quota'
 $script:PluginDest = Join-Path $env:USERPROFILE '.config\opencode\plugins\oc-quota'
+$script:PluginBackupDir = Join-Path $env:USERPROFILE '.config\opencode\plugin-backups'
 
 $script:WireproxyDest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\bin\wireproxy.exe'
 $script:WireproxyUrl = 'https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz'
@@ -483,6 +484,21 @@ function Step-Plugin {
   if (-not (Test-Path -LiteralPath $script:PluginSrc)) { Write-Warn2 'plugins\oc-quota missing; skipping'; return $true }
   if ($Plan) { Write-Log ('plan: would install oc-quota plugin -> ' + $script:PluginDest) 'INFO'; return $true }
   try { [Environment]::SetEnvironmentVariable('OC_UNLIMITED_ROOT', $script:Root, 'User') } catch {}
+  # Opencode scans every directory under plugins\ as a plugin. A backup left
+  # there carries the same package name and loads as a failed duplicate, so
+  # backups live in a sibling plugin-backups\ directory instead.
+  try {
+    $pluginRoot = Split-Path -Parent $script:PluginDest
+    $strays = @(Get-ChildItem -LiteralPath $pluginRoot -Directory -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like 'oc-quota.bak-*' })
+    if ($strays.Count -gt 0) {
+      New-Item -ItemType Directory -Path $script:PluginBackupDir -Force | Out-Null
+      foreach ($s in $strays) {
+        Move-Item -LiteralPath $s.FullName -Destination (Join-Path $script:PluginBackupDir $s.Name) -Force
+      }
+      Write-Ok ('plugin: moved {0} stray backup(s) out of plugins\' -f $strays.Count)
+    }
+  } catch {}
   try {
     $srcFiles = @(Get-ChildItem -LiteralPath $script:PluginSrc -File -Force)
     $need = -not (Test-Path -LiteralPath $script:PluginDest)
@@ -494,16 +510,19 @@ function Step-Plugin {
       }
     }
     if (-not $need) { Write-Ok 'plugin: already installed'; return $true }
-    if (Test-Path -LiteralPath $script:PluginDest) {
-      $bak = $script:PluginDest + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-      Copy-Item -LiteralPath $script:PluginDest -Destination $bak -Recurse -Force
-      Write-Ok ('plugin: existing install backed up to ' + (Split-Path $bak -Leaf))
+    if ($need) {
+      if (Test-Path -LiteralPath $script:PluginDest) {
+        New-Item -ItemType Directory -Path $script:PluginBackupDir -Force | Out-Null
+        $bak = Join-Path $script:PluginBackupDir (('oc-quota.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
+        Copy-Item -LiteralPath $script:PluginDest -Destination $bak -Recurse -Force
+        Write-Ok ('plugin: existing install backed up to ' + $bak)
+      }
+      New-Item -ItemType Directory -Path $script:PluginDest -Force | Out-Null
+      foreach ($f in $srcFiles) {
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:PluginDest $f.Name) -Force
+      }
+      Write-Ok ('plugin installed: ' + $script:PluginDest)
     }
-    New-Item -ItemType Directory -Path $script:PluginDest -Force | Out-Null
-    foreach ($f in $srcFiles) {
-      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:PluginDest $f.Name) -Force
-    }
-    Write-Ok ('plugin installed: ' + $script:PluginDest)
     return $true
   } catch {
     Write-Warn2 ('plugin install failed: ' + $_.Exception.Message)
