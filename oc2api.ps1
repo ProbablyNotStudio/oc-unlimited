@@ -2236,6 +2236,36 @@ function Test-WgcfDeadPrefix([string]$Prefix) {
   return [bool]$set.ContainsKey([string]$Prefix)
 }
 
+# Accounts whose most recent identity-aware attempt inside the dead-prefix window
+# is DPX. A DPX is the block's fault, so the account is never burned or reaped -
+# but a wgcf profile owns a fixed /64, so re-probing the same key cannot succeed
+# until that block heals. Parallel checks skip these; otherwise the inventory
+# sweep re-tests the same dead block up to maxProbes times per pass for nothing.
+function Get-WgcfDpxAccountSet {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $set = @{}
+  if (-not (Test-Path $accountAttemptLog)) { return $set }
+  $epochs = Get-AccountEpochMap
+  $latest = @{}
+  foreach ($line in Get-Content $accountAttemptLog -ErrorAction SilentlyContinue) {
+    $p = $line -split "`t"
+    if ($p.Count -lt 3) { continue }
+    $acct = [string]$p[1]
+    if (-not $epochs.ContainsKey($acct)) { continue }
+    $ts = [int64]0
+    if (-not [int64]::TryParse($p[0], [ref]$ts)) { continue }
+    if ($ts -lt [int64]$epochs[$acct]) { continue }
+    if (($now - $ts) -gt [int64]$script:DeadPrefixWindowSec) { continue }
+    if (-not $latest.ContainsKey($acct) -or $ts -ge [int64]$latest[$acct].Ts) {
+      $latest[$acct] = @{ Ts = $ts; Code = [string]$p[2] }
+    }
+  }
+  foreach ($k in @($latest.Keys)) {
+    if ($latest[$k].Code -eq 'DPX') { $set[[string]$k] = $true }
+  }
+  return $set
+}
+
 # when the CLI is launched out of process. The file is small and rewritten in
 # place (tmp + rename) so a reader never sees a partial JSON document.
 function Write-WgcfUseResult {
@@ -4070,6 +4100,9 @@ function Invoke-WgcfParallelCheck {
   $attemptMap = Get-AccountAttemptMap
   $cleanLookup = @{}
   foreach ($c in @(Get-WgcfCleanAccounts)) { $cleanLookup[$c] = $true }
+  # A key whose latest attempt is DPX sits on a dead /64. Its profile is fixed to
+  # that block, so re-probing it in the same sweep can only produce DPX again.
+  $dpxLookup = if ($Rescan) { @{} } else { Get-WgcfDpxAccountSet }
   if ($Rescan) {
     # Re-verify accounts already stored as clean: refresh the 200 timestamp so the
     # inventory keeps its freshness, and reap any /64 that has since turned 429 or
@@ -4092,6 +4125,7 @@ function Invoke-WgcfParallelCheck {
         (Test-Path (Join-Path $_.FullName 'wgcf-profile.conf')) -and
         -not (Test-WgcfAccountPinned $_.Name $active) -and
         -not $cleanLookup.ContainsKey($_.Name) -and
+        -not $dpxLookup.ContainsKey($_.Name) -and
         -not $burnMap.ContainsKey($_.Name) -and
         -not ($attemptMap.ContainsKey($_.Name) -and
               ([int]$attemptMap[$_.Name].Err -ge $script:DeadAfterErrors) -and

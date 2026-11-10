@@ -3857,6 +3857,10 @@ function Maybe-FreeUsageResume {
       }
     }
   }
+  # Persist now: the block-burned branch below returns early, and an observation
+  # that is only held in memory is re-added and re-logged by every 10s scan until
+  # a tick happens to reach the later save.
+  Save-FreeUsageLedger $ledger
   # Rotation preemption is decided from the error alone. A later assistant row
   # does not prove the block healed: the client retries on the SAME dead block,
   # so its retry/stream rows used to be miscounted as "recovered" and hid a live

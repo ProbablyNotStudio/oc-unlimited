@@ -2924,4 +2924,54 @@ Describe 'read-only parallel sweep still records a clean 200' {
   }
 }
 
+Describe 'wgcf DPX accounts are not re-probed' {
+  BeforeEach {
+    $script:oldDpx = @($script:wgcfDir, $script:accountAttemptLog)
+    $script:wgcfDir = Join-Path $TestDrive ('dpx-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:wgcfDir -Force | Out-Null
+    foreach ($n in 'account_01', 'account_02', 'account_03') {
+      $d = New-Item -ItemType Directory -Path (Join-Path $script:wgcfDir $n) -Force
+      $f = Join-Path $d.FullName 'wgcf-account.toml'
+      Set-Content -LiteralPath $f 'x' -Encoding ASCII
+      (Get-Item -LiteralPath $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
+    }
+    $script:accountAttemptLog = Join-Path $script:wgcfDir 'attempts.log'
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Set-Content -LiteralPath $script:accountAttemptLog -Encoding UTF8 -Value @(
+      ("{0}`taccount_01`tDPX`t2a09:bac1:5aa0:8::/64" -f ($now - 20)),
+      ("{0}`taccount_02`tDPX`t2a09:bac1:5aa0:8::/64" -f ($now - 200)),
+      ("{0}`taccount_02`t200`t2a09:bac5:4fa0:137d::/64" -f ($now - 10)),
+      ("{0}`taccount_03`t429`t2a09:bac1:5ac0:8::/64" -f ($now - 10))
+    )
+  }
+  AfterEach {
+    if ($script:oldDpx) {
+      $script:wgcfDir = $script:oldDpx[0]
+      $script:accountAttemptLog = $script:oldDpx[1]
+    }
+  }
+  It 'excludes an account whose latest attempt is DPX' {
+    $set = Get-WgcfDpxAccountSet
+    $set.ContainsKey('account_01') | Should Be $true
+  }
+  It 'clears the exclusion once a later 200 lands' {
+    $set = Get-WgcfDpxAccountSet
+    $set.ContainsKey('account_02') | Should Be $false
+  }
+  It 'ignores a plain 429 that is not a DPX' {
+    $set = Get-WgcfDpxAccountSet
+    $set.ContainsKey('account_03') | Should Be $false
+  }
+}
+
+Describe 'free-usage ledger persists before the early return' {
+  It 'saves the observation before the block-burned branch can return' {
+    $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc-unlimited-gui.ps1'))
+    $obsAt = $src.IndexOf("Log-FreeUsage ('free-usage: {0} self-healed")
+    $saveAt = $src.IndexOf('Save-FreeUsageLedger $ledger', $obsAt)
+    $retAt = $src.IndexOf('      return', $obsAt)
+    ($obsAt -ge 0 -and $saveAt -gt $obsAt -and $saveAt -lt $retAt) | Should Be $true
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
