@@ -196,6 +196,12 @@ run (exit 3), so stop the lane before rotating. Accounts live under
 `%LOCALAPPDATA%\oc-unlimited\usque-accounts`; the binary is verified against
 the release checksums under `%LOCALAPPDATA%\oc-unlimited\usque`.
 
+Two inventory commands are exempt from that refusal because they never touch
+the lane's path: `wgcf-register N -NoScan` (pure HTTPS register + generate) and
+read-only probes (`wgcf-parallel -NoDelete`, `wgcf-rescan` without `-Delete`).
+Neither installs a tunnel; the scans write no failure evidence with
+`-NoDelete`. `-Rotate`, `wgcf-audit`, and any delete-capable form stay refused.
+
 Starting the lane also turns on **auto mode** (`usque-pool.json` `auto=true`).
 If every exit dies, the route supervisor re-registers the lane by itself
 (`usque lane went down; auto mode will rebuild it`, then
@@ -607,6 +613,11 @@ Notes:
   Cloudflare throttles the registration API per source IP; failures retry with
   backoff and a shared on-disk gate, so the panel, a manual run, and autoscale
   back off from the same window.
+- `wgcf-register N -NoScan` registers N accounts without the post-register
+  probe and without the stale/reap purges. Use it on a network that drops
+  WireGuard UDP: every probe there returns `NET`, so scanning adds no evidence
+  and could reap blocks that are only unreachable. The accounts are unverified —
+  run `wgcf-audit` on a network with working UDP 2408.
 - wgcf accounts live in `wgcf-accounts/account_NN/` with their
   `wgcf-account.toml` and `wgcf-profile.conf` (WireGuard config).
 - Activation uses WireGuard (`wgcf-setup` installs it), so each account puts its

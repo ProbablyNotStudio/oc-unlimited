@@ -2,6 +2,14 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.6.0] - 2026-11-11
+
+### Added
+
+- **`wgcf-register N -NoScan`** registers accounts without the post-register probe and without the stale/reap purges. On a network that drops WireGuard UDP 2408 every probe returns `NET`, so a scan adds no evidence and can reap blocks that are only unreachable there. `-NoScan` builds a stash instead; those accounts stay unverified until `wgcf-audit` runs on a network with working UDP.
+- **Read-only inventory scans under the usque lane.** `wgcf-parallel -NoDelete` and `wgcf-rescan` (without `-Delete`) now run while the lane is active. They are userspace probes: no tunnel, no route change, and with `-NoDelete` they write no failure evidence, so they cannot fight the supervisor or feed the reap. `wgcf-register -NoScan` is likewise exempt (pure HTTPS register + generate). `-Rotate`, `wgcf-audit`, and any delete-capable form still exit `3` with the lane up.
+- Verified live on the UDP-blocked connection: lane up (6/6), `wgcf-register 6 -NoScan` added `account_231`–`account_236` in 101s with zero new `attempts.log` rows, then `wgcf-parallel 6 -NoDelete` tested all six in 48s (all `NET`, kept, no reaping), lane still 6/6 afterwards.
+
 ## [v1.5.0] - 2026-11-11
 
 ### Added

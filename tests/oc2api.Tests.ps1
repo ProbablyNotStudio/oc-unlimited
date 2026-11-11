@@ -375,6 +375,42 @@ Describe 'wgcf manual register room' {
   }
 }
 
+Describe 'wgcf register -NoScan' {
+  It 'detects -NoScan in any casing or dash form' {
+    (Test-WgcfRegisterNoScan @('6', '-NoScan')) | Should Be $true
+    (Test-WgcfRegisterNoScan @('-noscan')) | Should Be $true
+    (Test-WgcfRegisterNoScan @('--NoScan')) | Should Be $true
+  }
+  It 'is false for a plain count or another flag' {
+    (Test-WgcfRegisterNoScan @('6')) | Should Be $false
+    (Test-WgcfRegisterNoScan @('6', '-Rotate')) | Should Be $false
+    (Test-WgcfRegisterNoScan @()) | Should Be $false
+    (Test-WgcfRegisterNoScan $null) | Should Be $false
+  }
+}
+
+Describe 'wgcf read-only scan under the usque lane' {
+  It 'allows wgcf-parallel only with -NoDelete' {
+    (Test-WgcfReadOnlyScan 'wgcf-parallel' @('6', '-NoDelete')) | Should Be $true
+    (Test-WgcfReadOnlyScan 'wgcf-parallel' @('--NoDelete')) | Should Be $true
+    (Test-WgcfReadOnlyScan 'wgcf-parallel' @('6')) | Should Be $false
+    (Test-WgcfReadOnlyScan 'wgcf-parallel' @()) | Should Be $false
+  }
+  It 'rejects a parallel scan that also asks to delete' {
+    (Test-WgcfReadOnlyScan 'wgcf-parallel' @('-NoDelete', '-Delete')) | Should Be $false
+  }
+  It 'allows wgcf-rescan unless -Delete is present' {
+    (Test-WgcfReadOnlyScan 'wgcf-rescan' @('6')) | Should Be $true
+    (Test-WgcfReadOnlyScan 'wgcf-rescan' @()) | Should Be $true
+    (Test-WgcfReadOnlyScan 'wgcf-rescan' @('6', '-Delete')) | Should Be $false
+  }
+  It 'never opens the lane to other wgcf commands' {
+    (Test-WgcfReadOnlyScan 'wgcf-audit' @('6')) | Should Be $false
+    (Test-WgcfReadOnlyScan 'wgcf-inventory' @()) | Should Be $false
+    (Test-WgcfReadOnlyScan 'wgcf-fresh' @()) | Should Be $false
+  }
+}
+
 Describe 'wgcf inventory policy' {
   It 'clamps the target to the stored ceiling and keeps the low-water mark below it' {
     $ot = $script:wgcfDir

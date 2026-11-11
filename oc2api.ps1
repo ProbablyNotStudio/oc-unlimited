@@ -4837,6 +4837,30 @@ function Get-WgcfRegisterRoom {
   return $Requested
 }
 
+# -NoScan registers accounts without the post-register userspace probe. Use it on
+# a network where WireGuard UDP is dead: every probe would return NET, and the
+# sweep could reap accounts that are only unreachable here. Accounts created this
+# way are unverified - run wgcf-audit later on a network with working UDP 2408.
+function Test-WgcfRegisterNoScan {
+  param([string[]]$RegisterArgs)
+  foreach ($a in @($RegisterArgs)) {
+    if ($a -and $a -match '(?i)^--?noscan$') { return $true }
+  }
+  return $false
+}
+
+# Read-only probes install no tunnel and, with -NoDelete, write no failure
+# evidence, so they are safe while the usque lane owns egress. Anything that can
+# delete (parallel without -NoDelete, rescan -Delete) stays behind the guard.
+function Test-WgcfReadOnlyScan {
+  param([string]$Command, [string[]]$CommandArgs)
+  $hasDelete = @($CommandArgs | Where-Object { $_ -and $_ -match '(?i)^--?delete$' }).Count -gt 0
+  $hasNoDelete = @($CommandArgs | Where-Object { $_ -and $_ -match '(?i)^--?nodelete$' }).Count -gt 0
+  if ($Command -eq 'wgcf-parallel') { return ($hasNoDelete -and -not $hasDelete) }
+  if ($Command -eq 'wgcf-rescan') { return (-not $hasDelete) }
+  return $false
+}
+
 # Should a sweep spend work on the pool right now? The low-water mark is a
 # threshold you act *at*, not only below: a pool sitting on 5 clean accounts with
 # a low water of 5 is exactly the "only about 5 left, start refilling" case. A
@@ -6871,8 +6895,14 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # While the usque lane owns egress, CloudflareWARP is stopped on purpose. Any
 # WARP/wgcf rotation would either fight the supervisor or install a tunnel over
 # the loopback exits, so refuse it until the lane is stopped explicitly.
+# Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
+# no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
+# donor tunnels, so that combination stays refused.
 $usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-cleanup', 'wgcf-setup')
-if (($usqueOwnedCmds -contains $cmd) -and (Test-UsqueLaneActive)) {
+$usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
+  -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
+  (Test-WgcfReadOnlyScan $cmd $rest))
+if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and (Test-UsqueLaneActive)) {
   Write-Err 'usque lane is active; run "oc2api.ps1 usque-stop" before rotating WARP/wgcf'
   exit 3
 }
@@ -6955,6 +6985,7 @@ switch ($cmd) {
   'wgcf-register' {
     $c = 6
     $rotate = $false
+    $noScan = Test-WgcfRegisterNoScan $rest
     foreach ($a in $rest) {
       if ($a -match '^(\d+)$') { $c = [int]$matches[1] }
       elseif ($a -match '(?i)^-?rotate$') { $rotate = $true }
@@ -6962,8 +6993,12 @@ switch ($cmd) {
     # Manual top-up starts clean: drop accounts untouched for 30 min, then purge
     # provably-dead ones, then add only enough to reach the target. At/above the
     # target the purges already freed whatever was stale/dead, so nothing is added.
-    [void](Invoke-WgcfStalePurge)
-    [void](Invoke-WgcfPoolReap)
+    # -NoScan is a stash pass: purging on evidence would delete accounts that are
+    # only unreachable here, so it skips both purges as well.
+    if (-not $noScan) {
+      [void](Invoke-WgcfStalePurge)
+      [void](Invoke-WgcfPoolReap)
+    }
     $existing = 0
     if (Test-Path $wgcfDir) {
       $existing = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
@@ -6979,23 +7014,27 @@ switch ($cmd) {
       if (-not $ok) { exit 1 }
       $added = $c
     }
-    # Probe untested accounts right after registration instead of waiting for a
-    # rotation to happen to walk them. The userspace wireproxy check never touches
-    # the live tunnel/route, so a manual registration lands in the clean inventory
-    # immediately. A pool already at target still scans any untested leftovers.
-    $fill = [Math]::Max(1, [Math]::Min([int]$script:ParallelBatch, $(if ($added -gt 0) { [int]$added } else { [int]$script:ParallelBatch })))
-    Write-Info ("wgcf-register: scanning up to {0} untested account(s) for clean /64s..." -f $fill)
-    # No -NoDelete here: the systemic all-NET guard inside Invoke-WgcfParallelCheck
-    # already keeps the pool safe on a probe-path outage, so a fresh 429 or a real
-    # per-account NET still deletes immediately as the pool policy requires.
-    [void](Invoke-WgcfParallelCheck -Batch $fill)
-    # Then converge: if the clean set has reached the low-water mark, classify
-    # what is left and register replacements until the target is met.
-    $cleanNow = [int]@(Get-WgcfCleanAccounts).Count
-    if (Test-WgcfInventoryRefillDue -Clean $cleanNow -Target $script:InventoryTarget -LowWater $script:InventoryLowWater) {
-      [void](Repair-WgcfInventory)
+    if ($noScan) {
+      Write-Warn 'wgcf-register: -NoScan set - accounts are registered but NOT verified (no probe, no purge); run wgcf-audit on a network with working UDP 2408'
     } else {
-      Write-Info ("wgcf-register: clean inventory {0}/{1} - no refill needed" -f $cleanNow, $script:InventoryTarget)
+      # Probe untested accounts right after registration instead of waiting for a
+      # rotation to happen to walk them. The userspace wireproxy check never touches
+      # the live tunnel/route, so a manual registration lands in the clean inventory
+      # immediately. A pool already at target still scans any untested leftovers.
+      $fill = [Math]::Max(1, [Math]::Min([int]$script:ParallelBatch, $(if ($added -gt 0) { [int]$added } else { [int]$script:ParallelBatch })))
+      Write-Info ("wgcf-register: scanning up to {0} untested account(s) for clean /64s..." -f $fill)
+      # No -NoDelete here: the systemic all-NET guard inside Invoke-WgcfParallelCheck
+      # already keeps the pool safe on a probe-path outage, so a fresh 429 or a real
+      # per-account NET still deletes immediately as the pool policy requires.
+      [void](Invoke-WgcfParallelCheck -Batch $fill)
+      # Then converge: if the clean set has reached the low-water mark, classify
+      # what is left and register replacements until the target is met.
+      $cleanNow = [int]@(Get-WgcfCleanAccounts).Count
+      if (Test-WgcfInventoryRefillDue -Clean $cleanNow -Target $script:InventoryTarget -LowWater $script:InventoryLowWater) {
+        [void](Repair-WgcfInventory)
+      } else {
+        Write-Info ("wgcf-register: clean inventory {0}/{1} - no refill needed" -f $cleanNow, $script:InventoryTarget)
+      }
     }
     exit 0
   }
