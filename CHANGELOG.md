@@ -2,6 +2,16 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.8.4] - 2026-11-11
+
+### Changed
+
+- **Timed rotation defaults to 15 minutes.** One exit is re-registered every 15 minutes instead of 30, doubling the rate at which burned `/64` blocks are replaced. The tradeoff is that healthy identities are spent sooner (8 exits now cycle in 2 hours, not 4). Existing lane state keeps its recorded `rotate_minutes`, so this release also rewrites the live state to 15. `usque-maintain <minutes>` still overrides per run and `0` disables.
+
+### Verified
+
+- Pester 308/308 plus the new default assertion; live lane rotates on the 15-minute interval from the next tick.
+
 ## [v1.8.3] - 2026-11-11
 
 ### Fixed

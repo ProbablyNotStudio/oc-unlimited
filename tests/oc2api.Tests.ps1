@@ -3517,6 +3517,11 @@ Describe 'Usque maintenance wiring' {
     $oc | Should Match 'UsqueDefaultExits = 8'
   }
 
+  It 'defaults timed rotation to 15 minutes' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'UsqueRotateMinutes = 15'
+  }
+
   It 'exposes usque-maintain in dispatch and usage' {
     $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
     $oc | Should Match "'usque-maintain'"

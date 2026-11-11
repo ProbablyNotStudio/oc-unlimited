@@ -6501,7 +6501,7 @@ $script:UsqueAutoCooldownSec = 600
 # Replace one healthy exit every N minutes so a /64 that the upstream has
 # already burned is refreshed before the whole fleet sits in its cooldown.
 # 0 disables timed rotation; usque-replace still works by hand.
-$script:UsqueRotateMinutes = 30
+$script:UsqueRotateMinutes = 15
 
 # Start/stop rewrite config.json, stop or start the WARP service, and replace the
 # whole exit set. A manual run and the supervisor's auto rebuild can overlap (they
