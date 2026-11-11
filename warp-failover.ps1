@@ -25,6 +25,8 @@ $BurnCooldownSec = 600
 $script:TunnelLock = $null
 $script:RotationLogAt = $null
 $script:UsqueLogAt = $null
+$script:UsqueWasActive = $false
+$script:UsqueAutoAt = $null
 $UsqueStatePath = Join-Path $Root 'usque-pool.json'
 
 function Write-RouteLog([string]$Message) {
@@ -102,6 +104,66 @@ function Test-UsqueLaneActive {
       if ($p -and $p.ProcessName -eq 'usque') { return $true }
     }
   } catch {}
+  return $false
+}
+
+# The lane's state carries the operator's intent: auto=true means "keep this
+# lane up", cleared only by usque-stop. The supervisor reads it so a reboot or
+# a crash does not need a manual usque-pool run.
+function Test-UsqueAutoWanted {
+  if (-not (Test-Path -LiteralPath $UsqueStatePath)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $UsqueStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    return [bool]$j.auto
+  } catch { return $false }
+}
+
+# usque-auto owns the whole transition (stop WARP, probe exits, rewrite config,
+# restart the gateway). Run it in a child so this long-lived process keeps a
+# clean error preference and never inherits a terminating stderr write.
+#
+# Output goes to files, never a pipe: a grandchild that inherits the pipe keeps
+# the read open and Out-String blocks forever, which is why an earlier rebuild
+# finished the work but never logged its result and the poll loop stopped.
+function Invoke-UsqueAutoChild {
+  $oc = Join-Path $Root 'oc2api.ps1'
+  if (-not (Test-Path -LiteralPath $oc)) { return $false }
+  $stem = Join-Path $env:TEMP ('oc-usque-auto-' + $PID)
+  $outFile = $stem + '.out'
+  $errFile = $stem + '.err'
+  $code = -1
+  try {
+    $proc = Start-Process -FilePath 'powershell.exe' `
+      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $oc, 'usque-auto') `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    # Hard bound so a stuck child cannot stop the supervisor from polling.
+    if (-not $proc.WaitForExit(300000)) {
+      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      Write-RouteLog 'usque auto failed: child exceeded 300s'
+      return $false
+    }
+    $code = [int]$proc.ExitCode
+  } catch {
+    Write-RouteLog ('usque auto failed to launch: ' + $_.Exception.Message)
+    return $false
+  }
+  $tail = ''
+  foreach ($f in @($outFile, $errFile)) {
+    if ($tail) { break }
+    try { $tail = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue | Where-Object { $_.Trim() }) | Select-Object -Last 1 } catch {}
+  }
+  try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
+  # Exit 0 without a live lane means the child deferred (cooldown/rotation) - say
+  # so instead of claiming success.
+  if ($code -eq 0 -and (Test-UsqueLaneActive)) {
+    Write-RouteLog 'usque auto: lane ensured'
+    return $true
+  }
+  if ($code -eq 0) {
+    Write-RouteLog ('usque auto: deferred ({0})' -f $(if ($tail) { ("$tail").Trim() } else { 'lane still down' }))
+    return $true
+  }
+  Write-RouteLog ("usque auto failed (exit {0}): {1}" -f $code, ("$tail").Trim())
   return $false
 }
 
@@ -346,6 +408,24 @@ function Read-RouteState {
 }
 
 function Set-WarpMode([string]$Mode) {
+  # The usque lane leaves CloudflareWARP Stopped. warp-cli cannot reach a
+  # stopped daemon, so a stop/reboot after the lane leaves the supervisor's
+  # fallback dead unless the service is brought back first.
+  $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -ne 'Running') {
+    try { Start-Service -Name 'CloudflareWARP' -ErrorAction Stop }
+    catch { Write-RouteLog 'could not start CloudflareWARP service'; return $false }
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+      if ($svc -and $svc.Status -eq 'Running') { break }
+      Start-Sleep -Milliseconds 300
+    }
+    if (-not $svc -or $svc.Status -ne 'Running') {
+      Write-RouteLog 'CloudflareWARP service did not start'
+      return $false
+    }
+  }
   if (Test-WarpConnected) {
     if (-not (Invoke-WarpCli @('disconnect'))) { return $false }
     if (-not (Wait-WarpState $false 20)) { return $false }
@@ -567,6 +647,8 @@ try {
     # usque MASQUE lane: it only works with CloudflareWARP stopped, so reconnect
     # here would restore the WFP filter and kill every exit. Hold until it ends.
     if (Test-UsqueLaneActive) {
+      $script:UsqueWasActive = $true
+      $script:UsqueAutoAt = $null
       if (-not $script:UsqueLogAt -or ((Get-Date) - $script:UsqueLogAt).TotalSeconds -ge 300) {
         Write-RouteLog 'usque lane active; route supervisor leaving WARP stopped'
         $script:UsqueLogAt = Get-Date
@@ -575,6 +657,25 @@ try {
       continue
     }
     $script:UsqueLogAt = $null
+
+    if ($script:UsqueWasActive) {
+      $script:UsqueWasActive = $false
+      Write-RouteLog 'usque lane went down; auto mode will rebuild it'
+    }
+
+    # Sticky lane: while the marker says auto and no exit is alive, let
+    # usque-auto rebuild it. The child carries its own cooldown, so a network
+    # that cannot host the lane cannot turn this into a restart loop.
+    if (Test-UsqueAutoWanted) {
+      if (-not $script:UsqueAutoAt -or ((Get-Date) - $script:UsqueAutoAt).TotalSeconds -ge 300) {
+        $script:UsqueAutoAt = Get-Date
+        [void](Invoke-UsqueAutoChild)
+        # The rebuild restarts the gateway on new proxies; re-evaluate next tick
+        # instead of reading a half-changed WARP/proxy state now.
+        Start-Sleep -Seconds 1
+        continue
+      }
+    }
 
     $warpConnected = Test-WarpConnected
     $warpMode = Get-WarpMode

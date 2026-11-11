@@ -1899,6 +1899,118 @@ Describe 'usque MASQUE lane helpers' {
     $sv | Should Match 'function Test-UsqueLaneActive'
     $sv | Should Match 'usque lane active; route supervisor leaving WARP stopped'
   }
+  It 'makes the lane sticky unless usque-stop cleared it' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    # Start advertises auto; stop clears it so the supervisor will not rebuild.
+    $oc | Should Match '(?s)\$marker = \[pscustomobject\]@\{.*?enabled\s*=\s*\$true.*?auto\s*=\s*\$true'
+    $oc | Should Match '(?s)\$state = \[pscustomobject\]@\{.*?enabled\s*=\s*\$true.*?auto\s*=\s*\$true'
+    $oc | Should Match '(?s)function Stop-UsquePool.*?\$state\.auto = \$false'
+    $oc | Should Match "'usque-auto'"
+    $oc | Should Match 'function Invoke-UsqueAuto'
+  }
+  It 'auto is a no-op without a marker, with auto off, or inside the cooldown' {
+    $dir = Join-Path $TestDrive 'auto'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $saved = $script:UsqueStatePath
+    $savedAuto = $script:UsqueAutoStatePath
+    try {
+      $script:UsqueStatePath = Join-Path $dir 'usque-pool.json'
+      $script:UsqueAutoStatePath = Join-Path $dir 'usque-auto.json'
+      Invoke-UsqueAuto | Should Be $true                     # no marker at all
+      Write-UsqueState -Path $script:UsqueStatePath -State ([pscustomobject]@{
+        enabled = $false; auto = $false; count = 2; exits = @()
+      })
+      Invoke-UsqueAuto | Should Be $true                     # operator stopped it
+      Write-UsqueState -Path $script:UsqueStatePath -State ([pscustomobject]@{
+        enabled = $true; auto = $true; count = 1
+        exits = @([pscustomobject]@{ pid = $PID; port = 41100; healthy = $true })
+      })
+      # The recorded pid is powershell, not usque, so the lane is not active.
+      # A fresh attempt stamp must then short-circuit before any start attempt.
+      [IO.File]::WriteAllText($script:UsqueAutoStatePath,
+        ('{"last_attempt":' + [DateTimeOffset]::Now.ToUnixTimeSeconds() + '}'),
+        (New-Object System.Text.UTF8Encoding($false)))
+      Invoke-UsqueAuto | Should Be $true
+    } finally {
+      $script:UsqueStatePath = $saved
+      $script:UsqueAutoStatePath = $savedAuto
+    }
+  }
+  It 'lets the supervisor rebuild the lane and own the dead-lane transition' {
+    $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+    $sv | Should Match 'function Test-UsqueAutoWanted'
+    $sv | Should Match 'function Invoke-UsqueAutoChild'
+    $sv | Should Match "usque-auto'"
+    $sv | Should Match 'usque lane went down; auto mode will rebuild it'
+    $sv | Should Match '(?s)if \(Test-UsqueAutoWanted\).*?Invoke-UsqueAutoChild'
+  }
+  It 'keeps the rebuilt exits through the old-set sweep and verifies the lane' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    # The sweep kills every usque under the install root; a rebuild must hand it
+    # the new pids so it cannot delete the set it just proved healthy.
+    $oc | Should Match '(?s)function Stop-UsqueProcesses.*?param\([^)]*\[int\[\]\]\$Keep'
+    $oc | Should Match '\$Keep -notcontains \$_\.Id'
+    $oc | Should Match 'Stop-UsqueProcesses -Exits \$old -Keep \$keep'
+    # A repair during the gateway restart disables the marker. Reporting success
+    # anyway is what made a dead lane look active.
+    $oc | Should Match '(?s)Start-Gateway\).*?Test-UsqueLaneActive.*?usque exits did not survive the gateway restart'
+  }
+  It 'serializes lane transitions on one named mutex' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $oc | Should Match 'UsqueLaneMutexName'
+    $oc | Should Match 'OCUnlimitedUsqueLane'
+    $oc | Should Match 'function Enter-UsqueLaneLock'
+    $oc | Should Match 'function Exit-UsqueLaneLock'
+    $oc | Should Match 'function Invoke-UsquePoolStart'
+    $oc | Should Match 'function Invoke-UsquePoolStop'
+    $oc | Should Match '(?s)function Invoke-UsqueAuto.*?Invoke-UsquePoolStart'
+    $oc | Should Match 'if \(Invoke-UsquePoolStart -Count \$n'
+    $oc | Should Match "if \(Invoke-UsquePoolStop\)"
+  }
+  It 'refuses a second process while the lane lock is held' {
+    $oc = Join-Path $root 'oc2api.ps1'
+    $sentinel = Join-Path $TestDrive 'lock-held.txt'
+    $cmd = "`$env:OC2API_LIBRARY='1'; . '" + $oc + "'; `$m = Enter-UsqueLaneLock -Label test -TimeoutSec 10; if (`$m) { Set-Content -LiteralPath '" + $sentinel + "' -Value held; Start-Sleep -Seconds 8; Exit-UsqueLaneLock `$m }"
+    $holder = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd) -WindowStyle Hidden -PassThru
+    try {
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      while (-not (Test-Path -LiteralPath $sentinel) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 250 }
+      (Test-Path -LiteralPath $sentinel) | Should Be $true
+      (Enter-UsqueLaneLock -Label probe -TimeoutSec 1) | Should Be $null
+    } finally {
+      if (-not $holder.HasExited) { try { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue } catch {} }
+      Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+    }
+  }
+  It 'bounds the auto child and logs a deferred result instead of a false success' {
+    $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+    $sv | Should Match 'RedirectStandardOutput \$outFile'
+    $sv | Should Match 'WaitForExit\(300000\)'
+    $sv | Should Match 'usque auto failed: child exceeded 300s'
+    $sv | Should Match 'usque auto: deferred'
+    $sv | Should Match 'usque auto: lane ensured'
+  }
+  It 'remembers that WARP was up so a rebuild cannot lose the restore' {
+    Get-UsqueWarpWasRunning -Prior $null -WarpRunning $false | Should Be $false
+    Get-UsqueWarpWasRunning -Prior $null -WarpRunning $true | Should Be $true
+    Get-UsqueWarpWasRunning -Prior ([pscustomobject]@{ enabled = $false; warp_was_running = $true }) -WarpRunning $false | Should Be $true
+    Get-UsqueWarpWasRunning -Prior ([pscustomobject]@{ enabled = $true; warp_was_running = $false }) -WarpRunning $false | Should Be $false
+    Get-UsqueWarpWasRunning -Prior ([pscustomobject]@{ enabled = $true }) -WarpRunning $false | Should Be $false
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $oc | Should Match 'Get-UsqueWarpWasRunning -Prior \$prior -WarpRunning \$warpWasRunning'
+    $oc | Should Match '(?s)function Stop-UsquePool.*?if \(\$warpWasRunning -or \$wasEnabled\)'
+    $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+    $sv | Should Match '(?s)function Set-WarpMode.*?Start-Service -Name ''CloudflareWARP'''
+  }
+  It 'bounds warp-cli so a silent daemon cannot hang usque-stop' {
+    # A daemon that accepts the socket but never answers froze the reconnect
+    # loop forever; the call itself must carry the deadline.
+    (Invoke-WarpCliBounded -Exe 'powershell.exe' -RawArgs -CliArgs @('-NoProfile', '-Command', 'Start-Sleep -Seconds 5') -TimeoutSec 1) | Should Be $null
+    $fast = Invoke-WarpCliBounded -Exe 'powershell.exe' -RawArgs -CliArgs @('-NoProfile', '-Command', 'Write-Output ''Status update: Connected''') -TimeoutSec 20
+    ("$fast") | Should Match 'Status update:\s*Connected'
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $oc | Should Match "Invoke-WarpCliBounded -CliArgs @\('status'\)"
+    $oc | Should Match '(?s)function Stop-UsquePool.*?Invoke-WarpCliBounded'
+  }
 }
 
 Describe 'panel free-usage rotation backoff' {
