@@ -2,6 +2,21 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.9.1] - 2026-11-12
+
+### Added
+
+- **Fallback accounting.** The lane now records `fallback_count` (lifetime exits that dropped from the requested transport to HTTP/2) in `usque-pool.json`, bumped when a verified start, replace, revive, or `usque-mode` switch lands on a different transport than requested.
+- `usque-status` prints a transport line: `N exits (l4 X, http2 Y); fallbacks Z live, N total`. Live count is derived from exit state, so it is instant and does not parse logs.
+
+### Changed
+
+- The pool-start success line reports the actual transport instead of the stale `TCP/443 MASQUE` text.
+
+### Verified
+
+- New Pester tests cover the transport split, live-vs-lifetime fallback counts, and the counter's create/increment behavior.
+
 ## [v1.9.0] - 2026-11-12
 
 ### Changed

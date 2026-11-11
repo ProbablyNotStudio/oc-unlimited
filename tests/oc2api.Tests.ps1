@@ -3586,4 +3586,51 @@ Describe 'Usque transport selection' {
   }
 }
 
+Describe 'Usque transport accounting' {
+  It 'splits exits by transport and counts live fallbacks' {
+    $st = [pscustomobject]@{
+      mode = 'l4'
+      fallback_count = 2
+      exits = @(
+        [pscustomobject]@{ mode = 'l4' },
+        [pscustomobject]@{ mode = 'l4' },
+        [pscustomobject]@{ mode = 'http2' }
+      )
+    }
+    $s = Get-UsqueTransportSummary -State $st
+    $s.Mode | Should Be 'l4'
+    $s.L4 | Should Be 2
+    $s.Http2 | Should Be 1
+    $s.Total | Should Be 3
+    $s.LiveFallbacks | Should Be 1
+    $s.FallbackCount | Should Be 2
+  }
+
+  It 'reports no live fallbacks when the lane itself is http2' {
+    $st = [pscustomobject]@{
+      mode = 'http2'
+      exits = @([pscustomobject]@{ mode = 'http2' })
+    }
+    $s = Get-UsqueTransportSummary -State $st
+    $s.LiveFallbacks | Should Be 0
+    $s.FallbackCount | Should Be 0
+    $s.Http2 | Should Be 1
+  }
+
+  It 'creates and increments the lifetime fallback counter' {
+    $st = [pscustomobject]@{ mode = 'l4'; exits = @() }
+    (Add-UsqueFallbackCount -State $st) | Should Be $true
+    $st.fallback_count | Should Be 1
+    (Add-UsqueFallbackCount -State $st -Count 2) | Should Be $true
+    $st.fallback_count | Should Be 3
+    (Add-UsqueFallbackCount -State $null) | Should Be $false
+  }
+
+  It 'prints transport accounting in status' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'transport\s+: \{0\} exits \(l4 \{1\}, http2 \{2\}\)'
+    $oc | Should Match 'fallbacks \{3\}, \{4\} total'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

@@ -6809,6 +6809,36 @@ function Get-UsqueExitModeChain {
   return $chain
 }
 
+# Transport accounting is derived from state, so status never parses a log.
+# LiveFallbacks counts exits that had to drop to http2 while the lane wants l4.
+function Get-UsqueTransportSummary {
+  param($State)
+  if (-not $State) { return $null }
+  $lane = if ($State.mode) { [string]$State.mode } else { 'http2' }
+  $exits = @($State.exits | Where-Object { $_ })
+  $l4 = @($exits | Where-Object { ([string]$_.mode) -eq 'l4' }).Count
+  $h2 = @($exits | Where-Object { ([string]$_.mode) -eq 'http2' }).Count
+  $lifetime = 0
+  if ($State.PSObject.Properties['fallback_count']) { $lifetime = [int]$State.fallback_count }
+  return [pscustomobject]@{
+    Mode          = $lane
+    L4            = $l4
+    Http2         = $h2
+    Total         = $exits.Count
+    LiveFallbacks = $(if ($lane -eq 'l4') { $h2 } else { 0 })
+    FallbackCount = $lifetime
+  }
+}
+
+function Add-UsqueFallbackCount {
+  param($State, [int]$Count = 1)
+  if (-not $State -or $Count -le 0) { return $false }
+  $n = 0
+  if ($State.PSObject.Properties['fallback_count']) { $n = [int]$State.fallback_count }
+  $State | Add-Member -NotePropertyName fallback_count -NotePropertyValue ($n + $Count) -Force
+  return $true
+}
+
 function Get-UsqueExitArgs {
   param([string]$Mode = $script:UsqueExitMode, [string]$ConfigPath, [int]$Port)
   $argList = @('-c', $ConfigPath, '-b', '127.0.0.1', '-p', "$Port")
@@ -7103,6 +7133,7 @@ function Start-UsquePool {
     }
 
     $healthy = @()
+    $modeFellBack = $false
     foreach ($e in @($exits)) {
       $probe = Test-UsqueExit -Port $e.port
       if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $e.port }
@@ -7119,6 +7150,7 @@ function Start-UsquePool {
         if ($retry) {
           $probe = [pscustomobject]@{ Ok = $true; Ip = $retry.Ip }
           $e.pid = $retry.Pid
+          if ([string]$retry.Mode -ne [string]$script:UsqueExitMode) { $modeFellBack = $true }
           $e.mode = $retry.Mode
         }
       }
@@ -7152,6 +7184,7 @@ function Start-UsquePool {
       prev                = $prevSnapshot
       exits               = $healthy
     }
+    if ($modeFellBack) { Add-UsqueFallbackCount -State $state | Out-Null }
     Write-UsqueState -State $state
 
     if ($priorEnabled -and @($priorExits).Count -gt 0) {
@@ -7170,7 +7203,7 @@ function Start-UsquePool {
     # marker is disabled and the gateway is serving the old proxies - never call
     # that a working lane.
     if (-not (Test-UsqueLaneActive)) { throw 'usque exits did not survive the gateway restart' }
-    Write-Ok ("usque lane active: {0} exit(s) via TCP/443 MASQUE" -f @($healthy).Count)
+    Write-Ok ("usque lane active: {0} exit(s) via {1} MASQUE" -f @($healthy).Count, $script:UsqueExitMode)
     return $true
   } catch {
     Write-Err ('usque pool failed: ' + $_.Exception.Message)
@@ -7302,6 +7335,7 @@ function Invoke-UsqueExitReplace {
       }
     }
     $st.exits = $exits
+    if ([string]$best.Mode -ne [string]$mode) { Add-UsqueFallbackCount -State $st | Out-Null }
     Write-UsqueState -State $st
 
     if ($best.Unique) {
@@ -7377,8 +7411,12 @@ function Invoke-UsqueMaintain {
         Write-Warn ("  exit {0}: pid {1} is gone; restarting on port {2}" -f $e.index, $e.pid, $e.port)
         $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
         if ($r) {
+          $prevMode = if ($e.mode) { [string]$e.mode } else { '' }
           $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
-          if ($r.Mode) { $e | Add-Member -NotePropertyName mode -NotePropertyValue $r.Mode -Force }
+          if ($r.Mode) {
+            if ($prevMode -and [string]$r.Mode -ne $prevMode) { Add-UsqueFallbackCount -State $st | Out-Null }
+            $e | Add-Member -NotePropertyName mode -NotePropertyValue $r.Mode -Force
+          }
           $replacedPorts += [int]$e.port
           # Persist the new pid before any re-read below, or the next pass sees the
           # stale pid, restarts the same exit again, and never reaches rotation.
@@ -7617,6 +7655,7 @@ function Invoke-UsqueModeSwitch {
       if (-not $r) { Write-Warn ("  exit {0}: port {1} is dark" -f $e.index, $port); continue }
       $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
       $e | Add-Member -NotePropertyName mode -NotePropertyValue $r.Mode -Force
+      if ([string]$r.Mode -ne [string]$m) { Add-UsqueFallbackCount -State $st | Out-Null }
       Write-UsqueState -State $st
       $switched++
       Write-Ok ("  exit {0}: port {1} -> {2} {3}" -f $e.index, $port, $r.Mode, $r.Ip)
@@ -7638,6 +7677,11 @@ function Show-UsqueStatus {
   $svc = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
   $laneMode = if ($state.mode) { [string]$state.mode } else { 'http2' }
   Write-Host ("  usque lane : {0} ({1})" -f $(if ([bool]$state.enabled) { 'ACTIVE' } else { 'stopped' }), $laneMode)
+  $sum = Get-UsqueTransportSummary -State $state
+  if ($sum) {
+    $live = if ($sum.LiveFallbacks -gt 0) { "$($sum.LiveFallbacks) live" } else { 'none live' }
+    Write-Host ("  transport  : {0} exits (l4 {1}, http2 {2}); fallbacks {3}, {4} total" -f $sum.Total, $sum.L4, $sum.Http2, $live, $sum.FallbackCount)
+  }
   Write-Host ("  WARP service: {0}" -f $(if ($svc) { $svc.Status } else { 'Missing' }))
   foreach ($e in @($state.exits)) {
     if (-not $e) { continue }
