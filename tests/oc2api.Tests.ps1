@@ -784,7 +784,7 @@ Describe 'wgcf all-NET recovery separates probe outage from dead blocks' {
   # must not trap a pool whose verified blocks genuinely went dark. These tests
   # drive the resolver and the sweep with a stubbed wave so no tunnel is touched.
   BeforeEach {
-    $script:oldNet = @($script:wgcfDir, $script:wgcfStateFile, $script:accountAttemptLog, $script:accountBurnLog, $script:wgcfRecycleLog, $script:KeepAccounts, $script:ProbeStormFile, $script:ProbeHealthFile)
+    $script:oldNet = @($script:wgcfDir, $script:wgcfStateFile, $script:accountAttemptLog, $script:accountBurnLog, $script:wgcfRecycleLog, $script:KeepAccounts, $script:ProbeStormFile, $script:ProbeHealthFile, $script:RefillDebtFile)
     $script:wgcfDir = Join-Path $TestDrive ('net-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $script:wgcfDir -Force | Out-Null
     foreach ($n in @('account_01', 'account_02', 'account_03', 'account_04', 'account_05')) {
@@ -799,6 +799,7 @@ Describe 'wgcf all-NET recovery separates probe outage from dead blocks' {
     $script:wgcfRecycleLog = Join-Path $script:wgcfDir 'recycle.log'
     $script:ProbeStormFile = Join-Path $script:wgcfDir 'probe-net-streak.json'
     $script:ProbeHealthFile = Join-Path $script:wgcfDir 'probe-health.json'
+    $script:RefillDebtFile = Join-Path $script:wgcfDir 'refill-debt.json'
     $script:KeepAccounts = @('account_05')
   }
   AfterEach {
@@ -811,6 +812,7 @@ Describe 'wgcf all-NET recovery separates probe outage from dead blocks' {
       $script:KeepAccounts = $script:oldNet[5]
       $script:ProbeStormFile = $script:oldNet[6]
       $script:ProbeHealthFile = $script:oldNet[7]
+      $script:RefillDebtFile = $script:oldNet[8]
     }
   }
   It 'prefers a pinned keep account and never the account on the wire' {
@@ -2633,6 +2635,56 @@ Describe 'wgcf net deletable gate' {
       ("{0}`taccount_01`tNET" -f ($ts - 1))
     ) -Encoding UTF8
     (Test-WgcfNetDeletable 'account_01') | Should Be $true
+  }
+}
+
+Describe 'wgcf probe-path backoff' {
+  BeforeEach {
+    $script:oldBo = @($script:wgcfDir, $script:ProbeBackoffFile, $script:EndpointBackoffSec)
+    $script:wgcfDir = Join-Path $TestDrive ('bo-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:wgcfDir -Force | Out-Null
+    $script:ProbeBackoffFile = Join-Path $script:wgcfDir 'probe-backoff.json'
+    $script:EndpointBackoffSec = 600
+  }
+  AfterEach {
+    if ($script:oldBo) {
+      $script:wgcfDir = $script:oldBo[0]
+      $script:ProbeBackoffFile = $script:oldBo[1]
+      $script:EndpointBackoffSec = $script:oldBo[2]
+    }
+  }
+  It 'is inactive when no backoff was ever written' {
+    (Test-WgcfProbeBackoffActive) | Should Be $false
+  }
+  It 'is active after a down verdict and inactive after a clear' {
+    Write-WgcfProbeBackoff -Detail 'all-NET sweep'
+    (Test-WgcfProbeBackoffActive) | Should Be $true
+    Write-WgcfProbeBackoff -Clear
+    (Test-WgcfProbeBackoffActive) | Should Be $false
+  }
+  It 'writes the configured window and detail' {
+    Write-WgcfProbeBackoff -Detail 'outage'
+    $b = Read-WgcfProbeBackoff
+    ($b.Detail) | Should Be 'outage'
+    (($b.Until - $b.Ts)) | Should Be 600
+  }
+  It 'treats an expired window as inactive' {
+    $ts = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Set-Content -LiteralPath $script:ProbeBackoffFile -Value ('{"ts":' + ($ts - 700) + ',"until":' + ($ts - 100) + ',"detail":"old"}') -Encoding ASCII
+    (Test-WgcfProbeBackoffActive) | Should Be $false
+  }
+  It 'gates autoscale growth after the reap and still honours -Force' {
+    $oc = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $here) 'oc2api.ps1') -Raw
+    $oc | Should Match '(?s)function Auto-ScaleWarpPool.*?Invoke-WgcfPoolReap -Model \$Model.*?-not \$Force -and \(Test-WgcfProbeBackoffActive\).*?return'
+  }
+  It 'books the backoff on a storm sweep and clears it on a healthy one' {
+    $oc = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $here) 'oc2api.ps1') -Raw
+    $oc | Should Match '(?s)if \(\$rep\.Storm\) \{\s*Write-WgcfProbeBackoff -Detail'
+    $oc | Should Match 'Write-WgcfProbeBackoff -Clear'
+  }
+  It 'names the real fault in wgcf-list instead of a bare NET' {
+    $oc = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $here) 'oc2api.ps1') -Raw
+    $oc | Should Match 'probe path: DOWN - WARP WireGuard endpoint unreachable \(check outbound UDP 2408\)'
   }
 }
 

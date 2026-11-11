@@ -2,6 +2,24 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.2.0] - 2026-11-11
+
+### Added
+
+- Probe-path backoff: when a userspace sweep finds every account `NET` and no control account answers, the scheduler now records a durable `probe-backoff.json` window (`$script:EndpointBackoffSec`, 10 min) instead of re-probing on the 120s refill cadence. `Auto-ScaleWarpPool` still reaps proven deaths, then skips growth until the window expires; a healthy classifying sweep clears it, and a manual `wgcf-inventory` is unaffected. This stops a path outage from rewriting the same verdict every two minutes and masking the real fault.
+
+### Changed
+
+- `wgcf-list` names the actual fault: `probe path: DOWN - WARP WireGuard endpoint unreachable (check outbound UDP 2408)` while the window is live, and a softer hint when the last sweep was all-NET. `autoscale` logs the same message with the remaining minutes.
+
+### Fixed
+
+- Test isolation: the all-NET recovery Pester block now redirects `$script:RefillDebtFile`, so its delete-driven sweeps no longer inflate the live `wgcf-accounts\refill-debt.json` on every suite run.
+
+### Tests
+
+- Pester: backoff read/write/clear/expiry, autoscale gating and `-Force` bypass, storm booking and healthy clear, and the `wgcf-list` message. 251 passing.
+
 ## [v1.1.1] - 2026-11-11
 
 ### Changed

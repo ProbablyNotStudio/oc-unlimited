@@ -1155,6 +1155,13 @@ function Wgcf-List {
   if ($refillDebt -gt 0) {
     Write-Host ("refill debt: {0} replacement(s) owed (pool ceiling {1})" -f $refillDebt, $script:InventoryMax) -ForegroundColor Yellow
   }
+  $backoff = Read-WgcfProbeBackoff
+  if ([int64]$backoff.Until -gt $now) {
+    $leftMin = [int][Math]::Max(1, [Math]::Ceiling(([int64]$backoff.Until - $now) / 60.0))
+    Write-Host ("probe path: DOWN - WARP WireGuard endpoint unreachable (check outbound UDP 2408); auto-refill paused ~{0}m" -f $leftMin) -ForegroundColor Red
+  } elseif (Test-WgcfProbePathDown) {
+    Write-Host 'probe path: last sweep saw every account NET - check outbound UDP 2408 if this persists' -ForegroundColor Yellow
+  }
   Write-Host 'wgcf accounts:' -ForegroundColor DarkGray
   foreach ($d in $dirs) {
     $acct = Join-Path $d.FullName 'wgcf-account.toml'
@@ -1330,6 +1337,14 @@ $script:ProbeStormFile = Join-Path $wgcfDir 'probe-net-streak.json'
 # streak left by a broken probe run.
 $script:ProbeHealthSec = 1800
 $script:ProbeHealthFile = Join-Path $wgcfDir 'probe-health.json'
+# A sweep where every account returns NET and no control account answers is not
+# evidence about the pool: the WARP WireGuard endpoint itself did not carry
+# traffic. Re-probing on the 120s refill cadence only rewrites the same verdict
+# and hides the real fault, so back the automatic probe path off for this long
+# after such a verdict. A manual `wgcf-inventory`/`wgcf-parallel` still probes
+# immediately (the operator asked for it explicitly).
+$script:EndpointBackoffSec = 600
+$script:ProbeBackoffFile = Join-Path $wgcfDir 'probe-backoff.json'
 $script:WireproxySha256 = 'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
 $script:WireproxyCandidates = @(
   (Join-Path $env:LOCALAPPDATA 'oc-unlimited\bin\wireproxy.exe'),
@@ -3980,6 +3995,40 @@ function Read-WgcfProbeHealth {
   return $r
 }
 
+# Durable "do not auto-probe again yet" window. Written only when a sweep has
+# evidence the probe path itself is dark (every probe NET with no healthy
+# control), cleared by a sweep that classifies something. A manual run ignores
+# it: an operator asking for a sweep wants that sweep.
+function Read-WgcfProbeBackoff {
+  $r = @{ Until = [int64]0; Ts = [int64]0; Detail = '' }
+  if (-not (Test-Path -LiteralPath $script:ProbeBackoffFile)) { return $r }
+  try {
+    $j = Get-Content -LiteralPath $script:ProbeBackoffFile -Raw | ConvertFrom-Json
+    if ($j.PSObject.Properties.Name -contains 'until') { $r.Until = [int64]$j.until }
+    if ($j.PSObject.Properties.Name -contains 'ts') { $r.Ts = [int64]$j.ts }
+    if ($j.PSObject.Properties.Name -contains 'detail') { $r.Detail = [string]$j.detail }
+  } catch {}
+  return $r
+}
+
+function Write-WgcfProbeBackoff {
+  param([string]$Detail = '', [switch]$Clear)
+  try {
+    if (-not (Test-Path $wgcfDir)) { return }
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $until = if ($Clear) { 0 } else { $now + [int64]$script:EndpointBackoffSec }
+    $o = [ordered]@{ ts = $now; until = $until; detail = [string]$Detail }
+    $tmp = "$script:ProbeBackoffFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:ProbeBackoffFile -Force
+  } catch {}
+}
+
+function Test-WgcfProbeBackoffActive {
+  $b = Read-WgcfProbeBackoff
+  return ([int64]$b.Until -gt ([DateTimeOffset]::Now.ToUnixTimeSeconds()))
+}
+
 # True only while the newest sweep's "path is down" verdict is still fresh. A
 # stale or optimistic record never blocks a reap, so real deaths are still
 # collected once a healthy sweep proves them.
@@ -5002,6 +5051,18 @@ function Auto-ScaleWarpPool {
   # function is the create half.
   [void](Invoke-WgcfPoolReap -Model $Model)
 
+  # The reap above still runs (proven deaths are collected even while the probe
+  # path is dark). Growth does not: a down path cannot classify anything, so the
+  # refill sweep would only burn 120s ticks and rewrite the same all-NET verdict.
+  # A manual -Force run ignores the window.
+  if (-not $Force -and (Test-WgcfProbeBackoffActive)) {
+    $bo = Read-WgcfProbeBackoff
+    $leftMin = [int][Math]::Max(1, [Math]::Ceiling(([int64]$bo.Until - $now) / 60.0))
+    $detail = if ($bo.Detail) { " ($($bo.Detail))" } else { '' }
+    Write-Warn ("auto-scale: probe path down - WARP WireGuard endpoint unreachable (check outbound UDP 2408); skipping refill for ~{0}m{1}" -f $leftMin, $detail)
+    return
+  }
+
   # model 429s seen by the CLI (informational only)
   $burnCount = 0
   if (Test-Path $burnLog) {
@@ -5062,7 +5123,12 @@ function Auto-ScaleWarpPool {
       if ([int]$rep.Registered -gt 0) {
         Write-Ok ("auto-scale: registered {0} replacement(s), inventory {1}/{2}" -f $rep.Registered, $rep.Inventory, $rep.Target)
       }
-      if ($rep.Storm) { Write-Warn 'auto-scale: probe path looked down - refill stopped without deleting accounts' }
+      if ($rep.Storm) {
+        Write-WgcfProbeBackoff -Detail 'all-NET sweep, no healthy control account'
+        Write-Warn ("auto-scale: probe path down - WARP WireGuard endpoint unreachable (check outbound UDP 2408); refill stopped without deleting accounts, pausing automatic retry for {0}m" -f [int]($script:EndpointBackoffSec / 60))
+      } elseif ([int]$rep.Tested -gt 0) {
+        Write-WgcfProbeBackoff -Clear
+      }
     }
     if (Test-Path $burnLog) {
       Get-Content $burnLog | Where-Object {
