@@ -6614,6 +6614,32 @@ function Restart-UsqueExit {
   if (-not (Test-Path -LiteralPath $cfg)) { return $null }
   $port = [int]$Exit.port
   if ($port -le 0) { return $null }
+  # A state file can name a dead pid while an untracked usque still holds the port
+  # (the stale-pid bug above spawned a duplicate). Adopt a working listener instead
+  # of spawning a second one, which dies on "bind: Only one usage of each socket".
+  $existing = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($existing) {
+    $owner = Get-Process -Id $existing.OwningProcess -ErrorAction SilentlyContinue
+    if ($owner -and $owner.ProcessName -eq 'usque') {
+      $adopt = Test-UsqueExit -Port $port
+      if ($adopt.Ok) {
+        Write-Ok ("  exit {0}: adopted live listener pid {1} on {2} -> {3}" -f $Exit.index, $owner.Id, $port, $adopt.Ip)
+        return [pscustomobject]@{
+          Pid    = $owner.Id
+          Ip     = [string]$adopt.Ip
+          Subnet = (Get-UsqueSubnet64 ([string]$adopt.Ip))
+        }
+      }
+      Stop-Process -Id $owner.Id -Force -ErrorAction SilentlyContinue
+    } else {
+      Write-Warn ("  exit {0}: port {1} held by non-usque pid {2}; leaving it alone" -f $Exit.index, $port, $existing.OwningProcess)
+      return $null
+    }
+    for ($i = 0; $i -lt 20; $i++) {
+      if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
   Write-Info ("  exit {0}: restarting on port {1}" -f $Exit.index, $port)
   $proc = Start-UsqueExit -Exe $Exe -ConfigPath $cfg -Port $port -LogDir $LogDir
   if (-not $proc) { return $null }

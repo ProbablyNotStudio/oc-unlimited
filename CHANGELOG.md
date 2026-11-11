@@ -2,6 +2,16 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.8.3] - 2026-11-11
+
+### Fixed
+
+- **A restart adopts a live listener instead of colliding with it.** When the state pid was stale but an untracked `usque` still owned the loopback port, the restart spawned a second process on the same port and the newcomer died with "bind: Only one usage of each socket address". Maintenance now probes the port first: a working `usque` listener is adopted (pid and measured `/64` recorded), a dead `usque` listener is stopped and the port is allowed to free before the spawn, and a non-`usque` owner is logged and left alone.
+
+### Verified
+
+- Pester 308/308; live lane repairs the stale 41100 exit on the next tick without a duplicate bind.
+
 ## [v1.8.2] - 2026-11-11
 
 ### Fixed
