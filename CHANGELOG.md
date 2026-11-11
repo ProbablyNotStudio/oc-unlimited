@@ -2,6 +2,17 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.8.2] - 2026-11-11
+
+### Fixed
+
+- **A revived exit keeps its new pid.** The same-config restart path updated the exit in memory, then re-read the state file and discarded the pid, so every maintenance tick restarted the same port again. The new pid and measured `/64` are now written before any re-read.
+- **Rotation still runs when the oldest exit was just revived.** The rotation target pool now excludes exits already handled in the same pass instead of silently cancelling the rotation.
+
+### Verified
+
+- Pester 308/308; live lane 6/6 healthy before the pass; the next 300s tick restarts the stale exit once, persists its new pid, and rotates the next-oldest identity.
+
 ## [v1.8.1] - 2026-11-11
 
 ### Fixed
@@ -11,7 +22,7 @@ All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX
 
 ### Verified
 
-- Pester 308/308 (one new test: pre-v1.8 exit state is upgraded through `Add-Member`); live lane 6/6 healthy, rotation window intact.
+- Pester 308/308; live lane 6/6 healthy, rotation window intact.
 
 ## [v1.8.0] - 2026-11-11
 

@@ -7282,6 +7282,9 @@ function Invoke-UsqueMaintain {
         if ($r) {
           $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
           $replacedPorts += [int]$e.port
+          # Persist the new pid before any re-read below, or the next pass sees the
+          # stale pid, restarts the same exit again, and never reaches rotation.
+          Write-UsqueState -State $st
           Write-Ok ("  exit {0}: back up on {1} -> {2}" -f $e.index, $e.port, $r.Ip)
           continue
         }
@@ -7296,8 +7299,11 @@ function Invoke-UsqueMaintain {
     if ($replacedPorts.Count -gt 0) { $st = Read-UsqueState }
 
     if (-not $NoRotate -and (Get-UsqueRotationDue -State $st -RotateMinutes $RotateMinutes)) {
-      $target = Select-UsqueRotationTarget -Exits @($st.exits)
-      if ($target -and ($replacedPorts -notcontains [int]$target.port)) {
+      # Skip exits already handled this pass: otherwise a restart of the oldest
+      # exit would satisfy the "already replaced" check and cancel rotation.
+      $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+      $target = Select-UsqueRotationTarget -Exits $rotatePool
+      if ($target) {
         Write-Info ("  rotating exit {0} (port {1}) to a fresh /64" -f $target.index, $target.port)
         $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4
         if (-not $rotated) {
