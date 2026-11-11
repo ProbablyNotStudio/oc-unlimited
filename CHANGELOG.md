@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.1.0] - 2026-11-11
+
+### Added
+
+- `oc-off.cmd` / `oc-on.cmd` (via `tools\oc-egress.ps1`): one-click switch between the oc-unlimited egress and the plain public IP. `off` closes the panel, removes the wgcf tunnel, stops the gateway and disconnects WARP (self-elevates for tunnel removal); `on` relaunches the panel, which starts the gateway and its internal WARP pool. The logon task is left untouched, so normal boot behaviour is unchanged. `-Mode status` and `-DryRun` are available.
+
 ## [v1.0.1] - 2026-11-11
 
 Two fixes from the 01:28-01:40 panel log analysis (`docs/analysis-freeusage-dpx-20261111.md`).
