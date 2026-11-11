@@ -2,6 +2,17 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.8.1] - 2026-11-11
+
+### Fixed
+
+- **Replacing an exit on state written before v1.8 no longer throws.** `Invoke-UsqueExitReplace` assigned `$e.replaced_at` directly, which fails on a `PSCustomObject` that has no such property ("The property 'replaced_at' cannot be found on this object"), aborting the whole maintenance pass with `usque maintenance failed`. The timestamp is now written with `Add-Member -Force`, and maintain stamps missing per-exit `created_at` values the same way.
+- **A failed rotation backs off instead of retrying every 300s.** `last_rotate` advances after a rotation attempt even when no distinct `/64` was produced, so a stubborn block cannot spend four registrations per maintenance tick.
+
+### Verified
+
+- Pester 308/308 (one new test: pre-v1.8 exit state is upgraded through `Add-Member`); live lane 6/6 healthy, rotation window intact.
+
 ## [v1.8.0] - 2026-11-11
 
 ### Added

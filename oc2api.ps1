@@ -7210,8 +7210,17 @@ function Invoke-UsqueExitReplace {
       return $false
     }
 
+    # State written before v1.8 has no replaced_at property. Assigning it directly
+    # throws on a PSCustomObject, so add or overwrite the note property instead.
+    $replacedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     foreach ($e in $exits) {
-      if ([int]$e.port -eq $port) { $e.pid = $best.Pid; $e.config = $best.Config; $e.ip = $best.Ip; $e.healthy = $true; $e.replaced_at = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+      if ([int]$e.port -eq $port) {
+        $e.pid = $best.Pid
+        $e.config = $best.Config
+        $e.ip = $best.Ip
+        $e.healthy = $true
+        $e | Add-Member -NotePropertyName replaced_at -NotePropertyValue $replacedAt -Force
+      }
     }
     $st.exits = $exits
     Write-UsqueState -State $st
@@ -7255,7 +7264,14 @@ function Invoke-UsqueMaintain {
       $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue $now -Force
       $baselined = $true
     }
-    if ($baselined) { Write-UsqueState -State $st }
+    $stamped = $false
+    foreach ($e in $exits) {
+      if ($null -eq $e.created_at) {
+        $e | Add-Member -NotePropertyName created_at -NotePropertyValue $now -Force
+        $stamped = $true
+      }
+    }
+    if ($baselined -or $stamped) { Write-UsqueState -State $st }
 
     $replacedPorts = @()
     foreach ($e in $exits) {
@@ -7283,12 +7299,16 @@ function Invoke-UsqueMaintain {
       $target = Select-UsqueRotationTarget -Exits @($st.exits)
       if ($target -and ($replacedPorts -notcontains [int]$target.port)) {
         Write-Info ("  rotating exit {0} (port {1}) to a fresh /64" -f $target.index, $target.port)
-        if (Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4) {
-          $st = Read-UsqueState
-          if ($st) {
-            $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
-            Write-UsqueState -State $st
-          }
+        $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4
+        if (-not $rotated) {
+          Write-Warn ('  rotation of port {0} did not produce a fresh /64; backing off until the next interval' -f $target.port)
+        }
+        # Advance the clock on an attempt too: a failed replace already spent up to
+        # four registrations, and retrying every maintenance tick would burn more.
+        $st = Read-UsqueState
+        if ($st) {
+          $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
+          Write-UsqueState -State $st
         }
       }
     }

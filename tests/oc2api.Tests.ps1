@@ -3534,6 +3534,12 @@ Describe 'Usque maintenance wiring' {
     $oc | Should Match 'rotate_minutes\s+= \$script:UsqueRotateMinutes'
   }
 
+  It 'upgrades pre-v1.8 exit state without a property setter' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'Add-Member -NotePropertyName replaced_at'
+    $oc | Should Match 'Add-Member -NotePropertyName created_at'
+  }
+
   It 'supervisor maintains the live lane' {
     $wf = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\warp-failover.ps1'))
     $wf | Should Match 'Invoke-UsqueMaintainChild'
