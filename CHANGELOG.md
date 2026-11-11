@@ -2,6 +2,24 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.7.0] - 2026-11-11
+
+### Added
+
+- **`wgcf-scan-ports [account] [-Ports ...] [-Timeout n] [-Concurrency n] [-NoSave]`** finds which WARP UDP ports work from the current network, using one account's own userspace wireproxy tunnel (no system tunnel, no route change, live egress untouched). Each port is classified `data`, `handshake` (peer replied, no data - the data plane is blocked, not UDP), `no-handshake` (initiation sent, no reply) or `no-connect`. Ports that carry data are pinned in `wgcf-accounts/ports.json`; nothing is pinned when no port carries data, so a blocked network cannot poison the order.
+- **Persisted probe-port preference.** `Read-WgcfPortPref` / `Save-WgcfPortPref` validate the file hard (integer 1-65535, deduped, capped) and ignore a corrupt one. `Get-WgcfProbePortOrder` puts proven ports first but always keeps every built-in default behind them, so a pin cannot strand the pool on a different network. `Wgcf-TestAccount`, `Invoke-WgcfParallelWave` and `wgcf-use` now choose endpoints through it.
+- `wgcf-scan-ports` is a read-only userspace probe, so it is exempt from the usque-lane exit-3 guard like `wgcf-parallel -NoDelete` / `wgcf-rescan`.
+
+### Changed
+
+- Probe port order is now `2408, 988, 1701, 4500, 500`. Port `988` was the one port beyond the four classics that answered a raw WARP handshake on the restricted network where 2408/1701/4500/500 were silent; adding it makes a `NET` verdict name the right fault and gives a network that only opens 988 a chance to produce clean blocks.
+- `wgcf-scan-ports` runs wireproxy with its log enabled and reads the stderr handshake lines, so "sent, no reply" is reported as `no-handshake` instead of a generic `no-connect`.
+
+### Verified
+
+- Isolated harness on the staged script: default order, proven-first ordering, corrupt/out-of-range file fallback, explicit-order passthrough, and all four port verdicts - 13/13 green.
+- Live on the UDP-blocked connection (`account_214`, ports 988 and 2408, 5s each): both verdicts `no-handshake`, nothing pinned, probe order unchanged - the honest result for a network that drops the WARP endpoint.
+
 ## [v1.6.0] - 2026-11-11
 
 ### Added

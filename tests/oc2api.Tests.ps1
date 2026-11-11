@@ -320,6 +320,64 @@ Describe 'wgcf endpoint retry' {
     }
   }
 }
+Describe 'wgcf port preference' {
+  It 'keeps the default order and includes 988' {
+    $o = @(Get-WgcfEndpointPortOrder)
+    $o[0] | Should Be 2408
+    ($o -contains 988) | Should Be $true
+  }
+  It 'puts proven ports first but never drops a default' {
+    $oldFile = $script:WgcfPortPrefFile
+    $oldDir = $script:wgcfDir
+    $script:wgcfDir = $TestDrive
+    $script:WgcfPortPrefFile = Join-Path $TestDrive 'ports.json'
+    $script:WgcfPortPrefCache = $null
+    try {
+      (Save-WgcfPortPref -Ports @(8854, 988) -Source 'test') | Should Be $true
+      $p = @(Get-WgcfProbePortOrder)
+      $p[0] | Should Be 8854
+      $p[1] | Should Be 988
+      foreach ($d in @($script:WgcfDefaultPorts)) { ($p -contains $d) | Should Be $true }
+    } finally {
+      $script:WgcfPortPrefFile = $oldFile
+      $script:wgcfDir = $oldDir
+      $script:WgcfPortPrefCache = $null
+    }
+  }
+  It 'ignores a corrupt or out-of-range preference file' {
+    $oldFile = $script:WgcfPortPrefFile
+    $script:WgcfPortPrefFile = Join-Path $TestDrive 'ports-bad.json'
+    $script:WgcfPortPrefCache = $null
+    try {
+      Set-Content -LiteralPath $script:WgcfPortPrefFile -Value '{not json' -Encoding UTF8
+      (@(Read-WgcfPortPref)).Count | Should Be 0
+      '{"ports":[0,70000,"x",988,988,8854,-1]}' | Set-Content -LiteralPath $script:WgcfPortPrefFile -Encoding UTF8
+      $script:WgcfPortPrefCache = $null
+      ((@(Read-WgcfPortPref)) -join ',') | Should Be '988,8854'
+    } finally {
+      $script:WgcfPortPrefFile = $oldFile
+      $script:WgcfPortPrefCache = $null
+    }
+  }
+  It 'keeps an explicit port list verbatim' {
+    ((@(Get-WgcfProbePortOrder -Ports @(1701, 2408))) -join ',') | Should Be '1701,2408'
+  }
+}
+Describe 'wgcf port scan verdicts' {
+  It 'reads a trace ip as data' {
+    (Get-WgcfPortVerdict -TraceIp '1.2.3.4' -LogText '') | Should Be 'data'
+  }
+  It 'reads a received handshake response as handshake-only' {
+    (Get-WgcfPortVerdict -TraceIp '' -LogText 'peer(x) - Received handshake response from peer') | Should Be 'handshake'
+  }
+  It 'reads a sent-but-unanswered initiation as no-handshake' {
+    (Get-WgcfPortVerdict -TraceIp '' -LogText 'peer(x) - Sending handshake initiation') | Should Be 'no-handshake'
+    (Get-WgcfPortVerdict -TraceIp '' -LogText 'Handshake did not complete after 5 seconds') | Should Be 'no-handshake'
+  }
+  It 'falls back to no-connect when nothing was tried' {
+    (Get-WgcfPortVerdict -TraceIp '' -LogText '') | Should Be 'no-connect'
+  }
+}
 Describe 'wgcf test attempt budget' {
   It 'keeps the full rotation budget by default' {
     (Get-WgcfTestAttempts) | Should Be $script:NetRetryAttempts

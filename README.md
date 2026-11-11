@@ -598,6 +598,7 @@ no re-registration needed.
 oc2api.cmd wgcf-download        :: download wgcf.exe (v2.3.1)
 oc2api.cmd wgcf-register 8      :: register 8 WARP accounts via wgcf
 oc2api.cmd wgcf-inventory       :: keep the stored clean set at 5 (refill at 4)
+oc2api.cmd wgcf-scan-ports      :: find which WARP UDP ports carry data here; pins them
 oc2api.cmd wgcf-list            :: list registered accounts
 oc2api.cmd wgcf-fresh           :: rotate through wgcf accounts until clean
 oc2api.cmd fresh                :: tries wgcf first, falls back to warp-cli
@@ -618,6 +619,17 @@ Notes:
   WireGuard UDP: every probe there returns `NET`, so scanning adds no evidence
   and could reap blocks that are only unreachable. The accounts are unverified —
   run `wgcf-audit` on a network with working UDP 2408.
+- `wgcf-scan-ports [account] [-Ports 988,2408] [-Timeout 6] [-Concurrency 4]
+  [-NoSave]` sweeps the full WARP UDP port catalog through one account's own
+  userspace tunnel (no system tunnel, no route change) and classifies each port
+  `data`, `handshake` (peer replied but no data — the network blocks the data
+  plane, not UDP), `no-handshake` (initiation sent, no reply) or `no-connect`.
+  Ports that carry data are pinned in `wgcf-accounts/ports.json`, which every
+  later probe and rotation tries first; the built-in defaults always stay in the
+  order behind them, so a pin cannot strand the pool on another network. Nothing
+  is pinned when no port carries data. Probes try `2408, 988, 1701, 4500, 500`
+  by default — 988 is included because it answered a raw WARP handshake on a
+  network where the four classics were silent.
 - wgcf accounts live in `wgcf-accounts/account_NN/` with their
   `wgcf-account.toml` and `wgcf-profile.conf` (WireGuard config).
 - Activation uses WireGuard (`wgcf-setup` installs it), so each account puts its

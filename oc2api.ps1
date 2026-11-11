@@ -596,6 +596,86 @@ function Get-WgcfRetryEndpoint {
   return ('{0}:{1}' -f $PeerHost, $order[$i])
 }
 
+# Ports proven to carry traffic on this network, persisted by wgcf-scan-ports.
+# Validation is strict on purpose: a corrupt (or hostile) file must fall back to
+# the built-in order rather than hand a probe an unusable endpoint and turn a
+# whole sweep into false NET evidence. Cached by mtime so a probe wave reads the
+# small file once, not once per account.
+function Read-WgcfPortPref {
+  $stamp = $null
+  try {
+    if (Test-Path -LiteralPath $script:WgcfPortPrefFile) {
+      $stamp = (Get-Item -LiteralPath $script:WgcfPortPrefFile).LastWriteTimeUtc.Ticks
+    }
+  } catch {}
+  if ($script:WgcfPortPrefCache -and $script:WgcfPortPrefCache.Stamp -eq $stamp) {
+    return @($script:WgcfPortPrefCache.Ports)
+  }
+  $out = @()
+  if ($null -ne $stamp) {
+    try {
+      $j = Get-Content -LiteralPath $script:WgcfPortPrefFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      $seen = @{}
+      foreach ($p in @($j.ports)) {
+        $v = 0
+        if (-not [int]::TryParse([string]$p, [ref]$v)) { continue }
+        if ($v -lt 1 -or $v -gt 65535) { continue }
+        if ($seen.ContainsKey($v)) { continue }
+        $seen[$v] = $true
+        $out += [int]$v
+        if ($out.Count -ge 64) { break }
+      }
+    } catch { $out = @() }
+  }
+  $script:WgcfPortPrefCache = @{ Stamp = $stamp; Ports = @($out) }
+  return @($out)
+}
+
+# Probe/rotation endpoint order: proven ports first, then the built-in defaults.
+# It never shrinks below the defaults, so a ports.json that was right on one
+# network cannot strand the pool on a network where that port went dark.
+function Get-WgcfProbePortOrder {
+  param([int[]]$Ports)
+  if ($Ports -and @($Ports).Count -gt 0) { return @($Ports) }
+  $out = New-Object System.Collections.ArrayList
+  $seen = @{}
+  foreach ($p in @(Read-WgcfPortPref) + @($script:WgcfDefaultPorts)) {
+    $v = [int]$p
+    if ($seen.ContainsKey($v)) { continue }
+    $seen[$v] = $true
+    [void]$out.Add($v)
+  }
+  return @($out)
+}
+
+function Save-WgcfPortPref {
+  param([int[]]$Ports, [string]$Source = 'scan')
+  if (-not $Ports -or @($Ports).Count -eq 0) { return $false }
+  if (-not (Test-Path $wgcfDir)) { return $false }
+  try {
+    $clean = @()
+    $seen = @{}
+    foreach ($p in @($Ports)) {
+      $v = [int]$p
+      if ($v -lt 1 -or $v -gt 65535) { continue }
+      if ($seen.ContainsKey($v)) { continue }
+      $seen[$v] = $true
+      $clean += $v
+    }
+    if ($clean.Count -eq 0) { return $false }
+    $o = [ordered]@{
+      ts     = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      source = [string]$Source
+      ports  = @($clean)
+    }
+    $tmp = "$script:WgcfPortPrefFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:WgcfPortPrefFile -Force
+    $script:WgcfPortPrefCache = $null
+    return $true
+  } catch { return $false }
+}
+
 # --- registration throttle ------------------------------------------------
 # Cloudflare answers the registration API with HTTP 429 when one source IP
 # registers too fast. A tight retry cannot win that race; it only extends the
@@ -1234,8 +1314,18 @@ $script:WgcfEndpointIpv4 = '162.159.192.1:2408'  # IPv4 WARP peer; this host has
 # Port success is stochastic and inverts between runs (2408 won 70% then 25%;
 # 1701 40% then 67%), so no single port is "best". Cycle instead: a retry on a
 # different port beats hammering a cold one. The IPv4 host stays pinned; only
-# the peer port moves.
-$script:WgcfDefaultPorts = @(2408, 1701, 4500, 500)
+# the peer port moves. 988 sits second because it is the one port beyond the
+# four classics that answered a raw WARP handshake on a network where the
+# classics were silent; the order is a prior, not a guarantee.
+$script:WgcfDefaultPorts = @(2408, 988, 1701, 4500, 500)
+# Full WARP UDP port catalog (warp-plus endpoint list). Only wgcf-scan-ports
+# sweeps the whole set; probe and rotation stay on the short order above so one
+# NET test stays bounded.
+$script:WgcfWarpPorts = @(500, 854, 859, 864, 878, 880, 890, 891, 894, 903, 908, 928, 934, 939, 942, 943, 945, 946, 955, 968, 987, 988, 1002, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1701, 1843, 2371, 2408, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 4500, 5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886)
+# Ports proven to carry traffic on this network, written by wgcf-scan-ports and
+# read by every probe/rotation endpoint choice.
+$script:WgcfPortPrefFile = Join-Path $wgcfDir 'ports.json'
+$script:WgcfPortPrefCache = $null
 $script:NetRetryAttempts = 3       # attempts per account before reporting NET (ports cycle on retry)
 $script:BurnCooldownSec = 600      # skip an account burned within the last 10 min
 $script:BurnRetentionSec = 86400   # burns.log keeps one day; a longer cooldown is meaningless
@@ -2843,7 +2933,7 @@ function Wgcf-TestAccount {
     $pm = [regex]::Match([System.IO.File]::ReadAllText($prof), '(?m)^\s*Endpoint\s*=\s*([0-9.]+):\d+')
     if ($pm.Success) { $hostPart = $pm.Groups[1].Value }
   } catch {}
-  $ports = @(Get-WgcfEndpointPortOrder)
+  $ports = @(Get-WgcfProbePortOrder)
   # An audit and a fresh grow-batch cap at 2 port attempts; rotation keeps the
   # full budget (a NET is one strike per test either way, so recycling still
   # needs two consecutive NET verdicts).
@@ -3761,7 +3851,7 @@ function Invoke-WgcfParallelWave {
   if (-not $Wireproxy) { return @() }
   if ($Concurrency -lt 1) { $Concurrency = [int]$script:ParallelConcurrency }
   if ($TimeoutSec -lt 1) { $TimeoutSec = [int]$script:ParallelTimeoutSec }
-  $ports = @(Get-WgcfEndpointPortOrder)
+  $ports = @(Get-WgcfProbePortOrder)
   $maxAttempts = [Math]::Max(1, [int]$script:ParallelNetPorts)
   $exe = if (Test-Path $defaultExe) { $defaultExe } else { 'opencode' }
   $root = Join-Path $env:TEMP ('oc-unlimited-par-' + [guid]::NewGuid().ToString('N'))
@@ -3903,6 +3993,167 @@ function Invoke-WgcfParallelWave {
     try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch {}
   }
   return @($results)
+}
+
+# Classify one port from a userspace probe. Failure markers are checked before
+# success so "Handshake did not complete" is never read as a handshake. 'data'
+# is the only verdict worth pinning; 'handshake' proves UDP reaches the endpoint
+# but the data plane is blocked, which is a different fault from a silent port.
+function Get-WgcfPortVerdict {
+  param([string]$TraceIp = '', [string]$LogText = '')
+  if ($TraceIp) { return 'data' }
+  if ($LogText -match '(?i)received handshake response') { return 'handshake' }
+  if ($LogText -match '(?i)sending handshake initiation|did not complete|failed to handshake|handshake timeout') { return 'no-handshake' }
+  return 'no-connect'
+}
+
+# Which WARP UDP ports actually work from this network, for one account, without
+# touching the live tunnel. One userspace wireproxy per port carries a trace
+# through the account's own /64. Ports that carry data are pinned for every
+# later probe/rotation (ports.json); when the data plane is blocked nothing is
+# saved, and the per-port verdicts still say whether UDP reached the endpoint.
+function Invoke-WgcfPortScan {
+  param([string]$Account = '', [int[]]$Ports = @(), [int]$TimeoutSec = 5, [int]$Concurrency = 4, [switch]$NoSave)
+  $wp = Get-WireproxyExe
+  if (-not $wp) { Write-Err 'wireproxy not available (pinned binary missing) - port scan skipped'; return $null }
+  if (-not (Test-Path $wgcfDir)) { Write-Info 'no wgcf accounts directory'; return $null }
+  $state = Read-WgcfState
+  $active = [string]$state.active
+  $pick = ''
+  if ($Account) {
+    $pick = if ($Account -match '^\d+$') { 'account_' + $Account } else { [string]$Account }
+  } else {
+    $clean = @(Get-WgcfCleanInventory | Where-Object { -not (Test-WgcfAccountPinned $_.Name $active) })
+    if ($clean.Count -gt 0) { $pick = [string]$clean[0].Name }
+    if (-not $pick) {
+      foreach ($k in @($script:KeepAccounts)) {
+        if ($k -and $k -ne $active -and (Test-Path (Join-Path (Join-Path $wgcfDir $k) 'wgcf-profile.conf'))) { $pick = [string]$k; break }
+      }
+    }
+    if (-not $pick) {
+      $any = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^account_\d+$' -and $_.Name -ne $active -and (Test-Path (Join-Path $_.FullName 'wgcf-profile.conf')) } |
+        Sort-Object Name)
+      if ($any.Count -gt 0) { $pick = [string]$any[0].Name }
+    }
+  }
+  $dir = Join-Path $wgcfDir $pick
+  if (-not $pick -or -not (Test-Path (Join-Path $dir 'wgcf-profile.conf')) -or -not (Test-Path (Join-Path $dir 'wgcf-account.toml'))) {
+    Write-Err ("port scan: no complete account to test (pick: '{0}')" -f $pick)
+    return $null
+  }
+  if ($pick -eq $active) {
+    Write-Warn ("port scan: {0} is on the wire - a second userspace tunnel with the same key can steal the live peer; pick another account" -f $pick)
+    return $null
+  }
+  $list = if ($Ports -and @($Ports).Count -gt 0) { @($Ports) } else {
+    $seen = @{}; $all = New-Object System.Collections.ArrayList
+    foreach ($p in @($script:WgcfWarpPorts) + @($script:WgcfDefaultPorts)) {
+      $v = [int]$p
+      if (-not $seen.ContainsKey($v)) { $seen[$v] = $true; [void]$all.Add($v) }
+    }
+    @($all)
+  }
+  if ($Concurrency -lt 1) { $Concurrency = 1 }
+  if ($Concurrency -gt 8) { $Concurrency = 8 }
+  if ($TimeoutSec -lt 1) { $TimeoutSec = 1 }
+  $prof = Join-Path $dir 'wgcf-profile.conf'
+  $root = Join-Path $env:TEMP ('oc-unlimited-portscan-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $root | Out-Null
+  $rows = New-Object System.Collections.ArrayList
+  $procs = New-Object System.Collections.ArrayList
+  Write-Info ("port scan: {0}, {1} port(s), {2} at a time, {3}s each" -f $pick, $list.Count, $Concurrency, $TimeoutSec)
+  try {
+    for ($start = 0; $start -lt $list.Count; $start += $Concurrency) {
+      $end = [Math]::Min($start + $Concurrency, $list.Count) - 1
+      $slice = @($list[$start..$end])
+      $slots = New-Object System.Collections.ArrayList
+      foreach ($epPort in $slice) {
+        $lp = Get-WgcfParallelPort
+        if ($lp -le 0) { continue }
+        $conf = New-WgcfWireproxyConf -Profile $prof -Port $lp -EndpointPort $epPort -Dir $root
+        $e = Join-Path $root ("ps-{0}.err" -f $epPort)
+        $p = $null
+        try {
+          $p = Start-Process -FilePath $wp -ArgumentList @('-c', ('"' + $conf + '"')) -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput (Join-Path $root ("ps-{0}.out" -f $epPort)) -RedirectStandardError $e
+        } catch {}
+        if (-not $p) { continue }
+        [void]$procs.Add($p)
+        [void]$slots.Add([pscustomobject]@{ Port = [int]$epPort; Local = [int]$lp; Proc = $p; Err = $e; Up = $false })
+      }
+      $openDeadline = (Get-Date).AddSeconds([Math]::Max(6, $TimeoutSec + 3))
+      while ((Get-Date) -lt $openDeadline) {
+        $pending = @($slots | Where-Object { -not $_.Up })
+        if ($pending.Count -eq 0) { break }
+        foreach ($s in $pending) {
+          try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $s.Local); $c.Close(); $s.Up = $true } catch {}
+        }
+        if (@($slots | Where-Object { -not $_.Up }).Count -gt 0) { Start-Sleep -Milliseconds 150 }
+      }
+      # A port whose local listener never opened is a local failure, not a
+      # network verdict, so it is reported separately and never pinned.
+      foreach ($s in $slots) {
+        if (-not $s.Up) { [void]$rows.Add([pscustomobject]@{ Port = $s.Port; Verdict = 'local-fail'; RttMs = [int64]-1 }) }
+      }
+      foreach ($s in @($slots | Where-Object { $_.Up })) {
+        $out = Join-Path $root ("trace-{0}.out" -f $s.Port)
+        $er = Join-Path $root ("trace-{0}.err" -f $s.Port)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+          $tp = Start-Process -FilePath 'curl.exe' -ArgumentList @('-s', '--max-time', [string]$TimeoutSec, '-x', ('http://127.0.0.1:' + $s.Local), 'https://www.cloudflare.com/cdn-cgi/trace') -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $er
+          [void]$procs.Add($tp)
+          [void]$tp.WaitForExit(($TimeoutSec + 3) * 1000)
+          if (-not $tp.HasExited) { try { $tp.Kill() } catch {} }
+        } catch {}
+        $sw.Stop()
+        # Give wireproxy a beat to flush the handshake retry line to stderr;
+        # that line is what separates "sent, no reply" from "never tried".
+        Start-Sleep -Milliseconds 500
+        $ip = ''
+        try { if (Test-Path -LiteralPath $out) { $ip = [string](ConvertFrom-TraceIp (Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) } } catch {}
+        $log = ''
+        try { if (Test-Path -LiteralPath $s.Err) { $log = [string](Get-Content -LiteralPath $s.Err -Raw -ErrorAction SilentlyContinue) } } catch {}
+        [void]$rows.Add([pscustomobject]@{
+          Port    = $s.Port
+          Verdict = (Get-WgcfPortVerdict -TraceIp $ip -LogText $log)
+          RttMs   = [int64]$sw.ElapsedMilliseconds
+        })
+      }
+      foreach ($s in $slots) { Stop-WgcfParallelProc $s.Proc }
+      Start-Sleep -Milliseconds 200
+    }
+  } finally {
+    foreach ($p in $procs) {
+      try { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } } catch {}
+      try { if ($p) { [void]$p.WaitForExit(2000) } } catch {}
+    }
+    try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  $rank = @{ 'data' = 0; 'handshake' = 1; 'no-handshake' = 2; 'no-connect' = 3; 'local-fail' = 4 }
+  $sorted = @($rows | Sort-Object @{ Expression = { [int]$rank[[string]$_.Verdict] } }, Port)
+  foreach ($r in $sorted) {
+    $color = switch ($r.Verdict) {
+      'data'         { 'Green' }
+      'handshake'    { 'Yellow' }
+      'local-fail'   { 'DarkGray' }
+      default        { 'DarkGray' }
+    }
+    $tail = if ($r.RttMs -ge 0) { '  ' + $r.RttMs + 'ms' } else { '' }
+    Write-Host ("  {0,5}  {1,-12}{2}" -f $r.Port, $r.Verdict, $tail) -ForegroundColor $color
+  }
+  $data = @($sorted | Where-Object { $_.Verdict -eq 'data' } | ForEach-Object { [int]$_.Port })
+  $hs = @($sorted | Where-Object { $_.Verdict -eq 'handshake' }).Count
+  $saved = $false
+  if ($data.Count -gt 0 -and -not $NoSave) { $saved = Save-WgcfPortPref -Ports $data -Source ('scan:' + $pick) }
+  if ($data.Count -gt 0) {
+    Write-Ok ("port scan: {0} port(s) carry data: {1}{2}" -f $data.Count, ($data -join ', '), $(if ($saved) { ' (pinned in ports.json)' } else { '' }))
+  } elseif ($hs -gt 0) {
+    Write-Warn ("port scan: {0} port(s) complete a handshake but carry no data - the network blocks the WARP data plane, not UDP itself" -f $hs)
+  } else {
+    Write-Warn 'port scan: no port answered - outbound WARP UDP appears blocked'
+  }
+  return [pscustomobject]@{ Account = $pick; Tested = $sorted.Count; Data = $data.Count; Handshake = $hs; Saved = [bool]$saved }
 }
 
 # Turn one verdict into pool action. 200 -> inventory (recorded with its /64);
@@ -4507,7 +4758,7 @@ function Wgcf-Use {
       $pm = [regex]::Match([System.IO.File]::ReadAllText($profile), '(?m)^\s*Endpoint\s*=\s*([0-9.]+):\d+')
       if ($pm.Success) { $hostPart = $pm.Groups[1].Value }
     } catch {}
-    $ports = @(Get-WgcfEndpointPortOrder)
+    $ports = @(Get-WgcfProbePortOrder)
     $maxAttempts = Get-WgcfTestAttempts
     $ip = ''
     $everStarted = $false
@@ -4858,6 +5109,7 @@ function Test-WgcfReadOnlyScan {
   $hasNoDelete = @($CommandArgs | Where-Object { $_ -and $_ -match '(?i)^--?nodelete$' }).Count -gt 0
   if ($Command -eq 'wgcf-parallel') { return ($hasNoDelete -and -not $hasDelete) }
   if ($Command -eq 'wgcf-rescan') { return (-not $hasDelete) }
+  if ($Command -eq 'wgcf-scan-ports') { return $true }
   return $false
 }
 
@@ -6898,7 +7150,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-cleanup', 'wgcf-setup')
+$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -7148,6 +7400,38 @@ switch ($cmd) {
       if ($x -match '(?i)^-?-?nodelete$') { $noDel = $true }
     }
     $res = Invoke-WgcfParallelCheck -Batch $b -NoDelete:$noDel
+    if ($res -is [pscustomobject]) { exit 0 } else { exit 1 }
+  }
+  'wgcf-scan-ports' {
+    # Learn which WARP UDP ports carry traffic on this network, then pin the
+    # proven ones for every later probe/rotation. Userspace only: no tunnel, no
+    # route change, live egress untouched. Opt-in `-Ports 988,2408` narrows the
+    # sweep; `-NoSave` reports without writing ports.json.
+    $rai = @($rest)
+    $acct = ''
+    $ports = @()
+    $timeout = 5
+    $conc = 4
+    $noSave = $false
+    for ($i = 0; $i -lt $rai.Count; $i++) {
+      $x = [string]$rai[$i]
+      if (-not $x) { continue }
+      if ($x -match '(?i)^--?nosave$') { $noSave = $true; continue }
+      if ($x -match '(?i)^--?ports$') {
+        if ($i + 1 -lt $rai.Count) { $i++; $ports = @(([string]$rai[$i]) -split '[,; ]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }) }
+        continue
+      }
+      if ($x -match '(?i)^--?timeout$') {
+        if ($i + 1 -lt $rai.Count) { $i++; $t = 0; if ([int]::TryParse([string]$rai[$i], [ref]$t) -and $t -gt 0) { $timeout = $t } }
+        continue
+      }
+      if ($x -match '(?i)^--?concurrency$') {
+        if ($i + 1 -lt $rai.Count) { $i++; $c = 0; if ([int]::TryParse([string]$rai[$i], [ref]$c) -and $c -gt 0) { $conc = $c } }
+        continue
+      }
+      if (-not $acct -and $x -notmatch '^-') { $acct = $x }
+    }
+    $res = Invoke-WgcfPortScan -Account $acct -Ports $ports -TimeoutSec $timeout -Concurrency $conc -NoSave:$noSave
     if ($res -is [pscustomobject]) { exit 0 } else { exit 1 }
   }
   'proxies-test' {
