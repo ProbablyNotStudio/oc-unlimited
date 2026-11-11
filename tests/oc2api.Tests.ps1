@@ -3383,4 +3383,93 @@ Describe 'free-usage ledger persists before the early return' {
   }
 }
 
+Describe 'gateway stop reports failure instead of faking success' {
+  $ocPath = Join-Path $root 'oc2api.ps1'
+  $tok = $null; $perr = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($ocPath, [ref]$tok, [ref]$perr)
+  $fdef = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-Gateway' }, $true) | Select-Object -First 1
+  $fnSrc = $fdef.Extent.Text
+
+  It 'returns false and keeps a pid file naming the denied process' {
+    $script:GatewayStopWaitSec = 0
+    try {
+      $out = & {
+        $exe = 'C:\gw\opencode2api.exe'
+        $pidFile = 'C:\gw\oc2api.pid'
+        $state = @{
+          Alive = @([pscustomobject]@{ Id = 4242; Path = $exe })
+          Written = @()
+          Removed = $false
+        }
+        function Get-Process {
+          param([string]$Name, [int]$Id, $ErrorAction)
+          if ($PSBoundParameters.ContainsKey('Id')) { return @($state.Alive | Where-Object { $_.Id -eq $Id }) }
+          return @($state.Alive)
+        }
+        function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) throw 'Access is denied.' }
+        function Set-Content { param($LiteralPath, $Value, $Encoding) $state.Written += [pscustomobject]@{ Path = $LiteralPath; Value = [string]$Value } }
+        function Remove-Item { param($LiteralPath, [switch]$Force, $ErrorAction) $state.Removed = $true }
+        function Write-Info($m) {}
+        function Write-Ok($m) {}
+        function Write-Err($m) {}
+        . ([scriptblock]::Create($fnSrc))
+        $ok = Stop-Gateway
+        [pscustomobject]@{ Ok = $ok; Written = $state.Written; Removed = $state.Removed }
+      }
+      $out.Ok | Should Be $false
+      $out.Removed | Should Be $false
+      @($out.Written).Count | Should Be 1
+      $out.Written[0].Path | Should Be 'C:\gw\oc2api.pid'
+      $out.Written[0].Value | Should Be '4242'
+    } finally {
+      $script:GatewayStopWaitSec = 10
+    }
+  }
+
+  It 'returns true and clears the pid file once the process is gone' {
+    $out = & {
+      $exe = 'C:\gw\opencode2api.exe'
+      $pidFile = 'C:\gw\oc2api.pid'
+      $state = @{
+        Alive = @([pscustomobject]@{ Id = 4242; Path = $exe })
+        Written = @()
+        Removed = $false
+      }
+      function Get-Process {
+        param([string]$Name, [int]$Id, $ErrorAction)
+        if ($PSBoundParameters.ContainsKey('Id')) { return @($state.Alive | Where-Object { $_.Id -eq $Id }) }
+        return @($state.Alive)
+      }
+      function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $state.Alive = @() }
+      function Set-Content { param($LiteralPath, $Value, $Encoding) $state.Written += [pscustomobject]@{ Path = $LiteralPath; Value = [string]$Value } }
+      function Remove-Item { param($LiteralPath, [switch]$Force, $ErrorAction) $state.Removed = $true }
+      function Write-Info($m) {}
+      function Write-Ok($m) {}
+      function Write-Err($m) {}
+      . ([scriptblock]::Create($fnSrc))
+      $ok = Stop-Gateway
+      [pscustomobject]@{ Ok = $ok; Written = $state.Written; Removed = $state.Removed }
+    }
+    $out.Ok | Should Be $true
+    $out.Removed | Should Be $true
+    @($out.Written).Count | Should Be 0
+  }
+
+  It 'refuses to spawn a second gateway when the stop fails' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match '(?s)stale process \(PID \$existing\); restarting.*?if \(-not \(Stop-Gateway\)\).*?return \$false'
+  }
+
+  It 'exits non-zero from stop and restart when the stop fails' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match "'stop'\s+\{ if \(Stop-Gateway\) \{ exit 0 \} else \{ exit 1 \} \}"
+    $oc | Should Match '(?s)''restart'' \{.*?if \(-not \(Stop-Gateway\)\) \{ exit 1 \}.*?restart aborted'
+  }
+
+  It 'runs stop and restart elevated in the panel' {
+    $gui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc-unlimited-gui.ps1'))
+    $gui | Should Match "(?s)function Test-AdminCommand.*?'usque-pool', 'usque-stop', 'stop', 'restart'"
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

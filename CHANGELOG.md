@@ -2,6 +2,19 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.7.2] - 2026-11-11
+
+### Fixed
+
+- **Failed gateway stop is no longer reported as success.** `Stop-Gateway` now returns `[bool]`: it signals every same-path `opencode2api` process, waits up to 10s for the kernel to reap them, and only then clears `oc2api.pid`. A refused kill (the usual `Access is denied` when a medium-integrity panel targets a gateway an elevated run spawned) prints the PID error plus the higher-integrity hint, rewrites `oc2api.pid` with the live PID, and returns `$false` instead of deleting the pid file and letting the next command believe the gateway is gone.
+- `stop` exits `1` when the stop fails, and `restart` aborts with `1` if the old PID survives instead of spawning alongside it and calling `Start-Gateway`'s "already running" branch a success. The stale-process branch of `Start-Gateway` likewise refuses to spawn over a live gateway.
+- The panel lists `stop` and `restart` in `Test-AdminCommand`, so an elevated panel runs them High and can actually kill a High gateway; a non-elevated panel now fails loudly with the elevation hint.
+
+### Verified
+
+- Isolated function tests with stubbed `Get-Process`/`Stop-Process`: denied kill returns `$false`, keeps the pid file naming the live PID, and clears nothing; a successful kill returns `$true` and removes the pid file.
+- Pester 296/296 (5 new tests covering the bool contract, the spawn guard, the dispatch exit codes, and the panel admin list).
+
 ## [v1.7.1] - 2026-11-11
 
 ### Added

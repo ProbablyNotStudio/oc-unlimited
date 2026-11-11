@@ -25,6 +25,9 @@ $ErrorActionPreference = 'Stop'
 $root    = $PSScriptRoot
 $config  = Join-Path $root 'config.json'
 $pidFile = Join-Path $root 'oc2api.pid'
+# How long Stop-Gateway waits for a killed process to be reaped before it
+# reports failure. Tests shrink it so a denied kill is asserted without a wait.
+$script:GatewayStopWaitSec = 10
 $logFile = Join-Path $root 'oc2api.log'
 $apiUrl  = 'http://127.0.0.1:8080'
 # Single source of truth for the key: config.json server_keys[0].
@@ -131,7 +134,10 @@ function Start-Gateway {
       return $false
     }
     Write-Warn "stale process (PID $existing); restarting"
-    Stop-Gateway | Out-Null
+    if (-not (Stop-Gateway)) {
+      Write-Err ("gateway PID {0} is still running; refusing to spawn a second instance" -f $existing)
+      return $false
+    }
   }
 
   if (-not (Test-Path $exe))    { Write-Err "gateway binary not found under $root"; return $false }
@@ -159,15 +165,49 @@ function Start-Gateway {
 }
 
 function Stop-Gateway {
-  $p = Get-GatewayPid
-  if (-not $p) { Write-Info 'not running'; return }
-  try { Stop-Process -Id $p -Force -ErrorAction Stop; Write-Ok "stopped (PID $p)" }
-  catch { Write-Warn "could not stop PID $p : $($_.Exception.Message)" }
   # Only touch processes running this tool's binary - other installs are not ours.
-  Get-Process opencode2api -ErrorAction SilentlyContinue | Where-Object {
+  $targets = @(Get-Process opencode2api -ErrorAction SilentlyContinue | Where-Object {
     try { -not $_.Path -or $_.Path -eq $exe } catch { $false }
-  } | Stop-Process -Force -ErrorAction SilentlyContinue
+  })
+  if ($targets.Count -eq 0) {
+    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+    Write-Info 'not running'
+    return $true
+  }
+  $denied = @()
+  foreach ($t in $targets) {
+    try { Stop-Process -Id $t.Id -Force -ErrorAction Stop }
+    catch {
+      # Usually ACCESS_DENIED: a medium-integrity panel cannot kill a gateway
+      # an elevated run spawned. Record it instead of swallowing the failure.
+      $denied += $t.Id
+      Write-Err ("could not stop PID {0}: {1}" -f $t.Id, $_.Exception.Message)
+    }
+  }
+  # Stop-Process returns before the kernel reaps the process. Wait so a caller
+  # that starts a replacement knows the port and pid file are really free.
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt $script:GatewayStopWaitSec) {
+    $live = @($targets | Where-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue })
+    if ($live.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $live = @($targets | Where-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue })
+  if ($live.Count -gt 0) {
+    # Keep a pid file naming a live gateway so no later command mistakes a
+    # refused stop for a completed one and reports a false success.
+    $keep = if ($denied.Count -gt 0) { $denied[0] } else { $live[0].Id }
+    try { Set-Content -LiteralPath $pidFile -Value $keep -Encoding ASCII } catch {}
+    if ($denied.Count -gt 0) {
+      Write-Err ("gateway PID {0} runs at a higher integrity level; stop or restart it from an elevated panel or shell" -f $denied[0])
+    } else {
+      Write-Err ("gateway PID {0} did not exit within {1}s" -f $live[0].Id, $script:GatewayStopWaitSec)
+    }
+    return $false
+  }
   Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+  Write-Ok ("stopped (PID {0})" -f (($targets | ForEach-Object { $_.Id }) -join ', '))
+  return $true
 }
 
 function Show-Status {
@@ -7306,8 +7346,16 @@ if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and (Test-UsqueLane
 
 switch ($cmd) {
   'start'   { if (Start-Gateway) { exit 0 } else { exit 1 } }
-  'stop'    { Stop-Gateway; exit 0 }
-  'restart' { Stop-Gateway; $sw=[Diagnostics.Stopwatch]::StartNew(); while($sw.Elapsed.TotalSeconds -lt 10 -and (Get-GatewayPid)){Start-Sleep -Milliseconds 500}; if (Start-Gateway) { exit 0 } else { exit 1 } }
+  'stop'    { if (Stop-Gateway) { exit 0 } else { exit 1 } }
+  'restart' {
+    # Abort when the old process is still alive: spawning a second gateway on
+    # the same port would fail, and reporting success for an unchanged PID is
+    # exactly the silent no-op this used to be.
+    if (-not (Stop-Gateway)) { exit 1 }
+    $left = Get-GatewayPid
+    if ($left) { Write-Err ("gateway PID {0} still running; restart aborted" -f $left); exit 1 }
+    if (Start-Gateway) { exit 0 } else { exit 1 }
+  }
   'status'  { Show-Status; exit 0 }
   'state'   {
     $json = @($rest | Where-Object { $_ -match '(?i)^--?json$' }).Count -gt 0

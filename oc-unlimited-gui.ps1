@@ -2225,7 +2225,7 @@ $script:RunnerPrefix = 'OpenCode Unlimited Run '
 
 function Test-AdminCommand([string[]]$CmdArgs) {
   if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
-  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop'))
+  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart'))
 }
 
 # A task that runs cmd.exe directly flashes a console/Windows Terminal window in
