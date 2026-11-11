@@ -195,6 +195,18 @@ run (exit 3), so stop the lane before rotating. Accounts live under
 `%LOCALAPPDATA%\oc-unlimited\usque-accounts`; the binary is verified against
 the release checksums under `%LOCALAPPDATA%\oc-unlimited\usque`.
 
+Starting the lane also turns on **auto mode** (`usque-pool.json` `auto=true`).
+If every exit dies, the route supervisor re-registers the lane by itself
+(`usque lane went down; auto mode will rebuild it`, then
+`usque auto: lane ensured`) instead of waiting for a manual `usque-pool`.
+Auto mode is rate-limited (600s on-disk cooldown plus a 300s supervisor gate)
+and start/stop transitions serialize on the named mutex
+`Local\OCUnlimitedUsqueLane`, so a supervisor rebuild and a manual command
+cannot interleave. `usque-stop` sets `auto=false`, so the lane stays off until
+you start it again. Every `warp-cli` call in the stop path is time-bounded,
+because a daemon that accepts the socket but never answers used to hang
+`usque-stop` for ten minutes.
+
 ## Turn it off / back on
 
 `oc-off.cmd` returns you to your normal public IP; `oc-on.cmd` brings

@@ -2,6 +2,27 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.4.0] - 2026-11-11
+
+### Added
+
+- **Sticky auto mode for the usque lane.** `usque-pool` records `auto=true` in `usque-pool.json`; `usque-stop` records `auto=false`. When every exit dies while auto is on, `warp-failover.ps1` re-registers the lane on its own and logs `usque lane went down; auto mode will rebuild it` followed by `usque auto: lane ensured`, so a blocked-UDP connection self-heals without a manual `usque-pool`. Auto stays off after a stop until you start the lane again.
+- Auto is rate-limited twice: a 600s cooldown stamp (`usque-auto.json`) in `oc2api.ps1` and a 300s gate in the supervisor's 15s poll, so a flapping lane cannot restart the gateway in a loop.
+- Lane start/stop transitions serialize on the named mutex `Local\OCUnlimitedUsqueLane`. A start that cannot take the lock fails closed; a stop proceeds with a warning.
+
+### Changed
+
+- The lane rebuild sweep takes a keep-set (`Stop-UsqueProcesses -Keep`), so healthy exits started in the same pass are no longer killed immediately after they come up.
+- `Start-UsquePool` re-checks `Test-UsqueLaneActive` after writing state and fails with `usque exits did not survive the gateway restart` instead of reporting a lane that is not actually listening.
+- `usque-stop` now inherits `warp_was_running` across rebuilds (`Get-UsqueWarpWasRunning`), so a rebuild triggered mid-lane does not lose the original WARP state.
+- The supervisor child that runs a rebuild uses `Start-Process` with file redirects and a 300s `WaitForExit`, replacing a pipeline that inherited a handle and blocked forever after the child finished.
+
+### Fixed
+
+- **`usque-stop` could hang for ~600s** when a racing WARP daemon accepted the `warp-cli` socket and never answered. Every `warp-cli` call in the stop path now goes through `Invoke-WarpCliBounded` (8s default), which kills a silent child and returns `$null`.
+- `Set-WarpMode` starts the `CloudflareWARP` service before calling `warp-cli`, so a reconnect after a stop no longer talks to a daemon that is not running.
+- Suite: 271 Pester tests passing, including a bounded-`warp-cli` regression that proves a slow stub returns `$null` and a fast stub returns its status.
+
 ## [v1.3.1] - 2026-11-11
 
 ### Fixed

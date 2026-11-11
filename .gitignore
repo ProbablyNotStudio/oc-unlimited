@@ -14,6 +14,7 @@
 /gui-state.json
 /warp-failover-state.json
 /usque-pool.json
+/usque-auto.json
 /free-usage-resume.json
 /free-usage-resume-last.json
 /config.no-warp-test.json*
