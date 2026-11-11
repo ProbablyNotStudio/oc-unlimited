@@ -13,6 +13,7 @@
 # runtime state and caches
 /gui-state.json
 /warp-failover-state.json
+/usque-pool.json
 /free-usage-resume.json
 /free-usage-resume-last.json
 /config.no-warp-test.json*

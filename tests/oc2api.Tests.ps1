@@ -1785,6 +1785,93 @@ Describe 'supervisor lane gate' {
     $sv | Should Match '(?s)WARP fallback is connected but its egress probe failed; retrying.*?\(Restore-WgcfPrimary\)'
     ([regex]::Matches($sv, 'Test-LaneIdleSupervisor')).Count | Should Be 2
   }
+  It 'keeps a missing WARP daemon from killing the supervisor' {
+    $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+    $sv | Should Match 'function Invoke-WarpCliRaw'
+    # One raw invocation, inside the helper; everything else goes through it.
+    ([regex]::Matches($sv, '& \$WarpCli --accept-tos')).Count | Should Be 1
+    $sv | Should Match '(?s)function Invoke-WarpCliRaw.*?ErrorActionPreference = ''Continue''.*?& \$WarpCli --accept-tos'
+  }
+}
+
+Describe 'usque MASQUE lane helpers' {
+  It 'builds socks5 loopback proxy lines and skips unhealthy exits' {
+    $exits = @(
+      [pscustomobject]@{ port = 41100; healthy = $true }
+      [pscustomobject]@{ port = 41101; healthy = $false }
+      [pscustomobject]@{ port = 0; healthy = $true }
+    )
+    $lines = @(ConvertTo-UsqueProxyLines -Exits $exits)
+    ($lines -join ',') | Should Be 'socks5://127.0.0.1:41100'
+  }
+  It 'registers through a stderr notice without aborting under Stop' {
+    $fake = Join-Path $TestDrive 'usque-stub.cmd'
+    $cfg = Join-Path $TestDrive 'exit-stub.json'
+    $body = @(
+      '@echo off',
+      'echo Config file not found: failed to open config file 1>&2',
+      ('echo {"private_key":"stub"} > "' + $cfg + '"'),
+      'exit /b 0'
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($fake, $body, (New-Object System.Text.UTF8Encoding($false)))
+    $got = Register-UsqueExit -Exe $fake -ConfigPath $cfg -AccountsDir $TestDrive
+    $got | Should Be $cfg
+    (Test-Path -LiteralPath $cfg) | Should Be $true
+  }
+  It 'round-trips state as UTF-8 no-BOM + LF' {
+    $p = Join-Path $TestDrive 'usque-pool.json'
+    Write-UsqueState -State ([pscustomobject]@{ enabled = $true; count = 1; exits = @([pscustomobject]@{ pid = 1; port = 41100 }) }) -Path $p
+    $st = Read-UsqueState -Path $p
+    [bool]$st.enabled | Should Be $true
+    [int]$st.exits[0].port | Should Be 41100
+    $bytes = [IO.File]::ReadAllBytes($p)
+    (($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB)) | Should Be $false
+    ([Text.Encoding]::UTF8.GetString($bytes) -match "`r`n") | Should Be $false
+  }
+  It 'is inactive when the marker is missing, disabled, or has no live usque pid' {
+    $p = Join-Path $TestDrive 'lane.json'
+    Test-UsqueLaneActive -Path $p | Should Be $false
+    [IO.File]::WriteAllText($p, '{"enabled":false,"exits":[{"pid":1}]}', (New-Object System.Text.UTF8Encoding($false)))
+    Test-UsqueLaneActive -Path $p | Should Be $false
+    $procId = $PID
+    [IO.File]::WriteAllText($p, ('{"enabled":true,"exits":[{"pid":' + $procId + '}]}'), (New-Object System.Text.UTF8Encoding($false)))
+    Test-UsqueLaneActive -Path $p | Should Be $false
+  }
+  It 'starts above the base and skips ports already claimed' {
+    $used = @(46900, 46901, 46902)
+    (Get-UsquePort -Start 46900 -Used $used) | Should Be 46903
+  }
+  It 'snapshots and restores the gateway proxy list without changing encoding' {
+    $p = Join-Path $TestDrive 'config.json'
+    $text = "{`r`n  `"proxies`": [ `"direct`" ],`r`n  `"proxyfile`": `"`",`r`n  `"anonymous`": true`r`n}`r`n"
+    [IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($true)))
+    $snap = Set-GatewayUsqueProxies -ConfigPath $p -ProxyLines @('socks5://127.0.0.1:41100')
+    $snap | Should Not Be $null
+    $changed = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    (@($changed.proxies) -join ',') | Should Be 'socks5://127.0.0.1:41100'
+    Restore-GatewayProxies -ConfigPath $p -Snapshot $snap | Should Be $true
+    $back = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    (@($back.proxies) -join ',') | Should Be 'direct'
+    [string]$back.proxyfile | Should Be ''
+    $bytes = [IO.File]::ReadAllBytes($p)
+    (($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB) -and ($bytes[2] -eq 0xBF)) | Should Be $true
+    ([Text.Encoding]::UTF8.GetString($bytes) -match "`r`n") | Should Be $true
+  }
+  It 'retries the WARP reconnect instead of trusting auto-connect' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $oc | Should Match '(?s)function Stop-UsquePool.*?Status update:\\s\*Connected'
+    $oc | Should Match 'the route supervisor will retry'
+  }
+  It 'is wired into dispatch and the supervisor' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $oc | Should Match "'usque-pool'"
+    $oc | Should Match "'usque-stop'"
+    $oc | Should Match "'usque-status'"
+    $oc | Should Match 'function Start-UsquePool'
+    $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+    $sv | Should Match 'function Test-UsqueLaneActive'
+    $sv | Should Match 'usque lane active; route supervisor leaving WARP stopped'
+  }
 }
 
 Describe 'panel free-usage rotation backoff' {

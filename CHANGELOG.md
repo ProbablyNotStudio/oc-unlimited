@@ -2,6 +2,30 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.3.0] - 2026-11-11
+
+### Added
+
+- **usque MASQUE lane** for networks that drop WireGuard UDP 2408/443. `oc2api.ps1 usque-pool [count] [-Fresh]`, `usque-stop`, `usque-status` run Cloudflare WARP as MASQUE over TCP/443 with HTTP/2 (`usque socks --http2`), where the WireGuard endpoint never answers. Each registration is its own WARP device, so each exit retires independently when the gateway sees a 429. Default 6 exits on `41100+`, max 12; `-Fresh` registers new configs, otherwise the existing ones are reused.
+- The lane snapshots `config.json` `proxies`/`proxyfile` to `usque-pool.json`, writes `socks5://127.0.0.1:<port>` entries, and restarts the gateway. `usque-stop` restores the snapshot, restarts the gateway, then waits for the WARP daemon and retries `warp-cli connect` for up to 30s.
+- `warp-failover.ps1` reads `usque-pool.json` and holds WARP stopped while the lane is active (`usque lane active; route supervisor leaving WARP stopped`). The gate fails closed: a missing/disabled marker or a dead exit lets WARP come back.
+- Accounts live under `%LOCALAPPDATA%\oc-unlimited\usque-accounts`; the binary is downloaded once under `%LOCALAPPDATA%\oc-unlimited\usque` and verified against the release `checksums.txt` (SHA256).
+
+### Changed
+
+- WARP/wgcf rotation commands (`fresh`, `wgcf-fresh`, `wgcf-next`, `wgcf-use`, `wgcf-resume`, `wgcf-register`, `wgcf-inventory`, `wgcf-audit`, `wgcf-parallel`, `wgcf-rescan`, `wgcf-cleanup`, `wgcf-setup`, `autoscale`) refuse to run while the lane owns egress; they exit `3` with a `run "oc2api.ps1 usque-stop"` hint so a rotation cannot install a tunnel over the loopback exits.
+- `Start-UsquePool` starts the listeners and writes the state marker with live PIDs before stopping the WARP service, closing the supervisor race where WARP could be reconnected in the gap. Rollback restarts WARP only when this run actually stopped it.
+- `warp-failover.ps1` funnels every `warp-cli` call through `Invoke-WarpCliRaw`, which runs with a local non-terminating preference. A stopped or still-starting WARP daemon used to raise a terminating `NativeCommandError` and kill the supervisor with `FATAL`; it is now a normal probe result.
+
+### Fixed
+
+- `usque register` writes its "Config file not found" notice to stderr on a fresh registration. Under the script's Stop preference that aborted the pool before the exit code was read; registration now judges success from the exit code and the written config.
+
+### Verified
+
+- Live on the UDP-blocked connection: three exits on 41100-41102 with distinct egress addresses, `/healthz` 3/3 proxies, real chat completions (including SSE) returned 200, and four start/stop cycles restored WARP `Running`/`Connected` and `proxies: ["direct"]`. The same supervisor process survived every cycle with no new `FATAL`.
+- Suite: 260 Pester tests passing.
+
 ## [v1.2.0] - 2026-11-11
 
 ### Added

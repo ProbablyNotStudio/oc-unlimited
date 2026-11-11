@@ -164,11 +164,36 @@ output and exit codes, call the script directly:
 | `oc2api.cmd wgcf-inventory` | Keep the clean account pool at target (refill at low water) |
 | `oc2api.cmd autoscale` | Same sweep, scheduler-style |
 | `oc2api.cmd wgcf-list` | Clean inventory count + per-account status |
+| `oc2api.cmd usque-pool [n]` | MASQUE/TCP-443 exits for networks that drop WireGuard UDP (admin; stops the WARP client) |
+| `oc2api.cmd usque-status` | Exit ports, PIDs, egress, gateway proxy health |
+| `oc2api.cmd usque-stop` | Restore the gateway proxy list and reconnect the WARP client |
 | `oc2api.cmd queue start` / `queue on` | Node queue sidecar on `:8082` (4 concurrent, 32 deep) |
 | `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 
 `start` waits for `/healthz` to report ready (WARP registration takes a few
 seconds) and fails loudly instead of silently falling back.
+
+### When WireGuard UDP is blocked
+
+Some networks (hotel, campus, mobile hotspot) drop UDP 2408/443, so the WARP
+WireGuard endpoint never answers and every wgcf account probes `NET`. The
+gateway cannot fall back to its own WARP pool there either. The usque lane
+speaks MASQUE over TCP/443 with HTTP/2, which survives those networks:
+
+```
+oc2api.cmd usque-pool 6      # needs admin: it stops the WARP client first
+oc2api.cmd usque-status
+oc2api.cmd usque-stop
+```
+
+`usque-pool` registers one WARP device per exit (default 6, max 12, ports
+41100+) and writes them as `socks5://127.0.0.1:<port>` entries in
+`config.json`, then restarts the gateway. `usque-stop` restores the previous
+proxy list and brings the WARP client back. While the lane is active the route
+supervisor leaves WARP stopped and the WARP/wgcf rotation commands refuse to
+run (exit 3), so stop the lane before rotating. Accounts live under
+`%LOCALAPPDATA%\oc-unlimited\usque-accounts`; the binary is verified against
+the release checksums under `%LOCALAPPDATA%\oc-unlimited\usque`.
 
 ## Turn it off / back on
 

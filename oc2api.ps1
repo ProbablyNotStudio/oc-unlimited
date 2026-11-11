@@ -6161,6 +6161,528 @@ function Show-State {
   else { Write-Ok 'all machines healthy' }
 }
 
+# ---- usque MASQUE TCP/443 pool ---------------------------------------------
+# usque speaks Cloudflare MASQUE over TCP/443 with HTTP/2 framing. That is the
+# only WARP transport that survives a network which drops UDP 2408/443, so this
+# lane is the one that still yields clean /64s there. Each registration is its
+# own WARP device, so each exit gets its own quota block.
+#
+# The Cloudflare WARP client must be fully stopped while this lane runs: its WFP
+# filter blocks every usque socket even when warp-cli reports Disconnected.
+# The supervisor reads usque-pool.json and stays out of the way.
+$script:UsqueReleaseUrl   = 'https://github.com/Diniboy1123/usque/releases/download/v4.2.1'
+$script:UsqueZipName      = 'usque_4.2.1_windows_amd64.zip'
+$script:UsqueRoot         = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque'
+$script:UsqueAccountsDir  = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque-accounts'
+$script:UsqueStatePath    = Join-Path $root 'usque-pool.json'
+$script:UsqueWarpService  = 'CloudflareWARP'
+$script:UsqueBasePort     = 41100
+$script:UsqueDefaultExits = 6
+$script:UsqueMaxExits     = 12
+
+# Atomic text write that keeps the destination's BOM. Config/state files must not
+# silently flip encoding when this lane edits them.
+function Write-TextPreserve {
+  param([string]$Path, [string]$Text)
+  $bom = $false
+  if (Test-Path -LiteralPath $Path) {
+    try {
+      $bytes = [IO.File]::ReadAllBytes($Path)
+      $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    } catch {}
+  }
+  $dir = Split-Path -Parent $Path
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  $tmp = "$Path.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($bom)))
+  Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Write-GatewayConfig {
+  param([string]$ConfigPath, $ConfigObject)
+  $json = $ConfigObject | ConvertTo-Json -Depth 32
+  $json = ($json -replace "`r?`n", "`r`n") + "`r`n"
+  Write-TextPreserve $ConfigPath $json
+}
+
+function Read-UsqueState {
+  param([string]$Path = $script:UsqueStatePath)
+  if (-not (Test-Path -LiteralPath $Path)) { return $null }
+  try { return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return $null }
+}
+
+function Write-UsqueState {
+  param($State, [string]$Path = $script:UsqueStatePath)
+  $json = $State | ConvertTo-Json -Depth 12
+  $json = ($json -replace "`r?`n", "`n") + "`n"
+  Write-TextPreserve $Path $json
+}
+
+# The lane owns egress only while its state says enabled and at least one of the
+# recorded usque processes is still alive. A crash therefore fails closed: the
+# supervisor sees an inactive lane and can put WARP back.
+function Test-UsqueLaneActive {
+  param([string]$Path = $script:UsqueStatePath)
+  $st = Read-UsqueState -Path $Path
+  if (-not $st -or -not [bool]$st.enabled) { return $false }
+  foreach ($e in @($st.exits)) {
+    if (-not $e) { continue }
+    $procId = 0
+    if (-not [int]::TryParse([string]$e.pid, [ref]$procId) -or $procId -le 0) { continue }
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($p -and $p.ProcessName -eq 'usque') { return $true }
+  }
+  return $false
+}
+
+function ConvertTo-UsqueProxyLines {
+  param($Exits)
+  $lines = @()
+  foreach ($e in @($Exits)) {
+    if (-not $e) { continue }
+    if ($null -ne $e.healthy -and -not [bool]$e.healthy) { continue }
+    $p = 0
+    if (-not [int]::TryParse([string]$e.port, [ref]$p) -or $p -le 0) { continue }
+    $lines += ('socks5://127.0.0.1:{0}' -f $p)
+  }
+  return @($lines)
+}
+
+# First free loopback port at or above the base. Bound the scan so a broken
+# listener table can never turn this into an endless loop.
+function Get-UsquePort {
+  param([int]$Start = $script:UsqueBasePort, [int[]]$Used = @())
+  for ($p = $Start; $p -lt ($Start + 200); $p++) {
+    if ($Used -contains $p) { continue }
+    $busy = $false
+    try { $busy = [bool](Get-NetTCPConnection -State Listen -LocalPort $p -ErrorAction SilentlyContinue) } catch { $busy = $false }
+    if (-not $busy) { return $p }
+  }
+  return 0
+}
+
+function Get-UsqueExe {
+  param([string]$Root = $script:UsqueRoot)
+  $exePath = Join-Path $Root 'usque.exe'
+  if (Test-Path -LiteralPath $exePath) { return $exePath }
+  if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Force -Path $Root | Out-Null }
+  $zip = Join-Path $Root $script:UsqueZipName
+  $sumFile = Join-Path $Root 'checksums.txt'
+  try {
+    if (-not (Test-Path -LiteralPath $sumFile)) {
+      Invoke-WebRequest -Uri ($script:UsqueReleaseUrl + '/checksums.txt') -OutFile $sumFile -UseBasicParsing -TimeoutSec 60
+    }
+    if (-not (Test-Path -LiteralPath $zip)) {
+      Write-Info 'downloading usque...'
+      Invoke-WebRequest -Uri ($script:UsqueReleaseUrl + '/' + $script:UsqueZipName) -OutFile $zip -UseBasicParsing -TimeoutSec 300
+    }
+  } catch {
+    Write-Err ('usque download failed: ' + $_.Exception.Message)
+    return $null
+  }
+  $expected = ''
+  foreach ($line in Get-Content -LiteralPath $sumFile -ErrorAction SilentlyContinue) {
+    if ($line -match ('^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($script:UsqueZipName) + '$')) {
+      $expected = $matches[1].ToLower()
+      break
+    }
+  }
+  if (-not $expected) { Write-Err 'usque checksum entry missing'; return $null }
+  $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+  if ($actual -ne $expected) {
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    Write-Err ("usque checksum mismatch (expected {0}, got {1})" -f $expected, $actual)
+    return $null
+  }
+  try { Expand-Archive -LiteralPath $zip -DestinationPath $Root -Force } catch {
+    Write-Err ('usque extract failed: ' + $_.Exception.Message)
+    return $null
+  }
+  if (-not (Test-Path -LiteralPath $exePath)) {
+    $found = Get-ChildItem -LiteralPath $Root -Recurse -Filter 'usque.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $exePath = $found.FullName } else { Write-Err 'usque.exe missing after extract'; return $null }
+  }
+  return $exePath
+}
+
+# Never overwrite an existing config: it holds a WARP private key. A valid config
+# is reused; registration only runs when the file is missing or unreadable.
+function Register-UsqueExit {
+  param([string]$Exe, [string]$ConfigPath, [string]$AccountsDir)
+  if (Test-Path -LiteralPath $ConfigPath) {
+    try {
+      $j = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+      if ($j.private_key) { return $ConfigPath }
+    } catch {}
+  }
+  $dir = Split-Path -Parent $ConfigPath
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    # A fresh registration logs "Config file not found" to stderr on purpose.
+    # Under the script's Stop preference that line becomes a terminating error
+    # before the exit code is read, so judge success from the code and the file.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $out = (& $Exe register -a -c $ConfigPath 2>&1 | Out-String)
+      $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $prevEap }
+    if ($code -eq 0 -and (Test-Path -LiteralPath $ConfigPath)) { return $ConfigPath }
+    $tail = (@($out -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1)
+    Write-Warn ("  usque register failed (attempt {0}/3): {1}" -f $attempt, ("$tail").Trim())
+    if ($attempt -lt 3) { Start-Sleep -Seconds ([int][Math]::Min(30, [Math]::Pow(2, $attempt - 1) * 5)) }
+  }
+  return $null
+}
+
+function Start-UsqueExit {
+  param([string]$Exe, [string]$ConfigPath, [int]$Port, [string]$LogDir)
+  if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Force -Path $LogDir | Out-Null }
+  $name = [IO.Path]::GetFileNameWithoutExtension($ConfigPath)
+  $outLog = Join-Path $LogDir ($name + '.out')
+  $errLog = Join-Path $LogDir ($name + '.err')
+  $proc = Start-Process -FilePath $Exe `
+    -ArgumentList @('socks', '-c', $ConfigPath, '-b', '127.0.0.1', '-p', "$Port", '--http2') `
+    -WorkingDirectory $LogDir -WindowStyle Hidden -PassThru `
+    -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+  return $proc
+}
+
+function Wait-UsquePort {
+  param([int]$Port, [int]$TimeoutSec = 20)
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    $client = $null
+    try {
+      $client = New-Object Net.Sockets.TcpClient
+      $iar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+      if ($iar.AsyncWaitHandle.WaitOne(500) -and $client.Connected) { $client.Close(); return $true }
+      $client.Close()
+    } catch { if ($client) { try { $client.Close() } catch {} } }
+    Start-Sleep -Milliseconds 300
+  }
+  return $false
+}
+
+# A listening port is not enough: the tunnel must carry WARP traffic and report
+# warp=on. That rejects a SOCKS listener whose MASQUE handshake never completed.
+function Test-UsqueExit {
+  param([int]$Port, [int]$TimeoutSec = 20)
+  $oldNoProxy = $env:NO_PROXY
+  $oldHttp = $env:HTTP_PROXY
+  $oldHttps = $env:HTTPS_PROXY
+  try {
+    $env:NO_PROXY = ''
+    $env:HTTP_PROXY = ''
+    $env:HTTPS_PROXY = ''
+    $trace = (& curl.exe -s --max-time $TimeoutSec --socks5-hostname ('127.0.0.1:' + $Port) 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null | Out-String)
+  } finally {
+    if ($null -eq $oldNoProxy) { Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue } else { $env:NO_PROXY = $oldNoProxy }
+    if ($null -eq $oldHttp) { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $oldHttp }
+    if ($null -eq $oldHttps) { Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $oldHttps }
+  }
+  $ip = ''
+  $warpOn = $false
+  foreach ($line in ($trace -split "`n")) {
+    $l = $line.Trim()
+    if ($l -match '^ip=(.+)$') { $ip = $matches[1] }
+    if ($l -eq 'warp=on') { $warpOn = $true }
+  }
+  return [pscustomobject]@{ Ok = [bool]($ip -and $warpOn); Ip = $ip }
+}
+
+function Stop-UsqueProcesses {
+  param($Exits, [string]$ExeRoot = $script:UsqueRoot)
+  foreach ($e in @($Exits)) {
+    if (-not $e) { continue }
+    $procId = 0
+    if ([int]::TryParse([string]$e.pid, [ref]$procId) -and $procId -gt 0) {
+      $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+      if ($p -and $p.ProcessName -eq 'usque') { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+    }
+  }
+  # Sweep only strays from this install, never another copy of usque.
+  Get-Process usque -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($ExeRoot, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
+  } | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+# Snapshot + replace the gateway proxy list. The caller stores the snapshot in
+# usque-pool.json so usque-stop can put the original list back.
+function Set-GatewayUsqueProxies {
+  param([string]$ConfigPath = $config, [string[]]$ProxyLines, [string]$ProxyFile = '')
+  if (-not (Test-Path -LiteralPath $ConfigPath)) { Write-Err "config not found: $ConfigPath"; return $null }
+  $cfg = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+  $snap = [pscustomobject]@{
+    proxies   = if ($cfg.PSObject.Properties.Name -contains 'proxies') { @($cfg.proxies) } else { @() }
+    proxyfile = if ($cfg.PSObject.Properties.Name -contains 'proxyfile') { [string]$cfg.proxyfile } else { '' }
+  }
+  $cfg.proxies = @($ProxyLines)
+  $cfg.proxyfile = $ProxyFile
+  Write-GatewayConfig -ConfigPath $ConfigPath -ConfigObject $cfg
+  return $snap
+}
+
+function Restore-GatewayProxies {
+  param([string]$ConfigPath = $config, $Snapshot)
+  if (-not (Test-Path -LiteralPath $ConfigPath)) { return $false }
+  $cfg = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+  $cfg.proxies = @($Snapshot.proxies)
+  $cfg.proxyfile = [string]$Snapshot.proxyfile
+  Write-GatewayConfig -ConfigPath $ConfigPath -ConfigObject $cfg
+  return $true
+}
+
+function Start-UsquePool {
+  param([int]$Count = $script:UsqueDefaultExits, [switch]$Fresh)
+  if ($Count -lt 1) { $Count = 1 }
+  if ($Count -gt $script:UsqueMaxExits) { $Count = $script:UsqueMaxExits }
+
+  $exePath = Get-UsqueExe
+  if (-not $exePath) { return $false }
+
+  $gatewayWasRunning = [bool](Get-GatewayPid)
+  $svc = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
+  $warpWasRunning = [bool]($svc -and $svc.Status -eq 'Running')
+  if ($warpWasRunning -and -not (Test-Elevated)) {
+    Write-Err 'stopping the Cloudflare WARP service needs elevation; its WFP filter blocks every usque socket'
+    Write-Err ('run from an elevated shell: powershell -NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" usque-pool ' + $Count)
+    return $false
+  }
+
+  if (-not (Test-Path -LiteralPath $script:UsqueAccountsDir)) { New-Item -ItemType Directory -Force -Path $script:UsqueAccountsDir | Out-Null }
+  $logDir = Join-Path $script:UsqueAccountsDir 'logs'
+  if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+
+  $prior = Read-UsqueState
+  $priorExits = if ($prior -and $prior.exits) { @($prior.exits) } else { @() }
+  $priorEnabled = [bool]($prior -and $prior.enabled)
+  $prevSnapshot = $null
+  if ($prior -and $prior.prev -and $prior.prev.proxies) {
+    $prevSnapshot = [pscustomobject]@{ proxies = @($prior.prev.proxies); proxyfile = [string]$prior.prev.proxyfile }
+  }
+  if (-not $prevSnapshot) {
+    $cfgNow = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    $prevSnapshot = [pscustomobject]@{
+      proxies   = if ($cfgNow.PSObject.Properties.Name -contains 'proxies') { @($cfgNow.proxies) } else { @('direct') }
+      proxyfile = if ($cfgNow.PSObject.Properties.Name -contains 'proxyfile') { [string]$cfgNow.proxyfile } else { '' }
+    }
+  }
+
+  $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+  $exits = @()
+  $started = @()
+  $usedPorts = @()
+  $warpStopped = $false
+  try {
+    # Start the listeners first, while WARP is still up. The handshake cannot
+    # complete yet, but the processes exist, which lets the state marker hold the
+    # supervisor out before WARP is stopped. That closes the 15s race where the
+    # supervisor could reconnect WARP right after Stop-Service.
+    for ($i = 1; $i -le $Count; $i++) {
+      $cfgName = if ($Fresh) { "exit-$stamp-$i.json" } else { "exit$i.json" }
+      $cfgPath = Join-Path $script:UsqueAccountsDir $cfgName
+      $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+      if (-not $cfg) { Write-Warn ("  exit {0}: registration failed - skipping" -f $i); continue }
+      $port = Get-UsquePort -Used $usedPorts
+      if ($port -le 0) { Write-Warn '  no free loopback port left; stopping at the exits already up'; break }
+      $proc = Start-UsqueExit -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir
+      $started += $proc
+      if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
+        Write-Warn ("  exit {0}: did not listen on {1} - skipping" -f $i, $port)
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        continue
+      }
+      $usedPorts += $port
+      $exits += [pscustomobject]@{
+        index = $i; port = $port; pid = $proc.Id; config = $cfg; ip = ''; healthy = $false
+      }
+    }
+
+    if (@($exits).Count -eq 0) {
+      Write-Err 'no usque exit came up; rolling back'
+      throw 'no exits'
+    }
+
+    $marker = [pscustomobject]@{
+      enabled             = $true
+      created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      count               = @($exits).Count
+      base_port           = $script:UsqueBasePort
+      warp_was_running    = if ($warpWasRunning) { $true } elseif ($priorEnabled) { [bool]$prior.warp_was_running } else { $false }
+      gateway_was_running = $gatewayWasRunning
+      prev                = $prevSnapshot
+      exits               = $exits
+    }
+    # Hold the supervisor out before the WARP filter is removed.
+    Write-UsqueState -State $marker
+
+    if ($warpWasRunning) {
+      Write-Info 'stopping CloudflareWARP service (usque needs its WFP filter gone)...'
+      try { Stop-Service -Name $script:UsqueWarpService -Force -ErrorAction Stop } catch {
+        throw ('could not stop CloudflareWARP: ' + $_.Exception.Message)
+      }
+      $warpStopped = $true
+      $deadline = (Get-Date).AddSeconds(25)
+      while ((Get-Date) -lt $deadline) {
+        $s = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
+        if (-not $s -or $s.Status -eq 'Stopped') { break }
+        Start-Sleep -Milliseconds 300
+      }
+      $s = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
+      if ($s -and $s.Status -ne 'Stopped') { throw 'CloudflareWARP did not stop' }
+    }
+
+    $healthy = @()
+    foreach ($e in @($exits)) {
+      $probe = Test-UsqueExit -Port $e.port
+      if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $e.port }
+      if (-not $probe.Ok) {
+        Write-Warn ("  exit {0}: SOCKS {1} did not carry WARP traffic - dropping" -f $e.index, $e.port)
+        Stop-Process -Id ([int]$e.pid) -Force -ErrorAction SilentlyContinue
+        continue
+      }
+      $e.ip = $probe.Ip
+      $e.healthy = $true
+      $healthy += $e
+      Write-Ok ("  exit {0}: 127.0.0.1:{1} -> {2}" -f $e.index, $e.port, $probe.Ip)
+    }
+
+    if (@($healthy).Count -eq 0) {
+      Write-Err 'no usque exit carried WARP traffic; rolling back'
+      throw 'no healthy exits'
+    }
+
+    $state = [pscustomobject]@{
+      enabled             = $true
+      created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      count               = @($healthy).Count
+      base_port           = $script:UsqueBasePort
+      warp_was_running    = if ($warpWasRunning) { $true } elseif ($priorEnabled) { [bool]$prior.warp_was_running } else { $false }
+      gateway_was_running = $gatewayWasRunning
+      prev                = $prevSnapshot
+      exits               = $healthy
+    }
+    Write-UsqueState -State $state
+
+    if ($priorEnabled -and @($priorExits).Count -gt 0) {
+      $keep = @($healthy | ForEach-Object { [int]$_.pid })
+      $old = @($priorExits | Where-Object { $keep -notcontains [int]$_.pid })
+      if (@($old).Count -gt 0) { Stop-UsqueProcesses -Exits $old }
+    }
+
+    $proxyLines = ConvertTo-UsqueProxyLines -Exits $healthy
+    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $proxyLines)) { throw 'could not write gateway proxies' }
+
+    Write-Info 'restarting gateway on the usque proxies...'
+    Stop-Gateway | Out-Null
+    if (-not (Start-Gateway)) { throw 'gateway did not become ready on the usque proxies' }
+    Write-Ok ("usque lane active: {0} exit(s) via TCP/443 MASQUE" -f @($healthy).Count)
+    return $true
+  } catch {
+    Write-Err ('usque pool failed: ' + $_.Exception.Message)
+    try { Stop-UsqueProcesses -Exits (@($exits) + @($started | ForEach-Object { [pscustomobject]@{ pid = $_.Id } })) } catch {}
+    try { Stop-Gateway | Out-Null } catch {}
+    try { if ($prevSnapshot) { Restore-GatewayProxies -ConfigPath $config -Snapshot $prevSnapshot | Out-Null } } catch {}
+    try {
+      Write-UsqueState -State ([pscustomobject]@{
+        enabled = $false; count = 0; exits = @(); prev = $prevSnapshot
+        warp_was_running = $warpWasRunning; gateway_was_running = $gatewayWasRunning
+      })
+    } catch {}
+    if ($warpStopped) {
+      try { Start-Service -Name $script:UsqueWarpService -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { Write-Warn 'could not restart CloudflareWARP' }
+    }
+    try { [void](Start-Gateway) } catch {}
+    return $false
+  }
+}
+
+function Stop-UsquePool {
+  $state = Read-UsqueState
+  if (-not $state) { Write-Info 'usque lane is not configured'; return $true }
+  $wasEnabled = [bool]$state.enabled
+  $exits = @($state.exits)
+  $warpWasRunning = [bool]$state.warp_was_running
+  $gatewayWasRunning = [bool]$state.gateway_was_running
+
+  # Mark inactive first so the route supervisor is free to restore WARP while
+  # the proxy list is being put back.
+  $state.enabled = $false
+  Write-UsqueState -State $state
+  Stop-UsqueProcesses -Exits $exits
+
+  $restored = $false
+  if ($state.prev -and $null -ne $state.prev.proxies) {
+    try {
+      [void](Restore-GatewayProxies -ConfigPath $config -Snapshot $state.prev)
+      $restored = $true
+    } catch { Write-Warn ('could not restore gateway proxies: ' + $_.Exception.Message) }
+  }
+
+  if ($gatewayWasRunning -or (Get-GatewayPid)) {
+    Stop-Gateway | Out-Null
+    [void](Start-Gateway)
+  }
+
+  if ($warpWasRunning) {
+    Write-Info 'restarting CloudflareWARP service...'
+    try {
+      Start-Service -Name $script:UsqueWarpService -ErrorAction Stop
+      $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+      if (Test-Path -LiteralPath $warpCli) {
+        # The daemon answers only once the service is fully up, and warp-cli
+        # writes its status to stderr, which the Stop preference would turn into
+        # a terminating error. Retry a bounded time, then let the supervisor fix it.
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $connected = $false
+        try {
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Get-Date) -lt $deadline) {
+            $st = (& $warpCli --accept-tos status 2>&1 | Out-String)
+            if ($st -match 'Status update:\s*Connected') { $connected = $true; break }
+            & $warpCli --accept-tos connect 2>&1 | Out-Null
+            Start-Sleep -Seconds 2
+          }
+        } catch {} finally { $ErrorActionPreference = $prevEap }
+        if (-not $connected) { Write-Warn 'CloudflareWARP did not reconnect; the route supervisor will retry' }
+      }
+    } catch { Write-Warn ('could not restart CloudflareWARP: ' + $_.Exception.Message) }
+  } elseif ($wasEnabled) {
+    Write-Warn 'CloudflareWARP was stopped before the usque lane; leaving it stopped'
+  }
+
+  if ($restored) { Write-Ok 'usque lane stopped; gateway proxies restored' }
+  else { Write-Warn 'usque lane stopped; gateway proxies were not restored (no snapshot)' }
+  return $true
+}
+
+function Show-UsqueStatus {
+  $state = Read-UsqueState
+  if (-not $state) { Write-Info 'usque lane: not configured (run: oc2api.ps1 usque-pool 6)'; return }
+  $svc = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
+  Write-Host ("  usque lane : {0}" -f $(if ([bool]$state.enabled) { 'ACTIVE' } else { 'stopped' }))
+  Write-Host ("  WARP service: {0}" -f $(if ($svc) { $svc.Status } else { 'Missing' }))
+  foreach ($e in @($state.exits)) {
+    if (-not $e) { continue }
+    $procId = 0
+    $alive = $false
+    if ([int]::TryParse([string]$e.pid, [ref]$procId) -and $procId -gt 0) {
+      $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+      $alive = [bool]($p -and $p.ProcessName -eq 'usque')
+    }
+    Write-Host ("    exit {0}: port {1} pid {2} {3} {4}" -f $e.index, $e.port, $e.pid, $(if ($alive) { 'up' } else { 'DOWN' }), $(if ($e.ip) { '-> ' + $e.ip } else { '' }))
+  }
+  $h = Get-Health
+  if ($h) {
+    try {
+      $j = $h | ConvertFrom-Json
+      if ($j.proxies) { Write-Host ("  gateway    : proxies {0}/{1} healthy" -f $j.proxies.healthy, $j.proxies.total) }
+    } catch {}
+  }
+}
+
 # ---- dispatch -----------------------------------------------------------
 $cmd = if ($Args -and $Args.Count -gt 0) { $Args[0].ToLower() } else { 'status' }
 $rest = @()
@@ -6172,6 +6694,15 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
   $ok = Move-SecretsOffOneDrive -Source $env:OC_UNLIMITED_SELFTEST_SRC -Target $env:OC_UNLIMITED_SELFTEST_DST
   Write-Host ('SELFTEST_SECRETS=' + $ok)
   if ($ok) { exit 0 } else { exit 1 }
+}
+
+# While the usque lane owns egress, CloudflareWARP is stopped on purpose. Any
+# WARP/wgcf rotation would either fight the supervisor or install a tunnel over
+# the loopback exits, so refuse it until the lane is stopped explicitly.
+$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-cleanup', 'wgcf-setup')
+if (($usqueOwnedCmds -contains $cmd) -and (Test-UsqueLaneActive)) {
+  Write-Err 'usque lane is active; run "oc2api.ps1 usque-stop" before rotating WARP/wgcf'
+  exit 3
 }
 
 switch ($cmd) {
@@ -6459,6 +6990,15 @@ switch ($cmd) {
     Auto-ScaleWarpPool -Model $m
     exit 0
   }
+  'usque-pool' {
+    # MASQUE/TCP-443 lane for networks that drop WireGuard UDP. Needs the WARP
+    # service stopped, so it self-documents the elevation requirement.
+    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { $script:UsqueDefaultExits }
+    $fresh = @($rest | Where-Object { $_ -match '(?i)^-?-?fresh$' }).Count -gt 0
+    if (Start-UsquePool -Count $n -Fresh:$fresh) { exit 0 } else { exit 1 }
+  }
+  'usque-stop' { if (Stop-UsquePool) { exit 0 } else { exit 1 } }
+  'usque-status' { Show-UsqueStatus; exit 0 }
   'session-resume' {
     # Called by the panel's free-usage watcher: resume one exact session once.
     $dir = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
@@ -6479,7 +7019,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [-Fresh]|usque-stop|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

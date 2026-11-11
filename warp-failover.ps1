@@ -24,6 +24,8 @@ $TunnelLockName = 'Local\OCUnlimitedWgcfTunnel'
 $BurnCooldownSec = 600
 $script:TunnelLock = $null
 $script:RotationLogAt = $null
+$script:UsqueLogAt = $null
+$UsqueStatePath = Join-Path $Root 'usque-pool.json'
 
 function Write-RouteLog([string]$Message) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -82,6 +84,25 @@ function Test-RotationBusy {
     if ($got) { try { [void]$m.ReleaseMutex() } catch {}; return $false }
     return $true
   } catch { return $false } finally { if ($m) { try { $m.Dispose() } catch {} } }
+}
+
+# The usque lane needs CloudflareWARP stopped (its WFP filter blocks MASQUE
+# sockets). While it owns egress the supervisor must not reconnect WARP; a
+# missing state file, disabled flag, or any dead exit means "not active".
+function Test-UsqueLaneActive {
+  if (-not (Test-Path -LiteralPath $UsqueStatePath)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $UsqueStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not [bool]$j.enabled) { return $false }
+    foreach ($e in @($j.exits)) {
+      if (-not $e) { continue }
+      $procId = 0
+      if (-not [int]::TryParse([string]$e.pid, [ref]$procId) -or $procId -le 0) { continue }
+      $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+      if ($p -and $p.ProcessName -eq 'usque') { return $true }
+    }
+  } catch {}
+  return $false
 }
 
 function Get-WgcfAccountState {
@@ -182,9 +203,25 @@ function Restore-WgcfTunnelFromState {
   return $true
 }
 
+# warp-cli writes failures ("Unable to connect to the cloudflare warp daemon")
+# to stderr. Under the script's Stop preference that becomes a terminating
+# error, which used to kill the supervisor with FATAL whenever the WARP service
+# was stopped or still starting - exactly what the usque lane does. Funnel every
+# call through one helper that keeps its own non-terminating preference.
+function Invoke-WarpCliRaw([string[]]$Arguments) {
+  if (-not (Test-Path -LiteralPath $WarpCli)) { return [pscustomobject]@{ Output = ''; Code = -1 } }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $output = (& $WarpCli --accept-tos @Arguments 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $prevEap }
+  return [pscustomobject]@{ Output = $output; Code = $code }
+}
+
 function Get-WarpStatusText {
   if (-not (Test-Path -LiteralPath $WarpCli)) { return 'warp-cli-missing' }
-  return ((& $WarpCli --accept-tos status 2>&1 | Out-String).Trim())
+  return ((Invoke-WarpCliRaw @('status')).Output.Trim())
 }
 
 function Test-WarpConnected {
@@ -193,7 +230,7 @@ function Test-WarpConnected {
 
 function Get-WarpMode {
   if (-not (Test-Path -LiteralPath $WarpCli)) { return 'unknown' }
-  $settings = (& $WarpCli --accept-tos settings 2>&1 | Out-String)
+  $settings = (Invoke-WarpCliRaw @('settings')).Output
   if ($settings -match '(?im)^\(user set\)\s*Mode:\s*([^\r\n]+)') { return $Matches[1].Trim() }
   if ($settings -match '(?im)^\(.*?\)\s*Mode:\s*([^\r\n]+)') { return $Matches[1].Trim() }
   return 'unknown'
@@ -201,10 +238,9 @@ function Get-WarpMode {
 
 function Invoke-WarpCli([string[]]$Arguments) {
   if (-not (Test-Path -LiteralPath $WarpCli)) { return $false }
-  $output = & $WarpCli --accept-tos @Arguments 2>&1
-  $code = $LASTEXITCODE
-  if ($code -ne 0) {
-    Write-RouteLog ("warp-cli {0} failed (exit {1}): {2}" -f ($Arguments -join ' '), $code, (($output | Out-String).Trim()))
+  $result = Invoke-WarpCliRaw $Arguments
+  if ($result.Code -ne 0) {
+    Write-RouteLog ("warp-cli {0} failed (exit {1}): {2}" -f ($Arguments -join ' '), $result.Code, $result.Output.Trim())
     return $false
   }
   return $true
@@ -527,6 +563,18 @@ try {
       continue
     }
     $script:RotationLogAt = $null
+
+    # usque MASQUE lane: it only works with CloudflareWARP stopped, so reconnect
+    # here would restore the WFP filter and kill every exit. Hold until it ends.
+    if (Test-UsqueLaneActive) {
+      if (-not $script:UsqueLogAt -or ((Get-Date) - $script:UsqueLogAt).TotalSeconds -ge 300) {
+        Write-RouteLog 'usque lane active; route supervisor leaving WARP stopped'
+        $script:UsqueLogAt = Get-Date
+      }
+      Start-Sleep -Seconds $PollSeconds
+      continue
+    }
+    $script:UsqueLogAt = $null
 
     $warpConnected = Test-WarpConnected
     $warpMode = Get-WarpMode
