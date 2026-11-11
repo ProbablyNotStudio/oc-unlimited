@@ -167,6 +167,7 @@ output and exit codes, call the script directly:
 | `oc2api.cmd usque-pool [n]` | MASQUE/TCP-443 exits for networks that drop WireGuard UDP (admin; stops the WARP client) |
 | `oc2api.cmd usque-status` | Exit ports, PIDs, egress, gateway proxy health |
 | `oc2api.cmd usque-stop` | Restore the gateway proxy list and reconnect the WARP client |
+| panel `Usque Lane` toggle | Start/stop the lane with auto mode in one click (Direct-client WARP card) |
 | `oc2api.cmd queue start` / `queue on` | Node queue sidecar on `:8082` (4 concurrent, 32 deep) |
 | `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 

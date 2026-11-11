@@ -968,6 +968,53 @@ foreach ($pair in @(
   }
   $x += ($pair.W + 8)
 }
+
+# Usque lane toggle: swaps the gateway between its internal WARP pool and the
+# usque MASQUE/TCP-443 exits, the only egress that works on networks dropping
+# WireGuard UDP 2408. Start sets auto=true (supervisor keeps it up); stop sets
+# auto=false (lane stays off until started again).
+function Get-UsqueLaneOn {
+  $p = Join-Path $script:Root 'usque-pool.json'
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
+  if (-not $j.enabled) { return $false }
+  foreach ($e in @($j.exits)) {
+    $ep = 0
+    if ($e -and [int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
+      $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
+      if ($proc -and $proc.ProcessName -eq 'usque') { return $true }
+    }
+  }
+  return $false
+}
+function Update-UsqueToggle {
+  if (-not $script:UsqueBtn) { return }
+  $on = Get-UsqueLaneOn
+  if ($on -eq $script:UsqueOn) { return }
+  $script:UsqueOn = $on
+  Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
+}
+$script:UsqueOn = Get-UsqueLaneOn
+$script:UsqueBtn = New-Btn 'Usque Lane' 590 554 160 32
+Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $script:UsqueOn
+$script:UsqueBtn.Add_Click({
+  # The lane stops/starts the CloudflareWARP service, so a filtered panel
+  # cannot own it; say why instead of failing inside the child.
+  if (-not (Test-Elevated)) { Log 'usque lane toggle needs an elevated panel (logon task)'; return }
+  if ($script:UsqueOn) {
+    $r = [Windows.Forms.MessageBox]::Show(
+      "Stop the usque lane, restore the direct proxy list and reconnect WARP?`n`nAny request in flight will fail.",
+      'OpenCode Unlimited', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $script:UsqueOn = $false
+    Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $false
+    Run-Mgr @('usque-stop') 'stop usque lane'
+  } else {
+    $script:UsqueOn = $true
+    Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $true
+    Run-Mgr @('usque-pool') 'start usque lane (TCP/443 exits)'
+  }
+})
 # Rotation controls: Auto-Rotate is the single master switch over the wgcf
 # scheduler (Auto-Scale/refill stays separate); Force Rotate preempts any
 # in-flight command and rotates the direct lane now.
@@ -2178,7 +2225,7 @@ $script:RunnerPrefix = 'OpenCode Unlimited Run '
 
 function Test-AdminCommand([string[]]$CmdArgs) {
   if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
-  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup'))
+  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop'))
 }
 
 # A task that runs cmd.exe directly flashes a console/Windows Terminal window in
@@ -4735,6 +4782,9 @@ $statusTimer.Add_Tick({
     # this tick can already see a fresh idle/busy signal.
     Write-LaneState
     Write-PanelState
+    # The usque lane can be rebuilt by the supervisor without a click, so the
+    # toggle follows the live marker instead of trusting its last click.
+    Update-UsqueToggle
     # Advance-RcState used to run only from PendingTimer, which is stopped the
     # moment the restart command completes. Polling here lets "Restart &
     # Continue" reach the launch step after Pending has cleared.

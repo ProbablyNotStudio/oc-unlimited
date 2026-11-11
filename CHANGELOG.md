@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.5.0] - 2026-11-11
+
+### Added
+
+- **Usque lane toggle in the panel.** The Direct-client WARP card now has a `Usque Lane ● On/Off` switch: clicking it starts the lane (`usque-pool`, auto mode on) or stops it (`usque-stop`, auto off) after a confirmation, so no terminal or manual command is needed. The button reflects the live `usque-pool.json` marker plus a live `usque` exit, so it also flips itself when the route supervisor rebuilds or loses the lane. Both commands run elevated through the existing `Run-Mgr` path.
+
 ## [v1.4.1] - 2026-11-11
 
 ### Fixed
