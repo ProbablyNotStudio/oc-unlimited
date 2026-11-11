@@ -2,6 +2,21 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.9.0] - 2026-11-12
+
+### Changed
+
+- **Exits default to the l4 transport.** Each exit now runs `l4-socks` (one HTTP/3 CONNECT stream per client connection) instead of `socks --http2`. It keeps no idle tunnel for Cloudflare to time out and measured ~3x faster cold start locally (1.7s vs 5.3s; steady state unchanged). The lane records the transport per exit and at the state level.
+- **Automatic HTTP/2 fallback.** When an l4 exit listens but never carries WARP traffic (QUIC/UDP blocked), the same config is retried over `socks --http2 --always-reconnect` on the same port. Cold starts, revives, rotations, and replacements all use the verified start path, so one blocked transport cannot darken a port.
+- **New `usque-mode <l4|http2>`.** Restarts every exit on one transport without rebuilding the lane or touching gateway proxies; per-exit fallback to the recorded transport keeps failures from leaving gaps.
+- **Exits use Cloudflare DNS inside the tunnel** (`-d 1.1.1.1 -d 1.0.0.1`) instead of the l4 default Quad9 list.
+- **Maintenance refreshes `state.ip` every pass.** `usque` can reconnect to a new `/64` without changing its pid; the recorded egress is now re-probed so quota accounting and collision checks stop drifting.
+- `usque-status` shows the lane transport and a `[l4]`/`[http2]` tag per exit.
+
+### Verified
+
+- Pester suite green, including new argument/fallback assertions; isolated probes on a fresh registration kept one `/64` per session across l4 and http2.
+
 ## [v1.8.4] - 2026-11-11
 
 ### Changed

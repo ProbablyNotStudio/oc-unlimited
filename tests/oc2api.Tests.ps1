@@ -3552,4 +3552,38 @@ Describe 'Usque maintenance wiring' {
   }
 }
 
+Describe 'Usque transport selection' {
+  It 'runs l4-socks by default with Cloudflare DNS' {
+    $a = @(Get-UsqueExitArgs -Mode 'l4' -ConfigPath 'C:\cfg\exit1.json' -Port 41100)
+    $a[0] | Should Be 'l4-socks'
+    $joined = $a -join ' '
+    $joined | Should Match '-d 1\.1\.1\.1'
+    $joined | Should Match '-d 1\.0\.0\.1'
+    $joined | Should Match '-p 41100'
+    $joined | Should Not Match '--http2'
+  }
+
+  It 'runs socks over http2 with always-reconnect' {
+    $a = @(Get-UsqueExitArgs -Mode 'http2' -ConfigPath 'C:\cfg\exit1.json' -Port 41100)
+    $a[0] | Should Be 'socks'
+    $joined = $a -join ' '
+    $joined | Should Match '--http2'
+    $joined | Should Match '--always-reconnect'
+  }
+
+  It 'falls back from l4 to http2 only when allowed' {
+    (@(Get-UsqueExitModeChain -Mode 'l4') -join ',') | Should Be 'l4'
+    (@(Get-UsqueExitModeChain -Mode 'l4' -AllowFallback) -join ',') | Should Be 'l4,http2'
+    (@(Get-UsqueExitModeChain -Mode 'http2' -AllowFallback) -join ',') | Should Be 'http2'
+    (@(Get-UsqueExitModeChain -Mode 'bogus') -join ',') | Should Be 'http2'
+  }
+
+  It 'defaults the lane to l4 and exposes usque-mode' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match "UsqueExitMode = 'l4'"
+    $oc | Should Match "'usque-mode'"
+    $oc | Should Match 'usque-mode <l4\|http2>'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

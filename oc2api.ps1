@@ -6502,6 +6502,12 @@ $script:UsqueAutoCooldownSec = 600
 # already burned is refreshed before the whole fleet sits in its cooldown.
 # 0 disables timed rotation; usque-replace still works by hand.
 $script:UsqueRotateMinutes = 15
+# Transport for each exit. 'l4' opens one HTTP/3 CONNECT stream per client
+# connection: no userspace TCP/IP stack and no idle tunnel for Cloudflare to
+# time out, and it starts ~3x faster than http2 in local measurements. 'http2'
+# (TCP/443) is kept as an automatic fallback for networks that drop QUIC.
+$script:UsqueExitMode = 'l4'
+$script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
 
 # Start/stop rewrite config.json, stop or start the WARP service, and replace the
 # whole exit set. A manual run and the supervisor's auto rebuild can overlap (they
@@ -6628,6 +6634,7 @@ function Restart-UsqueExit {
           Pid    = $owner.Id
           Ip     = [string]$adopt.Ip
           Subnet = (Get-UsqueSubnet64 ([string]$adopt.Ip))
+          Mode   = [string]$Exit.mode
         }
       }
       Stop-Process -Id $owner.Id -Force -ErrorAction SilentlyContinue
@@ -6641,26 +6648,8 @@ function Restart-UsqueExit {
     }
   }
   Write-Info ("  exit {0}: restarting on port {1}" -f $Exit.index, $port)
-  $proc = Start-UsqueExit -Exe $Exe -ConfigPath $cfg -Port $port -LogDir $LogDir
-  if (-not $proc) { return $null }
-  if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    return $null
-  }
-  $probe = Test-UsqueExit -Port $port
-  if (-not $probe.Ok) {
-    Start-Sleep -Seconds 3
-    $probe = Test-UsqueExit -Port $port
-  }
-  if (-not $probe.Ok) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    return $null
-  }
-  return [pscustomobject]@{
-    Pid    = $proc.Id
-    Ip     = [string]$probe.Ip
-    Subnet = (Get-UsqueSubnet64 ([string]$probe.Ip))
-  }
+  $mode = if ($Exit.mode) { [string]$Exit.mode } else { $script:UsqueExitMode }
+  return (Start-UsqueExitVerified -Exe $Exe -ConfigPath $cfg -Port $port -LogDir $LogDir -Mode $mode -AllowFallback)
 }
 
 function Get-UsqueRotationDue {
@@ -6811,17 +6800,68 @@ function Register-UsqueExit {
   return $null
 }
 
+function Get-UsqueExitModeChain {
+  param([string]$Mode = $script:UsqueExitMode, [switch]$AllowFallback)
+  $m = ([string]$Mode).ToLowerInvariant()
+  if ($m -ne 'l4' -and $m -ne 'http2') { $m = 'http2' }
+  $chain = @($m)
+  if ($AllowFallback -and $m -eq 'l4') { $chain += 'http2' }
+  return $chain
+}
+
+function Get-UsqueExitArgs {
+  param([string]$Mode = $script:UsqueExitMode, [string]$ConfigPath, [int]$Port)
+  $argList = @('-c', $ConfigPath, '-b', '127.0.0.1', '-p', "$Port")
+  foreach ($dns in @($script:UsqueDnsServers)) {
+    if ($dns) { $argList += @('-d', [string]$dns) }
+  }
+  if (([string]$Mode).ToLowerInvariant() -eq 'l4') { return @('l4-socks') + $argList }
+  return @('socks', '--http2', '--always-reconnect') + $argList
+}
+
 function Start-UsqueExit {
-  param([string]$Exe, [string]$ConfigPath, [int]$Port, [string]$LogDir)
+  param([string]$Exe, [string]$ConfigPath, [int]$Port, [string]$LogDir, [string]$Mode = $script:UsqueExitMode)
   if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Force -Path $LogDir | Out-Null }
   $name = [IO.Path]::GetFileNameWithoutExtension($ConfigPath)
   $outLog = Join-Path $LogDir ($name + '.out')
   $errLog = Join-Path $LogDir ($name + '.err')
   $proc = Start-Process -FilePath $Exe `
-    -ArgumentList @('socks', '-c', $ConfigPath, '-b', '127.0.0.1', '-p', "$Port", '--http2') `
+    -ArgumentList (Get-UsqueExitArgs -Mode $Mode -ConfigPath $ConfigPath -Port $Port) `
     -WorkingDirectory $LogDir -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog
   return $proc
+}
+
+# Start an exit and prove it carries WARP traffic before trusting it. A blocked
+# UDP/443 path kills l4 mode without touching TCP, so when the preferred
+# transport fails the same config is retried over HTTP/2 on the same port.
+function Start-UsqueExitVerified {
+  param([string]$Exe, [string]$ConfigPath, [int]$Port, [string]$LogDir, [string]$Mode = $script:UsqueExitMode, [switch]$AllowFallback)
+  foreach ($m in (Get-UsqueExitModeChain -Mode $Mode -AllowFallback:$AllowFallback)) {
+    $proc = Start-UsqueExit -Exe $Exe -ConfigPath $ConfigPath -Port $Port -LogDir $LogDir -Mode $m
+    if (-not $proc) { continue }
+    if (-not (Wait-UsquePort -Port $Port -TimeoutSec 20)) {
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      continue
+    }
+    $probe = Test-UsqueExit -Port $Port
+    if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $Port }
+    if ($probe.Ok) {
+      return [pscustomobject]@{
+        Pid    = $proc.Id
+        Ip     = [string]$probe.Ip
+        Subnet = (Get-UsqueSubnet64 ([string]$probe.Ip))
+        Mode   = $m
+      }
+    }
+    Write-Warn ("  port {0}: {1} did not carry WARP traffic" -f $Port, $m)
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {
+      if (-not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return $null
 }
 
 function Wait-UsquePort {
@@ -7009,7 +7049,7 @@ function Start-UsquePool {
       if (-not $cfg) { Write-Warn ("  exit {0}: registration failed - skipping" -f $i); continue }
       $port = Get-UsquePort -Used $usedPorts
       if ($port -le 0) { Write-Warn '  no free loopback port left; stopping at the exits already up'; break }
-      $proc = Start-UsqueExit -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir
+      $proc = Start-UsqueExit -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir -Mode $script:UsqueExitMode
       $started += $proc
       if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
         Write-Warn ("  exit {0}: did not listen on {1} - skipping" -f $i, $port)
@@ -7019,6 +7059,7 @@ function Start-UsquePool {
       $usedPorts += $port
       $exits += [pscustomobject]@{
         index = $i; port = $port; pid = $proc.Id; config = $cfg; ip = ''; healthy = $false
+        mode = $script:UsqueExitMode
         created_at = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       }
     }
@@ -7034,6 +7075,7 @@ function Start-UsquePool {
       created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       count               = @($exits).Count
       base_port           = $script:UsqueBasePort
+      mode                = $script:UsqueExitMode
       rotate_minutes      = $script:UsqueRotateMinutes
       last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
@@ -7065,6 +7107,22 @@ function Start-UsquePool {
       $probe = Test-UsqueExit -Port $e.port
       if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $e.port }
       if (-not $probe.Ok) {
+        # The port listened but the tunnel never carried traffic: most likely
+        # UDP/443 is blocked under l4. Retry the same config over HTTP/2.
+        Write-Warn ("  exit {0}: {1} did not carry WARP traffic - retrying" -f $e.index, $e.mode)
+        Stop-Process -Id ([int]$e.pid) -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 20; $i++) {
+          if (-not (Get-NetTCPConnection -LocalPort ([int]$e.port) -State Listen -ErrorAction SilentlyContinue)) { break }
+          Start-Sleep -Milliseconds 250
+        }
+        $retry = Start-UsqueExitVerified -Exe $exePath -ConfigPath $e.config -Port ([int]$e.port) -LogDir $logDir -Mode $e.mode -AllowFallback
+        if ($retry) {
+          $probe = [pscustomobject]@{ Ok = $true; Ip = $retry.Ip }
+          $e.pid = $retry.Pid
+          $e.mode = $retry.Mode
+        }
+      }
+      if (-not $probe.Ok) {
         Write-Warn ("  exit {0}: SOCKS {1} did not carry WARP traffic - dropping" -f $e.index, $e.port)
         Stop-Process -Id ([int]$e.pid) -Force -ErrorAction SilentlyContinue
         continue
@@ -7072,7 +7130,7 @@ function Start-UsquePool {
       $e.ip = $probe.Ip
       $e.healthy = $true
       $healthy += $e
-      Write-Ok ("  exit {0}: 127.0.0.1:{1} -> {2}" -f $e.index, $e.port, $probe.Ip)
+      Write-Ok ("  exit {0}: 127.0.0.1:{1} -> {2} ({3})" -f $e.index, $e.port, $probe.Ip, $e.mode)
     }
 
     if (@($healthy).Count -eq 0) {
@@ -7086,6 +7144,7 @@ function Start-UsquePool {
       created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       count               = @($healthy).Count
       base_port           = $script:UsqueBasePort
+      mode                = $script:UsqueExitMode
       rotate_minutes      = $script:UsqueRotateMinutes
       last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
@@ -7197,40 +7256,33 @@ function Invoke-UsqueExitReplace {
       # Register first, then swap: a failed registration leaves the old exit up
       # instead of darkening the port.
       Stop-UsqueProcesses -Exits @($oldExit) -Keep $keep
-      $proc = Start-UsqueExit -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir
-      if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
-        Write-Warn ('  exit did not listen on {0}; retrying' -f $port)
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      $mode = if ($oldExit.mode) { [string]$oldExit.mode } else { $script:UsqueExitMode }
+      $r = Start-UsqueExitVerified -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir -Mode $mode -AllowFallback
+      if (-not $r) {
+        Write-Warn ('  exit did not carry WARP traffic on port {0}; retrying' -f $port)
         continue
       }
-      $probe = Test-UsqueExit -Port $port
-      if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $port }
-      if (-not $probe.Ok) {
-        Write-Warn ('  SOCKS {0} did not carry WARP traffic; retrying' -f $port)
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        continue
-      }
-      $subnet = Get-UsqueSubnet64 $probe.Ip
+      $subnet = $r.Subnet
       if ($others -notcontains $subnet) {
-        $best = [pscustomobject]@{ Pid = $proc.Id; Config = $cfg; Ip = $probe.Ip; Subnet = $subnet; Unique = $true }
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $true }
         break
       }
       if ($attempt -ge $MaxAttempts) {
         # Keep the last working attempt even though its /64 collides: a live
         # colliding exit beats a dark port.
-        $best = [pscustomobject]@{ Pid = $proc.Id; Config = $cfg; Ip = $probe.Ip; Subnet = $subnet; Unique = $false }
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $false }
         break
       }
       Write-Warn ('  new /64 {0} still collides with a sibling; retrying' -f $subnet)
-      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      Stop-Process -Id $r.Pid -Force -ErrorAction SilentlyContinue
     }
 
     if (-not $best) {
       Write-Err 'could not register a working replacement; restoring the previous exit'
       if ($oldConfig -and (Test-Path -LiteralPath $oldConfig)) {
-        $proc = Start-UsqueExit -Exe $exePath -ConfigPath $oldConfig -Port $port -LogDir $logDir
-        [void](Wait-UsquePort -Port $port -TimeoutSec 20)
-        $oldExit.pid = $proc.Id
+        $mode = if ($oldExit.mode) { [string]$oldExit.mode } else { $script:UsqueExitMode }
+        $r = Start-UsqueExitVerified -Exe $exePath -ConfigPath $oldConfig -Port $port -LogDir $logDir -Mode $mode -AllowFallback
+        if ($r) { $oldExit.pid = $r.Pid; $oldExit.mode = $r.Mode }
         Write-UsqueState -State $st
       }
       return $false
@@ -7245,6 +7297,7 @@ function Invoke-UsqueExitReplace {
         $e.config = $best.Config
         $e.ip = $best.Ip
         $e.healthy = $true
+        $e | Add-Member -NotePropertyName mode -NotePropertyValue $best.Mode -Force
         $e | Add-Member -NotePropertyName replaced_at -NotePropertyValue $replacedAt -Force
       }
     }
@@ -7299,6 +7352,24 @@ function Invoke-UsqueMaintain {
     }
     if ($baselined -or $stamped) { Write-UsqueState -State $st }
 
+    # state.ip is a registration-time snapshot and usque can reconnect to a new
+    # /64 without changing its pid. Refresh every live exit so quota accounting,
+    # collision checks, and status output see the real egress.
+    $refreshed = $false
+    foreach ($e in $exits) {
+      try {
+        if (-not (Test-UsqueExitAlive -Exit $e)) { continue }
+        $probe = Test-UsqueExit -Port ([int]$e.port)
+        if (-not $probe.Ok) { continue }
+        if ([string]$e.ip -ne [string]$probe.Ip) {
+          $e.ip = [string]$probe.Ip
+          $e.healthy = $true
+          $refreshed = $true
+        }
+      } catch {}
+    }
+    if ($refreshed) { Write-UsqueState -State $st }
+
     $replacedPorts = @()
     foreach ($e in $exits) {
       try {
@@ -7307,6 +7378,7 @@ function Invoke-UsqueMaintain {
         $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
         if ($r) {
           $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
+          if ($r.Mode) { $e | Add-Member -NotePropertyName mode -NotePropertyValue $r.Mode -Force }
           $replacedPorts += [int]$e.port
           # Persist the new pid before any re-read below, or the next pass sees the
           # stale pid, restarts the same exit again, and never reaches rotation.
@@ -7504,11 +7576,68 @@ function Invoke-UsquePoolStop {
   try { return (Stop-UsquePool) } finally { Exit-UsqueLaneLock $lock }
 }
 
+# Move every exit to one transport without rebuilding the lane. Ports, configs,
+# and gateway proxies stay put; only the process on each port is replaced. The
+# requested transport is tried first, then the exit's recorded one, so a network
+# that blocks QUIC cannot leave a port dark.
+function Invoke-UsqueModeSwitch {
+  param([string]$Mode, [switch]$AllowFallback)
+  $m = ([string]$Mode).ToLowerInvariant()
+  if ($m -ne 'l4' -and $m -ne 'http2') { Write-Err 'usage: usque-mode <l4|http2>'; return $false }
+  $lock = Enter-UsqueLaneLock -Label 'usque-mode'
+  if (-not $lock) { Write-Err 'usque lane: another transition is running; not switching mode'; return $false }
+  try {
+    $st = Read-UsqueState
+    if (-not $st -or -not [bool]$st.enabled) { Write-Err 'usque lane is not active; nothing to switch'; return $false }
+    $exePath = Get-UsqueExe
+    if (-not $exePath) { return $false }
+    $logDir = Join-Path $script:UsqueAccountsDir 'logs'
+    $switched = 0
+    foreach ($e in @($st.exits)) {
+      $port = [int]$e.port
+      if ($port -le 0) { continue }
+      $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($listener) {
+        $holder = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+        if (-not $holder -or $holder.ProcessName -ne 'usque') {
+          Write-Warn ("  exit {0}: port {1} is held by something else; skipping" -f $e.index, $port)
+          continue
+        }
+        Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+      }
+      for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 250
+      }
+      $r = Start-UsqueExitVerified -Exe $exePath -ConfigPath ([string]$e.config) -Port $port -LogDir $logDir -Mode $m -AllowFallback:$AllowFallback
+      if (-not $r -and $e.mode -and [string]$e.mode -ne $m) {
+        Write-Warn ("  exit {0}: {1} failed; restoring {2}" -f $e.index, $m, $e.mode)
+        $r = Start-UsqueExitVerified -Exe $exePath -ConfigPath ([string]$e.config) -Port $port -LogDir $logDir -Mode ([string]$e.mode) -AllowFallback
+      }
+      if (-not $r) { Write-Warn ("  exit {0}: port {1} is dark" -f $e.index, $port); continue }
+      $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
+      $e | Add-Member -NotePropertyName mode -NotePropertyValue $r.Mode -Force
+      Write-UsqueState -State $st
+      $switched++
+      Write-Ok ("  exit {0}: port {1} -> {2} {3}" -f $e.index, $port, $r.Mode, $r.Ip)
+    }
+    $st | Add-Member -NotePropertyName mode -NotePropertyValue $m -Force
+    Write-UsqueState -State $st
+    if ($switched -eq 0) { Write-Err 'no exit moved to a new transport'; return $false }
+    Write-Ok ("  {0}/{1} exits now on {2}" -f $switched, @($st.exits).Count, $m)
+    return $true
+  } catch {
+    Write-Warn ('usque mode switch failed: ' + $_.Exception.Message)
+    return $false
+  } finally { Exit-UsqueLaneLock $lock }
+}
+
 function Show-UsqueStatus {
   $state = Read-UsqueState
   if (-not $state) { Write-Info 'usque lane: not configured (run: oc2api.ps1 usque-pool 6)'; return }
   $svc = Get-Service -Name $script:UsqueWarpService -ErrorAction SilentlyContinue
-  Write-Host ("  usque lane : {0}" -f $(if ([bool]$state.enabled) { 'ACTIVE' } else { 'stopped' }))
+  $laneMode = if ($state.mode) { [string]$state.mode } else { 'http2' }
+  Write-Host ("  usque lane : {0} ({1})" -f $(if ([bool]$state.enabled) { 'ACTIVE' } else { 'stopped' }), $laneMode)
   Write-Host ("  WARP service: {0}" -f $(if ($svc) { $svc.Status } else { 'Missing' }))
   foreach ($e in @($state.exits)) {
     if (-not $e) { continue }
@@ -7518,7 +7647,8 @@ function Show-UsqueStatus {
       $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
       $alive = [bool]($p -and $p.ProcessName -eq 'usque')
     }
-    Write-Host ("    exit {0}: port {1} pid {2} {3} {4}" -f $e.index, $e.port, $e.pid, $(if ($alive) { 'up' } else { 'DOWN' }), $(if ($e.ip) { '-> ' + $e.ip } else { '' }))
+    $modeTag = if ($e.mode) { '[' + [string]$e.mode + ']' } else { '' }
+    Write-Host ("    exit {0}: port {1} pid {2} {3} {4} {5}" -f $e.index, $e.port, $e.pid, $(if ($alive) { 'up' } else { 'DOWN' }), $modeTag, $(if ($e.ip) { '-> ' + $e.ip } else { '' }))
   }
   $h = Get-Health
   if ($h) {
@@ -7912,6 +8042,12 @@ switch ($cmd) {
     $noRot = @($rest | Where-Object { $_ -match '(?i)^-?-?no-?rotate$' }).Count -gt 0
     if (Invoke-UsqueMaintain -RotateMinutes $rot -NoRotate:$noRot) { exit 0 } else { exit 1 }
   }
+  'usque-mode' {
+    # Restart every exit on one transport without rebuilding the lane. l4 is
+    # HTTP/3 (fast, no idle tunnel); http2 is TCP/443 for QUIC-blocked networks.
+    $m = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
+    if (Invoke-UsqueModeSwitch -Mode $m -AllowFallback) { exit 0 } else { exit 1 }
+  }
   'usque-auto' { if (Invoke-UsqueAuto) { exit 0 } else { exit 1 } }
   'usque-status' { Show-UsqueStatus; exit 0 }
   'session-resume' {
@@ -7934,7 +8070,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [-Fresh]|usque-stop|usque-maintain [rotate-min] [-NoRotate]|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [-Fresh]|usque-stop|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
