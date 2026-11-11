@@ -469,6 +469,43 @@ Describe 'wgcf read-only scan under the usque lane' {
   }
 }
 
+Describe 'usque exit /64 splitting' {
+  It 'collapses an address to its /64 prefix' {
+    Get-UsqueSubnet64 '2a09:bac5:4fa4:2e1e::498:11' | Should Be '2a09:bac5:4fa4:2e1e'
+  }
+  It 'returns empty for a missing address' {
+    Get-UsqueSubnet64 '' | Should Be ''
+    Get-UsqueSubnet64 $null | Should Be ''
+  }
+  It 'returns the input when there are fewer than four hextets' {
+    Get-UsqueSubnet64 '2a09:bac5' | Should Be '2a09:bac5'
+  }
+  It 'reports no target when every /64 is distinct' {
+    $exits = @(
+      [pscustomobject]@{ Port = 41106; Ip = '2a09:bac1:5ac0:8::1' }
+      [pscustomobject]@{ Port = 41107; Ip = '2a09:bac5:4fa4:16d2::1' }
+    )
+    Find-UsqueReplaceTarget -Exits $exits | Should BeNullOrEmpty
+  }
+  It 'picks the last port of the largest duplicate group' {
+    $exits = @(
+      [pscustomobject]@{ Port = 41106; Ip = '2a09:bac1:5ac0:8::1' }
+      [pscustomobject]@{ Port = 41107; Ip = '2a09:bac5:4fa4:16d2::1' }
+      [pscustomobject]@{ Port = 41113; Ip = '2a09:bac1:5ac0:8::2' }
+    )
+    $t = Find-UsqueReplaceTarget -Exits $exits
+    $t.Port | Should Be 41113
+    $t.Subnet | Should Be '2a09:bac1:5ac0:8'
+  }
+  It 'ignores exits with no measured address' {
+    $exits = @(
+      [pscustomobject]@{ Port = 41106; Ip = '' }
+      [pscustomobject]@{ Port = 41107; Ip = '2a09:bac5:4fa4:16d2::1' }
+    )
+    Find-UsqueReplaceTarget -Exits $exits | Should BeNullOrEmpty
+  }
+}
+
 Describe 'wgcf inventory policy' {
   It 'clamps the target to the stored ceiling and keeps the low-water mark below it' {
     $ot = $script:wgcfDir

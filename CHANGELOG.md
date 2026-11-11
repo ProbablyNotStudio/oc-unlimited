@@ -2,6 +2,17 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.7.1] - 2026-11-11
+
+### Added
+
+- **`usque-replace [port]`** re-registers one MASQUE exit in place on its existing loopback port until its egress `/64` differs from every sibling exit, then rewrites only that exit's state entry. The gateway proxy list is keyed by port, so a replace never restarts the gateway and never drops the rest of the fleet. With no port it finds the largest duplicate `/64` group and targets its highest port. Registration is retried (default 6 attempts); a failed registration leaves the old exit up instead of darkening the port, and if every attempt collides the last working exit is kept rather than leaving the lane short. The healthy fleet is passed as `-Keep` so the shared process sweep only touches the exit being replaced. Pure helpers `Get-UsqueSubnet64` and `Find-UsqueReplaceTarget` are unit-tested.
+
+### Verified
+
+- Live: rebuild landed 8 exits that collapsed to 7 distinct `/64`s (41106/41113 shared one); `usque-replace` split an exit onto a fresh `/64` with no gateway restart. Pester 291/291 (6 new tests).
+- Egress is stable within a MASQUE session but re-rolls when usque reconnects ("Detected outbound activity … Reconnecting … Connected"); observed reconnects at 16:22/16:27/16:32 re-mapped several exits to different `/64`s. A distinct-`/64` split is therefore a point-in-time guarantee, not permanent; the pool still rotates across buckets over time.
+
 ## [v1.7.0] - 2026-11-11
 
 ### Added

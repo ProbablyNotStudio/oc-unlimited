@@ -6721,6 +6721,34 @@ function Test-UsqueExit {
   return [pscustomobject]@{ Ok = [bool]($ip -and $warpOn); Ip = $ip }
 }
 
+# The quota is keyed on the public /64, so two exits that share the first four
+# hextets share one bucket. Keep the split pure and testable: the replace path
+# needs the same view the probe produced, not a regex buried in the worker.
+function Get-UsqueSubnet64 {
+  param([string]$Ip)
+  if (-not $Ip) { return '' }
+  $parts = $Ip -split ':'
+  if ($parts.Count -lt 4) { return $Ip }
+  return (($parts[0..3]) -join ':')
+}
+
+# Pick one exit whose /64 is shared by another. The last port in the largest
+# duplicate group is the target so the choice is deterministic across runs.
+function Find-UsqueReplaceTarget {
+  param($Exits)
+  $live = @()
+  foreach ($e in @($Exits)) {
+    if (-not $e -or -not $e.Ip) { continue }
+    $live += [pscustomobject]@{ Port = [int]$e.Port; Subnet = (Get-UsqueSubnet64 ([string]$e.Ip)) }
+  }
+  $groups = @($live | Group-Object Subnet | Where-Object { $_.Count -gt 1 })
+  if ($groups.Count -eq 0) { return $null }
+  $g = $groups | Sort-Object Count -Descending | Select-Object -First 1
+  $members = @($g.Group | Sort-Object Port)
+  $target = $members[-1]
+  return [pscustomobject]@{ Port = $target.Port; Subnet = $target.Subnet }
+}
+
 function Stop-UsqueProcesses {
   param($Exits, [string]$ExeRoot = $script:UsqueRoot, [int[]]$Keep)
   foreach ($e in @($Exits)) {
@@ -6951,6 +6979,123 @@ function Start-UsquePool {
     try { [void](Start-Gateway) } catch {}
     return $false
   }
+}
+
+# Replace a single exit in place, on its existing loopback port. The gateway
+# proxy list is keyed by port, so keeping the port means config.json is untouched
+# and the rest of the fleet never drops. Registration is retried until the new
+# /64 differs from every sibling (or the attempts run out, in which case the
+# working-but-colliding exit is kept rather than leaving the lane short).
+function Invoke-UsqueExitReplace {
+  param([int]$Port = 0, [int]$MaxAttempts = 6)
+  if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+  $lock = Enter-UsqueLaneLock -Label 'usque-replace'
+  if (-not $lock) { Write-Err 'usque lane: another start/stop is still running; not replacing'; return $false }
+  try {
+    $st = Read-UsqueState
+    if (-not $st -or -not [bool]$st.enabled) { Write-Err 'usque lane is not active; nothing to replace'; return $false }
+    $exits = @($st.exits)
+    if ($exits.Count -eq 0) { Write-Err 'usque lane has no exits recorded'; return $false }
+
+    # state.ip is the registration-time snapshot and goes stale, so measure the
+    # live /64 of every exit before deciding what collides.
+    $live = @()
+    foreach ($e in $exits) {
+      $p = [int]$e.port
+      $probe = Test-UsqueExit -Port $p
+      $ip = if ($probe.Ok) { $probe.Ip } else { '' }
+      $live += [pscustomobject]@{ Port = $p; Ip = $ip; Exit = $e; Subnet = (Get-UsqueSubnet64 $ip) }
+    }
+
+    $target = $null
+    if ($Port -gt 0) {
+      $target = @($live | Where-Object { $_.Port -eq $Port }) | Select-Object -First 1
+      if (-not $target) { Write-Err ('no exit is listening on port {0}' -f $Port); return $false }
+    } else {
+      $pick = Find-UsqueReplaceTarget -Exits $live
+      if (-not $pick) { Write-Ok 'every exit already has a distinct /64; nothing to replace'; return $true }
+      $target = @($live | Where-Object { $_.Port -eq $pick.Port }) | Select-Object -First 1
+    }
+
+    $port = [int]$target.Port
+    $oldExit = $target.Exit
+    $oldConfig = [string]$oldExit.config
+    $others = @($live | Where-Object { $_.Port -ne $port -and $_.Subnet } | Select-Object -ExpandProperty Subnet -Unique)
+
+    $exePath = Get-UsqueExe
+    if (-not $exePath) { return $false }
+    $logDir = Join-Path $script:UsqueAccountsDir 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+
+    # A replace must never sweep the healthy fleet: pass every other exit's pid as
+    # Keep so Stop-UsqueProcesses only touches the one we are replacing.
+    $keep = @($exits | Where-Object { [int]$_.port -ne $port } | ForEach-Object { [int]$_.pid })
+
+    $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+    $best = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+      $cfgName = 'exit-replace-{0}-{1}.json' -f $stamp, $attempt
+      $cfgPath = Join-Path $script:UsqueAccountsDir $cfgName
+      Write-Info ('  replace attempt {0}/{1}: registering a fresh WARP identity' -f $attempt, $MaxAttempts)
+      $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+      if (-not $cfg) { Write-Warn '  registration failed; retrying'; continue }
+
+      # Register first, then swap: a failed registration leaves the old exit up
+      # instead of darkening the port.
+      Stop-UsqueProcesses -Exits @($oldExit) -Keep $keep
+      $proc = Start-UsqueExit -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir
+      if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
+        Write-Warn ('  exit did not listen on {0}; retrying' -f $port)
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        continue
+      }
+      $probe = Test-UsqueExit -Port $port
+      if (-not $probe.Ok) { Start-Sleep -Seconds 3; $probe = Test-UsqueExit -Port $port }
+      if (-not $probe.Ok) {
+        Write-Warn ('  SOCKS {0} did not carry WARP traffic; retrying' -f $port)
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        continue
+      }
+      $subnet = Get-UsqueSubnet64 $probe.Ip
+      if ($others -notcontains $subnet) {
+        $best = [pscustomobject]@{ Pid = $proc.Id; Config = $cfg; Ip = $probe.Ip; Subnet = $subnet; Unique = $true }
+        break
+      }
+      if ($attempt -ge $MaxAttempts) {
+        # Keep the last working attempt even though its /64 collides: a live
+        # colliding exit beats a dark port.
+        $best = [pscustomobject]@{ Pid = $proc.Id; Config = $cfg; Ip = $probe.Ip; Subnet = $subnet; Unique = $false }
+        break
+      }
+      Write-Warn ('  new /64 {0} still collides with a sibling; retrying' -f $subnet)
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not $best) {
+      Write-Err 'could not register a working replacement; restoring the previous exit'
+      if ($oldConfig -and (Test-Path -LiteralPath $oldConfig)) {
+        $proc = Start-UsqueExit -Exe $exePath -ConfigPath $oldConfig -Port $port -LogDir $logDir
+        [void](Wait-UsquePort -Port $port -TimeoutSec 20)
+        $oldExit.pid = $proc.Id
+        Write-UsqueState -State $st
+      }
+      return $false
+    }
+
+    foreach ($e in $exits) {
+      if ([int]$e.port -eq $port) { $e.pid = $best.Pid; $e.config = $best.Config; $e.ip = $best.Ip; $e.healthy = $true }
+    }
+    $st.exits = $exits
+    Write-UsqueState -State $st
+
+    if ($best.Unique) {
+      Write-Ok ('replaced exit on port {0}: {1} (distinct /64)' -f $port, $best.Ip)
+    } else {
+      Write-Warn ('replaced exit on port {0}: {1} - /64 still shared after {2} attempt(s)' -f $port, $best.Ip, $MaxAttempts)
+    }
+    if (-not (Test-UsqueLaneActive)) { Write-Err 'the lane is no longer active after the replace'; return $false }
+    return [bool]$best.Unique
+  } finally { Exit-UsqueLaneLock $lock }
 }
 
 # warp-cli has no built-in timeout, and the WARP daemon can accept the socket
@@ -7493,6 +7638,12 @@ switch ($cmd) {
     if (Invoke-UsquePoolStart -Count $n -Fresh:$fresh) { exit 0 } else { exit 1 }
   }
   'usque-stop' { if (Invoke-UsquePoolStop) { exit 0 } else { exit 1 } }
+  'usque-replace' {
+    # Re-register one exit in place on its existing port until its egress /64
+    # differs from its siblings. No gateway restart, no fleet drop.
+    $p = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
+    if (Invoke-UsqueExitReplace -Port $p) { exit 0 } else { exit 1 }
+  }
   'usque-auto' { if (Invoke-UsqueAuto) { exit 0 } else { exit 1 } }
   'usque-status' { Show-UsqueStatus; exit 0 }
   'session-resume' {
