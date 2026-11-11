@@ -117,6 +117,7 @@ function Rotate-Log([string]$Path, [int64]$MaxBytes = 20971520) {
 }
 
 function Start-Gateway {
+  [void](Repair-StaleUsqueLane)
   $existing = Get-GatewayPid
   if ($existing) {
     $h = Get-Health
@@ -6233,6 +6234,23 @@ function Test-UsqueLaneActive {
     if ($p -and $p.ProcessName -eq 'usque') { return $true }
   }
   return $false
+}
+
+# A reboot or a hard crash leaves usque-pool.json saying enabled while the
+# loopback exits are gone and config.json still points at them. Repair that
+# before the gateway is spawned, or it starts against dead proxies and never
+# becomes ready. A live lane is left untouched.
+function Repair-StaleUsqueLane {
+  param([string]$ConfigPath = $config, [string]$StatePath = $script:UsqueStatePath)
+  $st = Read-UsqueState -Path $StatePath
+  if (-not $st -or -not [bool]$st.enabled) { return $false }
+  if (Test-UsqueLaneActive -Path $StatePath) { return $false }
+  if ($st.prev -and $null -ne $st.prev.proxies) {
+    try { [void](Restore-GatewayProxies -ConfigPath $ConfigPath -Snapshot $st.prev) } catch {}
+  }
+  try { $st.enabled = $false; Write-UsqueState -State $st -Path $StatePath } catch {}
+  Write-Warn 'usque lane was recorded active but no exit is alive; restored the gateway proxies'
+  return $true
 }
 
 function ConvertTo-UsqueProxyLines {

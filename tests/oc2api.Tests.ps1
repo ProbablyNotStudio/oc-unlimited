@@ -1862,12 +1862,39 @@ Describe 'usque MASQUE lane helpers' {
     $oc | Should Match '(?s)function Stop-UsquePool.*?Status update:\\s\*Connected'
     $oc | Should Match 'the route supervisor will retry'
   }
+  It 'restores the proxy snapshot when the lane is recorded but dead' {
+    $dir = Join-Path $TestDrive 'repair'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $cfg = Join-Path $dir 'config.json'
+    $statePath = Join-Path $dir 'usque-pool.json'
+    $text = "{`r`n  `"proxies`": [ `"socks5://127.0.0.1:41100`" ],`r`n  `"proxyfile`": `"`"`r`n}`r`n"
+    [IO.File]::WriteAllText($cfg, $text, (New-Object System.Text.UTF8Encoding($true)))
+    Write-UsqueState -Path $statePath -State ([pscustomobject]@{
+      enabled = $true; count = 1
+      exits = @([pscustomobject]@{ pid = 999999; port = 41100; healthy = $true })
+      prev = [pscustomobject]@{ proxies = @('direct'); proxyfile = '' }
+    })
+    Repair-StaleUsqueLane -ConfigPath $cfg -StatePath $statePath | Should Be $true
+    $back = Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json
+    (@($back.proxies) -join ',') | Should Be 'direct'
+    [string]$back.proxyfile | Should Be ''
+    (Read-UsqueState -Path $statePath).enabled | Should Be $false
+  }
+  It 'leaves a disabled lane alone' {
+    $dir = Join-Path $TestDrive 'repair-off'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $cfg = Join-Path $dir 'config.json'
+    $statePath = Join-Path $dir 'usque-pool.json'
+    [IO.File]::WriteAllText($cfg, "{`"proxies`":[`"direct`"],`"proxyfile`":`"`"}", (New-Object System.Text.UTF8Encoding($false)))
+    Write-UsqueState -Path $statePath -State ([pscustomobject]@{ enabled = $false; count = 0; exits = @() })
+    Repair-StaleUsqueLane -ConfigPath $cfg -StatePath $statePath | Should Be $false
+    ((Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json).proxies -join ',') | Should Be 'direct'
+  }
   It 'is wired into dispatch and the supervisor' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
     $oc | Should Match "'usque-pool'"
     $oc | Should Match "'usque-stop'"
     $oc | Should Match "'usque-status'"
     $oc | Should Match 'function Start-UsquePool'
+    $oc | Should Match '(?s)function Start-Gateway.*?Repair-StaleUsqueLane'
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
     $sv | Should Match 'function Test-UsqueLaneActive'
     $sv | Should Match 'usque lane active; route supervisor leaving WARP stopped'

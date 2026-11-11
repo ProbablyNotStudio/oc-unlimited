@@ -2,6 +2,14 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.3.1] - 2026-11-11
+
+### Fixed
+
+- A reboot or hard crash while the usque lane was recorded `enabled` left `config.json` on loopback exits that no longer existed, so the gateway started against dead proxies and never reported ready. `Start-Gateway` now runs `Repair-StaleUsqueLane` first: if the marker says enabled but no `usque` exit PID is alive, it restores the `prev` proxy snapshot, sets `enabled=false`, and warns. A lane with a live exit is left untouched.
+- Verified live on the UDP-blocked connection: a synthetic `enabled=true` marker with a dead exit restored `proxies: ["direct"]`, cleared the flag, and left the running gateway healthy.
+- Suite: 262 Pester tests passing.
+
 ## [v1.3.0] - 2026-11-11
 
 ### Added
