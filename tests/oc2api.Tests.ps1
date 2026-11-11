@@ -3472,4 +3472,73 @@ Describe 'gateway stop reports failure instead of faking success' {
   }
 }
 
+Describe 'Usque rotation helpers' {
+  It 'is never due when rotation is off' {
+    $s = [pscustomobject]@{ rotate_minutes = 0; last_rotate = 1000 }
+    Get-UsqueRotationDue -State $s -Now 100000 | Should Be $false
+  }
+
+  It 'is due at the interval boundary' {
+    $s = [pscustomobject]@{ rotate_minutes = 30; last_rotate = 1000 }
+    Get-UsqueRotationDue -State $s -Now 2800 | Should Be $true
+  }
+
+  It 'is not due one second before the interval' {
+    $s = [pscustomobject]@{ rotate_minutes = 30; last_rotate = 1000 }
+    Get-UsqueRotationDue -State $s -Now 2799 | Should Be $false
+  }
+
+  It 'honours an explicit interval override' {
+    $s = [pscustomobject]@{ rotate_minutes = 0; last_rotate = 1000 }
+    Get-UsqueRotationDue -State $s -Now 1300 -RotateMinutes 5 | Should Be $true
+  }
+
+  It 'picks the exit with the oldest replacement' {
+    $exits = @(
+      [pscustomobject]@{ port = 1; replaced_at = 500 },
+      [pscustomobject]@{ port = 2; replaced_at = 100 },
+      [pscustomobject]@{ port = 3; replaced_at = 900 }
+    )
+    (Select-UsqueRotationTarget -Exits $exits).port | Should Be 2
+  }
+
+  It 'treats an exit with no timestamp as the oldest' {
+    $exits = @(
+      [pscustomobject]@{ port = 1; replaced_at = 500 },
+      [pscustomobject]@{ port = 2 }
+    )
+    (Select-UsqueRotationTarget -Exits $exits).port | Should Be 2
+  }
+}
+
+Describe 'Usque maintenance wiring' {
+  It 'defaults to eight exits' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'UsqueDefaultExits = 8'
+  }
+
+  It 'exposes usque-maintain in dispatch and usage' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match "'usque-maintain'"
+    $oc | Should Match 'usque-maintain \[rotate-min\]'
+  }
+
+  It 'lets replace reuse the caller lane lock' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match '(?s)function Invoke-UsqueExitReplace.*?\[switch\]\$NoLock'
+  }
+
+  It 'records rotation metadata on the exit and the lane' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'created_at = \[DateTimeOffset\]::Now\.ToUnixTimeSeconds\(\)'
+    $oc | Should Match 'rotate_minutes\s+= \$script:UsqueRotateMinutes'
+  }
+
+  It 'supervisor maintains the live lane' {
+    $wf = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\warp-failover.ps1'))
+    $wf | Should Match 'Invoke-UsqueMaintainChild'
+    $wf | Should Match 'usque-maintain'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

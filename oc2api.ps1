@@ -6495,9 +6495,13 @@ $script:UsqueStatePath    = Join-Path $root 'usque-pool.json'
 $script:UsqueAutoStatePath = Join-Path $root 'usque-auto.json'
 $script:UsqueWarpService  = 'CloudflareWARP'
 $script:UsqueBasePort     = 41100
-$script:UsqueDefaultExits = 6
+$script:UsqueDefaultExits = 8
 $script:UsqueMaxExits     = 12
 $script:UsqueAutoCooldownSec = 600
+# Replace one healthy exit every N minutes so a /64 that the upstream has
+# already burned is refreshed before the whole fleet sits in its cooldown.
+# 0 disables timed rotation; usque-replace still works by hand.
+$script:UsqueRotateMinutes = 30
 
 # Start/stop rewrite config.json, stop or start the WARP service, and replace the
 # whole exit set. A manual run and the supervisor's auto rebuild can overlap (they
@@ -6586,6 +6590,82 @@ function Test-UsqueLaneActive {
     if ($p -and $p.ProcessName -eq 'usque') { return $true }
   }
   return $false
+}
+
+# Per-exit liveness and recovery helpers. The lane is only as good as its
+# weakest exit: a dead pid silently removes one egress /64 while the gateway
+# still lists its port.
+function Test-UsqueExitAlive {
+  param($Exit)
+  if (-not $Exit) { return $false }
+  $procId = 0
+  if (-not [int]::TryParse([string]$Exit.pid, [ref]$procId) -or $procId -le 0) { return $false }
+  $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+  return [bool]($p -and $p.ProcessName -eq 'usque')
+}
+
+# Restart an exit on its existing config and port, then prove it still carries
+# WARP traffic. A fresh registration is slower and may land on the same /64,
+# so use this before Invoke-UsqueExitReplace.
+function Restart-UsqueExit {
+  param($Exit, [string]$Exe, [string]$LogDir)
+  if (-not $Exit -or -not $Exit.config) { return $null }
+  $cfg = [string]$Exit.config
+  if (-not (Test-Path -LiteralPath $cfg)) { return $null }
+  $port = [int]$Exit.port
+  if ($port -le 0) { return $null }
+  Write-Info ("  exit {0}: restarting on port {1}" -f $Exit.index, $port)
+  $proc = Start-UsqueExit -Exe $Exe -ConfigPath $cfg -Port $port -LogDir $LogDir
+  if (-not $proc) { return $null }
+  if (-not (Wait-UsquePort -Port $port -TimeoutSec 20)) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    return $null
+  }
+  $probe = Test-UsqueExit -Port $port
+  if (-not $probe.Ok) {
+    Start-Sleep -Seconds 3
+    $probe = Test-UsqueExit -Port $port
+  }
+  if (-not $probe.Ok) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    return $null
+  }
+  return [pscustomobject]@{
+    Pid    = $proc.Id
+    Ip     = [string]$probe.Ip
+    Subnet = (Get-UsqueSubnet64 ([string]$probe.Ip))
+  }
+}
+
+function Get-UsqueRotationDue {
+  param($State, [int64]$Now = 0, [int]$RotateMinutes = -1)
+  if (-not $State) { return $false }
+  if ($RotateMinutes -lt 0) {
+    $RotateMinutes = 0
+    if ($null -ne $State.rotate_minutes) { $RotateMinutes = [int]$State.rotate_minutes }
+  }
+  if ($RotateMinutes -le 0) { return $false }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $last = [int64]0
+  if ($null -ne $State.last_rotate) { $last = [int64]$State.last_rotate }
+  return (($Now - $last) -ge ([int64]$RotateMinutes * 60))
+}
+
+# Oldest identity first. An exit with no timestamps (state written before this
+# version) sorts first so the fleet converges on one rotation per maintenance
+# pass instead of rotating everything at once.
+function Select-UsqueRotationTarget {
+  param($Exits)
+  $best = $null
+  $bestAt = [int64]::MaxValue
+  foreach ($e in @($Exits)) {
+    if (-not $e) { continue }
+    $at = [int64]-1
+    if ($null -ne $e.replaced_at) { $at = [int64]$e.replaced_at }
+    elseif ($null -ne $e.created_at) { $at = [int64]$e.created_at }
+    if (-not $best -or $at -lt $bestAt) { $best = $e; $bestAt = $at }
+  }
+  return $best
 }
 
 # A reboot or a hard crash leaves usque-pool.json saying enabled while the
@@ -6913,6 +6993,7 @@ function Start-UsquePool {
       $usedPorts += $port
       $exits += [pscustomobject]@{
         index = $i; port = $port; pid = $proc.Id; config = $cfg; ip = ''; healthy = $false
+        created_at = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       }
     }
 
@@ -6927,6 +7008,8 @@ function Start-UsquePool {
       created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       count               = @($exits).Count
       base_port           = $script:UsqueBasePort
+      rotate_minutes      = $script:UsqueRotateMinutes
+      last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
       gateway_was_running = $gatewayWasRunning
       prev                = $prevSnapshot
@@ -6977,6 +7060,8 @@ function Start-UsquePool {
       created             = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       count               = @($healthy).Count
       base_port           = $script:UsqueBasePort
+      rotate_minutes      = $script:UsqueRotateMinutes
+      last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
       gateway_was_running = $gatewayWasRunning
       prev                = $prevSnapshot
@@ -7027,10 +7112,13 @@ function Start-UsquePool {
 # /64 differs from every sibling (or the attempts run out, in which case the
 # working-but-colliding exit is kept rather than leaving the lane short).
 function Invoke-UsqueExitReplace {
-  param([int]$Port = 0, [int]$MaxAttempts = 6)
+  param([int]$Port = 0, [int]$MaxAttempts = 6, [switch]$NoLock)
   if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
-  $lock = Enter-UsqueLaneLock -Label 'usque-replace'
-  if (-not $lock) { Write-Err 'usque lane: another start/stop is still running; not replacing'; return $false }
+  $lock = $null
+  if (-not $NoLock) {
+    $lock = Enter-UsqueLaneLock -Label 'usque-replace'
+    if (-not $lock) { Write-Err 'usque lane: another start/stop is still running; not replacing'; return $false }
+  }
   try {
     $st = Read-UsqueState
     if (-not $st -or -not [bool]$st.enabled) { Write-Err 'usque lane is not active; nothing to replace'; return $false }
@@ -7123,7 +7211,7 @@ function Invoke-UsqueExitReplace {
     }
 
     foreach ($e in $exits) {
-      if ([int]$e.port -eq $port) { $e.pid = $best.Pid; $e.config = $best.Config; $e.ip = $best.Ip; $e.healthy = $true }
+      if ([int]$e.port -eq $port) { $e.pid = $best.Pid; $e.config = $best.Config; $e.ip = $best.Ip; $e.healthy = $true; $e.replaced_at = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
     }
     $st.exits = $exits
     Write-UsqueState -State $st
@@ -7135,6 +7223,79 @@ function Invoke-UsqueExitReplace {
     }
     if (-not (Test-UsqueLaneActive)) { Write-Err 'the lane is no longer active after the replace'; return $false }
     return [bool]$best.Unique
+  } finally { if ($lock) { Exit-UsqueLaneLock $lock } }
+}
+
+# Keep the running lane honest without rebuilding it: bring back dead exits on
+# their existing configs first, replace only what cannot be revived, then spend
+# at most one rotation on the oldest identity. One lane lock for the whole pass.
+function Invoke-UsqueMaintain {
+  param([int]$RotateMinutes = -1, [switch]$NoRotate)
+  $lock = Enter-UsqueLaneLock -Label 'usque-maintain'
+  if (-not $lock) { Write-Info 'usque lane: another transition is running; skipping maintenance'; return $true }
+  try {
+    $st = Read-UsqueState
+    if (-not $st -or -not [bool]$st.enabled) { return $true }
+    $exits = @($st.exits)
+    if ($exits.Count -eq 0) { return $true }
+    $exePath = Get-UsqueExe
+    if (-not $exePath) { Write-Err 'usque maintain: binary unavailable'; return $false }
+    $logDir = Join-Path $script:UsqueAccountsDir 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+
+    # Old state has no rotation fields. Adopt the current time as the baseline so
+    # the first maintenance pass does not rotate merely because the file is old.
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $baselined = $false
+    if ($null -eq $st.rotate_minutes) {
+      $st | Add-Member -NotePropertyName rotate_minutes -NotePropertyValue $script:UsqueRotateMinutes -Force
+      $baselined = $true
+    }
+    if ($null -eq $st.last_rotate -or [int64]$st.last_rotate -le 0) {
+      $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue $now -Force
+      $baselined = $true
+    }
+    if ($baselined) { Write-UsqueState -State $st }
+
+    $replacedPorts = @()
+    foreach ($e in $exits) {
+      try {
+        if (Test-UsqueExitAlive -Exit $e) { continue }
+        Write-Warn ("  exit {0}: pid {1} is gone; restarting on port {2}" -f $e.index, $e.pid, $e.port)
+        $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
+        if ($r) {
+          $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
+          $replacedPorts += [int]$e.port
+          Write-Ok ("  exit {0}: back up on {1} -> {2}" -f $e.index, $e.port, $r.Ip)
+          continue
+        }
+        Write-Warn ("  exit {0}: same-config restart failed; replacing its /64" -f $e.index)
+        if (Invoke-UsqueExitReplace -Port ([int]$e.port) -NoLock -MaxAttempts 4) {
+          $replacedPorts += [int]$e.port
+        }
+      } catch {
+        Write-Warn ("  exit {0}: maintenance error: {1}" -f $e.index, $_.Exception.Message)
+      }
+    }
+    if ($replacedPorts.Count -gt 0) { $st = Read-UsqueState }
+
+    if (-not $NoRotate -and (Get-UsqueRotationDue -State $st -RotateMinutes $RotateMinutes)) {
+      $target = Select-UsqueRotationTarget -Exits @($st.exits)
+      if ($target -and ($replacedPorts -notcontains [int]$target.port)) {
+        Write-Info ("  rotating exit {0} (port {1}) to a fresh /64" -f $target.index, $target.port)
+        if (Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4) {
+          $st = Read-UsqueState
+          if ($st) {
+            $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
+            Write-UsqueState -State $st
+          }
+        }
+      }
+    }
+    return $true
+  } catch {
+    Write-Warn ('usque maintenance failed: ' + $_.Exception.Message)
+    return $false
   } finally { Exit-UsqueLaneLock $lock }
 }
 
@@ -7692,6 +7853,13 @@ switch ($cmd) {
     $p = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
     if (Invoke-UsqueExitReplace -Port $p) { exit 0 } else { exit 1 }
   }
+  'usque-maintain' {
+    # Reconcile dead exits, then rotate at most one /64 per pass. Safe to run
+    # while the lane is live: no gateway restart, no fleet sweep.
+    $rot = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { -1 }
+    $noRot = @($rest | Where-Object { $_ -match '(?i)^-?-?no-?rotate$' }).Count -gt 0
+    if (Invoke-UsqueMaintain -RotateMinutes $rot -NoRotate:$noRot) { exit 0 } else { exit 1 }
+  }
   'usque-auto' { if (Invoke-UsqueAuto) { exit 0 } else { exit 1 } }
   'usque-status' { Show-UsqueStatus; exit 0 }
   'session-resume' {
@@ -7714,7 +7882,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [-Fresh]|usque-stop|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [-Fresh]|usque-stop|usque-maintain [rotate-min] [-NoRotate]|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

@@ -2,6 +2,21 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.8.0] - 2026-11-11
+
+### Added
+
+- **`usque-maintain [rotate-min] [-NoRotate]`** reconciles the live lane without rebuilding it. Dead exits are restarted on their existing config and loopback port first; only an exit that cannot be revived is replaced, and then at most once per pass. One lane lock covers the whole pass, and `Invoke-UsqueExitReplace` gained `-NoLock` so maintain does not deadlock on its own mutex.
+- **Timed `/64` refresh.** The lane now records `rotate_minutes` (default 30) and `last_rotate`, plus `created_at`/`replaced_at` per exit. When the window elapses, maintenance replaces the oldest identity with a fresh one, which moves that exit off a burned egress block without touching the gateway or the rest of the fleet. `rotate_minutes = 0` or `-NoRotate` disables it. State written by older versions is baselined on the first pass instead of rotating immediately.
+- **Supervisor maintenance.** `warp-failover.ps1` runs `usque-maintain` as a bounded child every 300s while the lane is active, so a crashed exit no longer hides behind `Test-UsqueLaneActive`'s "any live pid" check.
+- **`tools\usque-capacity.ps1`** measures free-lane capacity across exits. Distinct `x-session-id` values per session, per-session stop at the first 429, CSV plus a per-session first-429 summary. It prints the plan and exits unless `-Run` is given, since the run spends quota.
+- Default lane width is now 8 exits (`UsqueDefaultExits`), still capped at 12.
+
+### Verified
+
+- Pester 307/307 (11 new tests: rotation due/override, oldest-target selection, missing-timestamp ordering, default width, dispatch/usage, `-NoLock`, state metadata, supervisor wiring).
+- The maintenance path is read-only when every exit is alive and the rotation window has not elapsed.
+
 ## [v1.7.2] - 2026-11-11
 
 ### Fixed

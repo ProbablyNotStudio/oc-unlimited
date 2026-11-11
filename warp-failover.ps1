@@ -167,6 +167,44 @@ function Invoke-UsqueAutoChild {
   return $false
 }
 
+# The lane is live, so the supervisor's remaining job is keeping it honest:
+# revive dead exits and refresh one burned /64 every rotation window. Bounded
+# like the auto child so a stuck maintenance pass cannot stop the WARP poll.
+function Invoke-UsqueMaintainChild {
+  $oc = Join-Path $Root 'oc2api.ps1'
+  if (-not (Test-Path -LiteralPath $oc)) { return $false }
+  $stem = Join-Path $env:TEMP ('oc-usque-maintain-' + $PID)
+  $outFile = $stem + '.out'
+  $errFile = $stem + '.err'
+  $code = -1
+  try {
+    $proc = Start-Process -FilePath 'powershell.exe' `
+      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $oc, 'usque-maintain') `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if (-not $proc.WaitForExit(180000)) {
+      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      Write-RouteLog 'usque maintain failed: child exceeded 180s'
+      return $false
+    }
+    $code = [int]$proc.ExitCode
+  } catch {
+    Write-RouteLog ('usque maintain failed to launch: ' + $_.Exception.Message)
+    return $false
+  }
+  $tail = ''
+  foreach ($f in @($outFile, $errFile)) {
+    if ($tail) { break }
+    try { $tail = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue | Where-Object { $_.Trim() }) | Select-Object -Last 1 } catch {}
+  }
+  try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
+  if ($code -eq 0) {
+    if ($tail -and $tail -match '(?i)rotat|restart|back up|replac') { Write-RouteLog ('usque maintain: ' + ("$tail").Trim()) }
+    return $true
+  }
+  Write-RouteLog ("usque maintain failed (exit {0}): {1}" -f $code, ("$tail").Trim())
+  return $false
+}
+
 function Get-WgcfAccountState {
   if (-not (Test-Path -LiteralPath $WgcfStatePath)) { return $null }
   try {
@@ -652,6 +690,10 @@ try {
       if (-not $script:UsqueLogAt -or ((Get-Date) - $script:UsqueLogAt).TotalSeconds -ge 300) {
         Write-RouteLog 'usque lane active; route supervisor leaving WARP stopped'
         $script:UsqueLogAt = Get-Date
+        # Revive dead exits and refresh one /64 per rotation window. Runs as a
+        # child so the poll loop keeps its own 300s cadence and never blocks on
+        # a slow registration.
+        [void](Invoke-UsqueMaintainChild)
       }
       Start-Sleep -Seconds $PollSeconds
       continue
