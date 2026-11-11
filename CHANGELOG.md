@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.4.1] - 2026-11-11
+
+### Fixed
+
+- A non-elevated panel (manual launch instead of the logon task) skipped `Ensure-RouteSupervisor` with no trace, so a missing route supervisor looked like a silent failure. It now writes one `route supervisor not started: panel is not elevated` line to `oc-unlimited-gui.log`.
+
 ## [v1.4.0] - 2026-11-11
 
 ### Added

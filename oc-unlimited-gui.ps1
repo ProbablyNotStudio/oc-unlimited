@@ -396,6 +396,7 @@ $script:Pending = $null
 $script:MgrQueue = New-Object System.Collections.ArrayList
 $script:MgrQueueMax = 8
 $script:SupervisorCheckLast = 0
+$script:SupervisorElevationWarned = $false
 
 $models = @()
 if (Test-Path $script:ModelsFile) {
@@ -1783,7 +1784,16 @@ try {
 # Without this a supervisor started before a fix keeps running the old logic
 # until the next reboot. Throttled so the 3s status timer cannot thrash.
 function Ensure-RouteSupervisor {
-  if (-not (Test-Elevated)) { return }
+  # A medium-integrity panel cannot stop/start WARP, so it must not own the
+  # supervisor. Say so once instead of skipping silently: a manual (non-elevated)
+  # launch otherwise looks like the panel simply never started one.
+  if (-not (Test-Elevated)) {
+    if (-not $script:SupervisorElevationWarned) {
+      $script:SupervisorElevationWarned = $true
+      Log 'route supervisor not started: panel is not elevated (use the OpenCode Unlimited logon task)'
+    }
+    return
+  }
   # A startup restore owns the tunnel; launching the supervisor now would see a
   # missing tunnel and start counting failures toward a WARP failover.
   if ($script:ResumeWgcfPending) { return }
