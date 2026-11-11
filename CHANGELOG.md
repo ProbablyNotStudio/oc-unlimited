@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.1.1] - 2026-11-11
+
+### Changed
+
+- README front page restructured for a first-time reader: "At a glance" summary, a table of contents, "Quick start", "How it works", and "Layout" up front; the command list became three scannable tables ("Run it", "Check it", "Tune it"); added "Turn it off / back on" and "Dashboard" sections. Corrected stale claims (wgcf registration is serial with backoff, activation uses WireGuard, dashboard password is set via `webui-password` and `config.json` only stores the hash).
+
 ## [v1.1.0] - 2026-11-11
 
 ### Added

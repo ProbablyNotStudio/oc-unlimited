@@ -7,7 +7,36 @@ through the **anonymous lane** and rotates its own **userspace Cloudflare WARP
 IPv6 exits**. Wire your OpenCode at it and `deepseek-v4.1-flash-free`,
 `big-pickle`, `glm-5.3-flash-free` and friends just answer.
 
-## Install (Windows 10/11 x64, one click)
+## At a glance
+
+| | |
+|---|---|
+| **What you get** | A local OpenAI-compatible gateway serving OpenCode's free models, with automatic IPv6 egress rotation so the free quota keeps refreshing. |
+| **Needs** | Windows 10/11 x64, PowerShell, outbound **UDP 2408**, and `OpenCode`. `setup.cmd` installs the rest (Node, WireGuard, WARP, the gateway binary). |
+| **Cost** | Free. No account, token, or API key. |
+| **Default model** | `opencode-unlimited/deepseek-v4.1-flash-free` |
+| **Everyday use** | `oc2api.cmd start` then use OpenCode normally. The panel (`OpenCode Unlimited.cmd`) is optional. |
+| **Turn it off** | Double-click `oc-off.cmd` (back to your ISP IP). `oc-on.cmd` brings it back. |
+
+## Contents
+
+- [Quick start](#quick-start-windows-1011-x64) — one double-click
+- [How it works](#how-it-works) — why a fresh `/64` = a fresh quota
+- [Layout](#layout) — what the files are
+- [Everyday commands](#everyday-commands) — the commands you actually use
+- [Turn it off / back on](#turn-it-off--back-on) — public IP vs oc-unlimited
+- [Dashboard](#dashboard) — the local web UI
+- [Diagnostics](#diagnostics) — `doctor`, `support`, `queue`
+- [OpenCode wiring](#opencode-wiring) — the provider block
+- [OpenCode plugin](#opencode-plugin-oc-quota) — the TUI footer and commands
+- [Capacity tuning](#capacity-tuning-measured) — measured numbers and knobs
+- [GUI controls](#gui-controls) — the panel buttons
+- [Config knobs](#config-knobs-configjson) — `config.json`
+- [Session picker](#session-picker--auto-continue) — resume a chat
+- [wgcf rotation](#wgcf-multi-account-warp-rotation) — the optional account pool
+- [Notes](#notes) — limits and gotchas
+
+## Quick start (Windows 10/11 x64)
 
 Clone the repository or copy/unzip the folder anywhere you like, for example
 `%USERPROFILE%\oc-unlimited`:
@@ -42,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File setup.ps1 -Repair     :: fix config, wi
 powershell -ExecutionPolicy Bypass -File setup.ps1 -NoDownload :: skip network installs
 ```
 
-## Why this works when IP rotation alone didn't
+## How it works
 
 The free quota upstream is scoped to the **egress block**, not to your account
 and not to a single address:
@@ -81,51 +110,86 @@ Gateway log for one request:
 
 ```
 oc-unlimited\
+  setup.cmd / setup.ps1                one-click installer (idempotent)
   config.example.json                  template; setup.ps1 seeds config.json from it
   config.json                          generated gateway config (local key + WARP pool)
   models.txt                           free-model list (GUI picker + Test All)
   oc2api.ps1 / oc2api.cmd              start/stop/status/test/logs/run
+  oc-unlimited-gui.ps1                 the panel (OpenCode Unlimited.cmd)
+  oc-off.cmd / oc-on.cmd               switch the egress off / back on
+  tools\oc-egress.ps1                  implementation behind oc-off/oc-on (off|on|status)
+  plugins\oc-quota\                    OpenCode footer / quota / diag plugin
   oc2api.log / oc2api.log.err          gateway logs
   oc2api.pid                           running gateway PID
   opencode2api_v1.4.7_windows_amd64\
     opencode2api.exe                   the gateway (v1.4.7, sha256-verified)
 ```
 
-## Use
+## Everyday commands
 
-```bat
-cd /d "%USERPROFILE%\oc-unlimited"    :: adjust to where you extracted the folder
+Run from the project folder (`cd /d "%USERPROFILE%\oc-unlimited"`). The `.cmd`
+wrappers launch a hidden background process and return immediately; to see real
+output and exit codes, call the script directly:
+`powershell -NoProfile -ExecutionPolicy Bypass -File .\oc2api.ps1 <cmd>`.
 
-oc2api.cmd start                 :: start the gateway (background, hidden)
-oc2api.cmd status                :: WARP pool + exposed models
-oc2api.cmd test big-pickle       :: one-shot prompt through the gateway
-oc2api.cmd testall               :: try every model in models.txt
-oc2api.cmd warp-diag             :: WARP pool + /64 exit diversity
-oc2api.cmd doctor                :: read-only health/consistency check (exit 1 on FAIL)
-oc2api.cmd doctor --json         :: same checks as JSON (exit still reflects FAIL)
-oc2api.cmd doctor --fix          :: repair pid/key/models drift + temp leftovers only
-oc2api.cmd support               :: redacted diagnostics zip in support\
-oc2api.cmd doctor-schedule install :: weekly Sunday 03:00 doctor + testall task
-oc2api.cmd queue start           :: Node sidecar on :8082 (4 concurrent, 32 deep)
-oc2api.cmd queue on|off          :: route opencode.jsonc through the queue / back
-oc2api.cmd autoscale             :: refill the clean wgcf inventory when it drops to 5
-oc2api.cmd wgcf-inventory        :: same sweep, on demand ([-DryRun] [-Force])
-oc2api.cmd webui-password <pw>   :: store dashboard password for idle-safe rotations
-oc2api.cmd wgcf-list             :: clean inventory count + per-account status
-oc2api.cmd proxies-test          :: validate proxies.txt
-oc2api.cmd logs                  :: tail the log
-oc2api.cmd restart               :: bounce it
-oc2api.cmd stop                  :: stop it
-oc2api.cmd run                   :: ensure it is up, then open OpenCode
-oc2api.cmd run "C:\path\to\project" --continue
-```
+**Run it**
+
+| Command | Does |
+|---|---|
+| `oc2api.cmd start` | Start the gateway (waits for `/healthz`, fails loudly if WARP cannot init) |
+| `oc2api.cmd status` | Show WARP pool, exposed models, and whether it is ready |
+| `oc2api.cmd restart` / `oc2api.cmd stop` | Bounce / stop the gateway |
+| `oc2api.cmd run` | Ensure it is up, then open OpenCode |
+| `oc2api.cmd run "C:\path\to\project" --continue` | Same, in a specific folder/session |
+| `OpenCode Unlimited.cmd` | Open the GUI panel (tray-capable) |
+
+**Check it**
+
+| Command | Does |
+|---|---|
+| `oc2api.cmd test <model>` | One-shot prompt through the gateway |
+| `oc2api.cmd testall` | Try every model in `models.txt` |
+| `oc2api.cmd doctor` | Read-only health/consistency check (exit 1 on FAIL) |
+| `oc2api.cmd doctor --json` | Same checks as JSON |
+| `oc2api.cmd doctor --fix` | Repair only pid/key/models drift + temp leftovers |
+| `oc2api.cmd warp-diag` | WARP pool + distinct `/64` exits |
+| `oc2api.cmd logs` | Tail the gateway log |
+| `oc2api.cmd support` | Redacted diagnostics zip in `support\` |
+
+**Tune it (optional)**
+
+| Command | Does |
+|---|---|
+| `oc2api.cmd fresh [model] [cycles]` | Rotate the system WARP block until the real client answers 200 |
+| `oc2api.cmd wgcf-inventory` | Keep the clean account pool at target (refill at low water) |
+| `oc2api.cmd autoscale` | Same sweep, scheduler-style |
+| `oc2api.cmd wgcf-list` | Clean inventory count + per-account status |
+| `oc2api.cmd queue start` / `queue on` | Node queue sidecar on `:8082` (4 concurrent, 32 deep) |
+| `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 
 `start` waits for `/healthz` to report ready (WARP registration takes a few
 seconds) and fails loudly instead of silently falling back.
 
-Dashboard / config UI while it runs: <http://127.0.0.1:8081> (`admin` /
-`change-this-admin-password`). Change it in `config.json` -> `webui` before
-moving `webui.listen` off `127.0.0.1`.
+## Turn it off / back on
+
+`oc-off.cmd` returns you to your normal public IP; `oc-on.cmd` brings
+oc-unlimited back. Neither touches the logon task, so a reboot still behaves
+normally.
+
+| File | Does |
+|---|---|
+| `oc-off.cmd` | Stop the panel, remove the wgcf tunnel, stop the gateway, disconnect WARP, then print your public IP. Self-elevates (UAC) because removing the tunnel service needs admin. |
+| `oc-on.cmd` | Launch the panel (starts the gateway and its WARP pool) and wait for `/healthz`. No-op if the panel is already running. |
+
+Add `-DryRun` to preview, or run `tools\oc-egress.ps1 -Mode status` to inspect
+tunnel / gateway / WARP / public IP without changing anything.
+
+## Dashboard
+
+While the gateway runs, the local web UI is at <http://127.0.0.1:8081>
+(username `admin`). `config.json` only holds an argon2 hash, so set or rotate
+the password with `oc2api.cmd webui-password <pw>` (kept outside the repo).
+Do that before moving `webui.listen` off `127.0.0.1`.
 
 ## Diagnostics
 
@@ -500,15 +564,16 @@ The GUI has matching buttons: **⬇ wgcf Download**, **📝 wgcf Register**,
 rotation first before falling back to warp-cli.
 
 Notes:
-- `wgcf-register` registers up to 4 accounts in parallel (each in its own
-  directory), then retries any parallel failure once sequentially, so a burst
-  rate-limit does not lose the batch.
-- wgcf accounts are stored in `wgcf-accounts/account_NN/` with their
+- `wgcf-register` adds to the existing pool (retries failed slots first, then
+  extends past the high-water index). Registration is serial by default because
+  Cloudflare throttles the registration API per source IP; failures retry with
+  backoff and a shared on-disk gate, so the panel, a manual run, and autoscale
+  back off from the same window.
+- wgcf accounts live in `wgcf-accounts/account_NN/` with their
   `wgcf-account.toml` and `wgcf-profile.conf` (WireGuard config).
-- WireGuard client is not required — wgcf registers via Cloudflare's API
-  directly. Activation uses `warp-cli connect` (must be installed).
-- If you install the WireGuard Windows client, you can manually import
-  `wgcf-profile.conf` for standalone tunnel use.
+- Activation uses WireGuard (`wgcf-setup` installs it), so each account puts its
+  own `/64` on the wire; in `warp-cli` mode the profiles are not used and
+  rotation falls back to `warp-cli`.
 
 ### Clean inventory (5 stored, refill at 4)
 
