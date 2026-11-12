@@ -3716,4 +3716,99 @@ Describe 'Usque lane cleanup (v1.9.3)' {
   }
 }
 
+Describe 'Usque standby pool and pressure rotation (v1.10.0)' {
+  It 'picks the oldest valid standby and ignores empty or temp files' {
+    $dir = Join-Path $env:TEMP ('oc-standby-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    try {
+      Set-Content -LiteralPath (Join-Path $dir 'standby-20260101000000.json') -Value '{"private_key":"k"}' -Encoding ASCII
+      Start-Sleep -Milliseconds 30
+      Set-Content -LiteralPath (Join-Path $dir 'standby-20260102000000.json') -Value '{"private_key":"k2"}' -Encoding ASCII
+      Set-Content -LiteralPath (Join-Path $dir 'standby-20260103000000.json') -Value '' -Encoding ASCII
+      Set-Content -LiteralPath (Join-Path $dir 'standby-20260104000000.tmp') -Value '{"private_key":"x"}' -Encoding ASCII
+      (Split-Path -Leaf (Get-UsqueStandbyConfig -Dir $dir)) | Should Be 'standby-20260101000000.json'
+      (Get-UsqueStandbyCount -Dir $dir) | Should Be 2
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+
+  It 'moves a standby into place and reports it consumed' {
+    $dir = Join-Path $env:TEMP ('oc-standby-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $oldDir = $script:UsqueStandbyDir
+    try {
+      $script:UsqueStandbyDir = $dir
+      $src = Join-Path $dir 'standby-20260101000000.json'
+      Set-Content -LiteralPath $src -Value '{"private_key":"k"}' -Encoding ASCII
+      $dst = Join-Path $dir 'exit-replace-1.json'
+      (Move-UsqueStandbyInto -Destination $dst) | Should Be $dst
+      (Test-Path -LiteralPath $dst) | Should Be $true
+      (Test-Path -LiteralPath $src) | Should Be $false
+    } finally {
+      $script:UsqueStandbyDir = $oldDir
+      Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  It 'refills at most one identity per pass' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'function Invoke-UsqueStandbyRefill'
+    $oc | Should Match '(?s)if \(-not \$Force -and \(Get-UsqueStandbyCount -Dir \$dir\) -ge \$Target\) \{ return 0 \}'
+    $oc | Should Match 'standby: pre-registered'
+    $oc | Should Match 'Invoke-UsqueStandbyRefill \| Out-Null'
+  }
+
+  It 'prefers a standby identity on the first replace attempt' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match '(?s)if \(\$attempt -eq 1\) \{\s*\$cfg = Move-UsqueStandbyInto -Destination \$cfgPath'
+    $oc | Should Match "source = 'standby'"
+    $oc | Should Match 'replace: using a pre-registered standby identity'
+  }
+
+  It 'rotates on pressure and records the cooldown' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'function Test-UsqueUpstreamPressure'
+    $oc | Should Match 'pressure: a recent request failed on the anonymous lane'
+    $oc | Should Match 'last_pressure_rotate'
+    $oc | Should Match 'UsquePressureRotateSeconds'
+  }
+
+  It 'detects anonymous pressure only inside the window' {
+    $tmp = Join-Path $env:TEMP ('oc-pressure-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $oldState = $script:UsqueStatePath
+    try {
+      $script:UsqueStatePath = Join-Path $tmp 'state.json'
+      '{"enabled":true,"exits":[]}' | Set-Content -LiteralPath $script:UsqueStatePath -Encoding ASCII
+      $log = Join-Path $tmp 'oc2api.log'
+      $now = (Get-Date).ToString('o')
+      ('{"time":"' + $now + '","status":429,"error":"FreeUsageLimitError"}') | Set-Content -LiteralPath $log -Encoding UTF8
+      (Test-UsqueUpstreamPressure -Path $log -WindowSeconds 120) | Should Be $true
+      (Test-UsqueUpstreamPressure -Path $log -WindowSeconds 120) | Should Be $false
+      ('{"time":"' + $now + '","status":429,"error":"FreeUsageLimitError"}') | Add-Content -LiteralPath $log -Encoding UTF8
+      (Test-UsqueUpstreamPressure -Path $log -WindowSeconds 120) | Should Be $true
+    } finally {
+      $script:UsqueStatePath = $oldState
+      Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  It 'ignores stale and unrelated log lines' {
+    $tmp = Join-Path $env:TEMP ('oc-pressure-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $oldState = $script:UsqueStatePath
+    try {
+      $script:UsqueStatePath = Join-Path $tmp 'state.json'
+      '{"enabled":true,"exits":[]}' | Set-Content -LiteralPath $script:UsqueStatePath -Encoding ASCII
+      $log = Join-Path $tmp 'oc2api.log'
+      $old = (Get-Date).AddHours(-3).ToString('o')
+      ('{"time":"' + $old + '","status":429,"error":"FreeUsageLimitError"}') | Set-Content -LiteralPath $log -Encoding UTF8
+      ('{"time":"' + (Get-Date).ToString('o') + '","status":500,"error":"upstream"}' + "`n") | Add-Content -LiteralPath $log -Encoding UTF8
+      (Test-UsqueUpstreamPressure -Path $log -WindowSeconds 120) | Should Be $false
+    } finally {
+      $script:UsqueStatePath = $oldState
+      Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

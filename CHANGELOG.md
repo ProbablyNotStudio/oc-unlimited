@@ -2,6 +2,26 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.10.0] - 2026-11-12
+
+### Added
+
+- **Standby identity pool.** Two configs are enrolled ahead of time under `usque-accounts\standby`, so a rotation swaps in a ready identity instead of paying an ~8 s registration inside the swap window. `Invoke-UsqueExitReplace` consumes the oldest standby file first and falls back to a live registration when the swap fails. `usque-standby [refill]` inspects or tops up the pool.
+- **Pressure-driven rotation.** `usque-maintain` tails new bytes of `oc2api.log` and rotates one exit when a recent request hit `FreeUsageLimitError` / `status 429` on the anonymous lane. One rotation per 60 s, shared with the timed rotation, and the window is 120 s, so a single bad minute cannot cycle the fleet. `usque-status` shows the last pressure rotation and the standby count.
+- **Per-exit provenance.** A replaced exit records `source` (`standby` or `register`) and its `subnet`, so state shows how each `/64` arrived.
+
+### Changed
+
+- `usque-maintain` refills the standby pool at most one identity per pass, after the swap, so enrollment rate limits never collide with a rotation.
+
+### Notes
+
+- The probe idea was revised after a control experiment: a brand-new `/64` still answers `429 FreeUsageLimitError` to an unofficial request, so a canary cannot separate "burned block" from "not the official shape". Pressure is inferred from real gateway failures instead. Design and evidence: `docs/usque-probe-lane-design.md`.
+
+### Verified
+
+- New Pester coverage for standby selection (ignores temp/empty files), the refill target and single-registration rule, pressure parsing (in-window hit, stale hit, unrelated status, empty log, truncation reset), and the standby-first replace path.
+
 ## [v1.9.3] - 2026-11-12
 
 ### Fixed

@@ -6491,6 +6491,7 @@ $script:UsqueReleaseUrl   = 'https://github.com/Diniboy1123/usque/releases/downl
 $script:UsqueZipName      = 'usque_4.2.1_windows_amd64.zip'
 $script:UsqueRoot         = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque'
 $script:UsqueAccountsDir  = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque-accounts'
+$script:UsqueStandbyDir   = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque-accounts\standby'
 $script:UsqueStatePath    = Join-Path $root 'usque-pool.json'
 $script:UsqueAutoStatePath = Join-Path $root 'usque-auto.json'
 $script:UsqueWarpService  = 'CloudflareWARP'
@@ -6508,6 +6509,14 @@ $script:UsqueRotateMinutes = 15
 # (TCP/443) is kept as an automatic fallback for networks that drop QUIC.
 $script:UsqueExitMode = 'l4'
 $script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
+# Standby pool: pre-registered identities ready to swap in so a rotation never
+# pays an 8 s registration inside the swap window. Pressure rotation reacts to a
+# client-visible anonymous failure instead of a canary: the free tier answers
+# 429 to any request that is not the official shape, even from a brand-new /64,
+# so a probe cannot tell "burned block" from "not allowed to ask".
+$script:UsqueStandbyTarget = 2
+$script:UsquePressureRotateSeconds = 60
+$script:UsquePressureWindowSeconds = 120
 
 # Start/stop rewrite config.json, stop or start the WARP service, and replace the
 # whole exit set. A manual run and the supervisor's auto rebuild can overlap (they
@@ -6798,6 +6807,128 @@ function Register-UsqueExit {
     if ($attempt -lt 3) { Start-Sleep -Seconds ([int][Math]::Min(30, [Math]::Pow(2, $attempt - 1) * 5)) }
   }
   return $null
+}
+
+# --- standby identities ------------------------------------------------------
+
+function Get-UsqueStandbyDir {
+  if (-not (Test-Path -LiteralPath $script:UsqueStandbyDir)) {
+    New-Item -ItemType Directory -Force -Path $script:UsqueStandbyDir | Out-Null
+  }
+  return $script:UsqueStandbyDir
+}
+
+# A standby file is only usable when it parses and still carries the private key
+# registration wrote. A half-written file from a killed run is ignored.
+function Test-UsqueStandbyFile {
+  param([string]$Path)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
+    return [bool]$j.private_key
+  } catch { return $false }
+}
+
+function Get-UsqueStandbyConfig {
+  param([string]$Dir = '')
+  if (-not $Dir) { $Dir = Get-UsqueStandbyDir }
+  $files = @(Get-ChildItem -LiteralPath $Dir -Filter 'standby-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+  foreach ($f in $files) {
+    if (Test-UsqueStandbyFile -Path $f.FullName) { return $f.FullName }
+  }
+  return $null
+}
+
+function Get-UsqueStandbyCount {
+  param([string]$Dir = '')
+  if (-not $Dir) { $Dir = Get-UsqueStandbyDir }
+  $n = 0
+  foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Filter 'standby-*.json' -File -ErrorAction SilentlyContinue)) {
+    if (Test-UsqueStandbyFile -Path $f.FullName) { $n++ }
+  }
+  return $n
+}
+
+# One registration per call: enrollments are rate-limited upstream, and a refill
+# must never run inside the swap window of a live rotation.
+function Invoke-UsqueStandbyRefill {
+  param([int]$Target = -1, [switch]$Force)
+  if ($Target -lt 0) { $Target = [int]$script:UsqueStandbyTarget }
+  if ($Target -le 0 -and -not $Force) { return 0 }
+  $dir = Get-UsqueStandbyDir
+  if (-not $Force -and (Get-UsqueStandbyCount -Dir $dir) -ge $Target) { return 0 }
+  $exePath = Get-UsqueExe
+  if (-not $exePath) { Write-Warn 'standby: usque executable not found'; return 0 }
+  $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+  $path = Join-Path $dir ('standby-{0}.json' -f $stamp)
+  if (Test-Path -LiteralPath $path) {
+    $path = Join-Path $dir ('standby-{0}-{1}.json' -f $stamp, [Guid]::NewGuid().ToString('N').Substring(0, 6))
+  }
+  $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $path -AccountsDir $script:UsqueAccountsDir
+  if (-not $cfg) { Write-Warn 'standby: registration failed; the next pass retries'; return 0 }
+  Write-Info ('standby: pre-registered {0}' -f (Split-Path -Leaf $cfg))
+  return 1
+}
+
+# Move is atomic on NTFS, so a killed process leaves either a standby file or an
+# exit config, never half of each. Returns the destination when consumed.
+function Move-UsqueStandbyInto {
+  param([string]$Destination)
+  $src = Get-UsqueStandbyConfig
+  if (-not $src) { return $null }
+  try {
+    Move-Item -LiteralPath $src -Destination $Destination -Force -ErrorAction Stop
+    return $Destination
+  } catch {
+    Write-Warn ('standby: could not move {0}: {1}' -f (Split-Path -Leaf $src), $_.Exception.Message)
+    return $null
+  }
+}
+
+# A canary cannot see quota: a brand-new /64 still answers 429 to an unofficial
+# request. The only honest pressure signal is a request the gateway itself made.
+# Tail the log from a persisted offset, look for an anonymous failure inside a
+# short window, and leave the rotation decision to the caller.
+function Test-UsqueUpstreamPressure {
+  param([string]$Path = '', [int]$WindowSeconds = -1, [int]$MaxBytes = 262144)
+  if (-not $Path) { $Path = $logFile }
+  if ($WindowSeconds -lt 0) { $WindowSeconds = [int]$script:UsquePressureWindowSeconds }
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  $st = Read-UsqueState
+  $offset = 0
+  if ($st -and $st.PSObject.Properties['log_offset']) { try { $offset = [long]$st.log_offset } catch { $offset = 0 } }
+  $length = 0
+  try { $length = [long](Get-Item -LiteralPath $Path).Length } catch { return $false }
+  if ($length -lt $offset) { $offset = 0 }
+  if ($offset -eq 0) { $offset = [Math]::Max(0, $length - $MaxBytes) }
+  $text = ''
+  $read = 0
+  try {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $want = [Math]::Min([long]$MaxBytes, $length - $offset)
+      if ($want -gt 0) {
+        $fs.Position = $offset
+        $buf = New-Object byte[] ([int]$want)
+        $read = $fs.Read($buf, 0, [int]$want)
+        $text = [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+      }
+    } finally { $fs.Dispose() }
+  } catch { return $false }
+  if ($st) {
+    $st | Add-Member -NotePropertyName log_offset -NotePropertyValue ($offset + $read) -Force
+    Write-UsqueState -State $st
+  }
+  if (-not $text) { return $false }
+  $cutoff = [DateTimeOffset]::Now.AddSeconds(-1 * $WindowSeconds)
+  foreach ($line in ($text -split "`n")) {
+    if ($line -notmatch 'FreeUsageLimitError|"status":429|"status":403') { continue }
+    $when = $null
+    if ($line -match '"time":"([^"]+)"') { try { $when = [DateTimeOffset]::Parse($Matches[1]) } catch { $when = $null } }
+    if ($when -and $when -lt $cutoff) { continue }
+    return $true
+  }
+  return $false
 }
 
 function Get-UsqueExitModeChain {
@@ -7380,8 +7511,21 @@ function Invoke-UsqueExitReplace {
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
       $cfgName = 'exit-replace-{0}-{1}.json' -f $stamp, $attempt
       $cfgPath = Join-Path $script:UsqueAccountsDir $cfgName
-      Write-Info ('  replace attempt {0}/{1}: registering a fresh WARP identity' -f $attempt, $MaxAttempts)
-      $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+      if (Test-Path -LiteralPath $cfgPath) {
+        $cfgPath = Join-Path $script:UsqueAccountsDir ('exit-replace-{0}-{1}-{2}.json' -f $stamp, $attempt, [Guid]::NewGuid().ToString('N').Substring(0, 6))
+      }
+      $source = 'register'
+      $cfg = $null
+      # First attempt prefers an identity that was enrolled ahead of time; the
+      # swap then costs a process start instead of an 8 s registration.
+      if ($attempt -eq 1) {
+        $cfg = Move-UsqueStandbyInto -Destination $cfgPath
+        if ($cfg) { $source = 'standby'; Write-Info '  replace: using a pre-registered standby identity' }
+      }
+      if (-not $cfg) {
+        Write-Info ('  replace attempt {0}/{1}: registering a fresh WARP identity' -f $attempt, $MaxAttempts)
+        $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+      }
       if (-not $cfg) { Write-Warn '  registration failed; retrying'; continue }
 
       # Register first, then swap: a failed registration leaves the old exit up
@@ -7395,13 +7539,13 @@ function Invoke-UsqueExitReplace {
       }
       $subnet = $r.Subnet
       if ($others -notcontains $subnet) {
-        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $true }
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $true; Source = $source }
         break
       }
       if ($attempt -ge $MaxAttempts) {
         # Keep the last working attempt even though its /64 collides: a live
         # colliding exit beats a dark port.
-        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $false }
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $subnet; Mode = $r.Mode; Unique = $false; Source = $source }
         break
       }
       Write-Warn ('  new /64 {0} still collides with a sibling; retrying' -f $subnet)
@@ -7430,6 +7574,8 @@ function Invoke-UsqueExitReplace {
         $e.healthy = $true
         $e | Add-Member -NotePropertyName mode -NotePropertyValue $best.Mode -Force
         $e | Add-Member -NotePropertyName replaced_at -NotePropertyValue $replacedAt -Force
+        $e | Add-Member -NotePropertyName source -NotePropertyValue $best.Source -Force
+        $e | Add-Member -NotePropertyName subnet -NotePropertyValue $best.Subnet -Force
       }
     }
     $st.exits = $exits
@@ -7557,6 +7703,35 @@ function Invoke-UsqueMaintain {
       }
     }
 
+    # Pressure rotation: a client-visible anonymous failure means the gateway
+    # tried every exit it allows and they all refused. One fresh identity beats
+    # waiting out the interval, but never more than one per cooldown, or a bad
+    # minute would cycle the whole fleet.
+    if (-not $NoRotate -and $st -and [bool]$st.enabled) {
+      $lastPressure = 0
+      if ($st.PSObject.Properties['last_pressure_rotate']) {
+        try { $lastPressure = [long]$st.last_pressure_rotate } catch { $lastPressure = 0 }
+      }
+      $sincePressure = [DateTimeOffset]::Now.ToUnixTimeSeconds() - $lastPressure
+      if ($sincePressure -ge [int]$script:UsquePressureRotateSeconds -and (Test-UsqueUpstreamPressure)) {
+        $pool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+        $target = Select-UsqueRotationTarget -Exits $pool
+        if ($target) {
+          Write-Info ("  pressure: a recent request failed on the anonymous lane; rotating exit {0} (port {1})" -f $target.index, $target.port)
+          $pressureProbes = Invoke-UsqueProbeBatch -Ports @($st.exits | ForEach-Object { [int]$_.port }) -TimeoutSec 8
+          $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $pressureProbes
+          $st = Read-UsqueState
+          if ($st) {
+            $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+            $st | Add-Member -NotePropertyName last_pressure_rotate -NotePropertyValue $nowSec -Force
+            $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue $nowSec -Force
+            Write-UsqueState -State $st
+          }
+          if (-not $rotated) { Write-Warn '  pressure rotation did not produce a fresh /64; waiting for the next window' }
+        }
+      }
+    }
+
     # Additive proxy refresh: an exit that was still unhealthy when the gateway
     # list was written never entered it. Add healthy ports that are missing;
     # never remove one, because a transient probe miss must not shrink the list.
@@ -7578,6 +7753,9 @@ function Invoke-UsqueMaintain {
         }
       }
     }
+    # Refill after the swap, never before it: the pool exists to make the next
+    # rotation fast, and one enrollment per pass keeps upstream rate limits calm.
+    if ($st2 -and [bool]$st2.enabled) { Invoke-UsqueStandbyRefill | Out-Null }
     return $true
   } catch {
     Write-Warn ('usque maintenance failed: ' + $_.Exception.Message)
@@ -7829,6 +8007,12 @@ function Show-UsqueStatus {
   if ($sum) {
     $live = if ($sum.LiveFallbacks -gt 0) { "$($sum.LiveFallbacks) live" } else { 'none live' }
     Write-Host ("  transport  : {0} exits (l4 {1}, http2 {2}); fallbacks {3}, {4} total" -f $sum.Total, $sum.L4, $sum.Http2, $live, $sum.FallbackCount)
+  }
+  $standby = Get-UsqueStandbyCount
+  Write-Host ("  standby    : {0}/{1} pre-registered" -f $standby, [int]$script:UsqueStandbyTarget)
+  if ($state.PSObject.Properties['last_pressure_rotate'] -and [long]$state.last_pressure_rotate -gt 0) {
+    $when = [DateTimeOffset]::FromUnixTimeSeconds([long]$state.last_pressure_rotate).LocalDateTime.ToString('HH:mm:ss')
+    Write-Host ("  pressure   : last rotation at {0}" -f $when)
   }
   Write-Host ("  WARP service: {0}" -f $(if ($svc) { $svc.Status } else { 'Missing' }))
   foreach ($e in @($state.exits)) {
@@ -8223,6 +8407,16 @@ switch ($cmd) {
     if (Invoke-UsquePoolStart -Count $n -Fresh:$fresh -Mode $mode) { exit 0 } else { exit 1 }
   }
   'usque-stop' { if (Invoke-UsquePoolStop) { exit 0 } else { exit 1 } }
+  'usque-standby' {
+    # Inspect or top up the pre-registered identity pool used by rotations.
+    if (@($rest | Where-Object { $_ -match '(?i)^refill$' }).Count -gt 0) {
+      $n = Invoke-UsqueStandbyRefill -Force
+      Write-Ok ('standby: registered {0}; pool now {1}/{2}' -f $n, (Get-UsqueStandbyCount), [int]$script:UsqueStandbyTarget)
+    } else {
+      Write-Host ('  standby    : {0}/{1} pre-registered' -f (Get-UsqueStandbyCount), [int]$script:UsqueStandbyTarget)
+    }
+    exit 0
+  }
   'usque-replace' {
     # Re-register one exit in place on its existing port until its egress /64
     # differs from its siblings. No gateway restart, no fleet drop.
@@ -8264,7 +8458,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
