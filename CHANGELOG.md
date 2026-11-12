@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.2] - 2026-11-12
+
+### Added
+
+- **`Blocks` button in the panel.** The usque row second line gained a Blocks button that runs `usque-blocks` through the normal manager path, so the egress `/64` list and the ledger tail print into the panel log. "Rotation Dash" shrank to "Rotation" to make room.
+
 ## [v1.11.1] - 2026-11-12
 
 ### Fixed

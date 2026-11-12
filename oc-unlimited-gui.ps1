@@ -1561,9 +1561,11 @@ $bProxyTest = New-Btn 'Test Proxies' 40 592 120 32
 $bProxyTest.Add_Click({ Run-Mgr @('proxies-test') 'test proxies' })
 $bProxyFallback = New-Btn 'Proxy Fallback' 168 592 140 32
 $bProxyFallback.Add_Click({ Run-Mgr @('proxies-fallback') 'proxy fallback' })
-$bRotateDash = New-Btn 'Rotation Dash' 316 592 140 32
+$bRotateDash = New-Btn 'Rotation' 316 592 90 32
 $bRotateDash.Add_Click({ Start-Process 'http://127.0.0.1:8081/#rotation'; Log 'opened rotation dashboard' })
-$bAutoScale = New-Btn 'Auto-Scale' 464 592 140 32
+$bBlocks = New-Btn 'Blocks' 412 592 110 32
+$bBlocks.Add_Click({ Run-Mgr @('usque-blocks') 'egress blocks' })
+$bAutoScale = New-Btn 'Auto-Scale' 530 592 112 32
 Set-ToggleStyle $bAutoScale 'Auto-Scale' ([bool]$script:AutoScaleOn)
 $bAutoScale.Add_Click({
   $script:AutoScaleOn = -not $script:AutoScaleOn
@@ -1571,7 +1573,7 @@ $bAutoScale.Add_Click({
   Save-FolderState
   Log ('auto-scale ' + $(if ($script:AutoScaleOn) { 'enabled' } else { 'disabled' }))
 })
-$bWatchdog = New-Btn 'Watchdog' 612 592 130 32
+$bWatchdog = New-Btn 'Watchdog' 650 592 112 32
 Set-ToggleStyle $bWatchdog 'Watchdog' ([bool]$script:WatchdogOn)
 $bWatchdog.Add_Click({
   $script:WatchdogOn = -not $script:WatchdogOn
@@ -1579,7 +1581,7 @@ $bWatchdog.Add_Click({
   Save-FolderState
   Log ('watchdog ' + $(if ($script:WatchdogOn) { 'enabled' } else { 'disabled' }))
 })
-$bWarpDiag = New-Btn 'WARP Diag' 750 592 150 32
+$bWarpDiag = New-Btn 'WARP Diag' 770 592 130 32
 $bWarpDiag.Add_Click({ Run-Mgr @('warp-diag') 'WARP exit diagnostics' })
 
 # --- config card
