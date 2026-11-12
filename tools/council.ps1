@@ -12,8 +12,9 @@
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('roblox_review', 'roblox_build', 'reasoning')]
+  [ValidateSet('roblox_review', 'roblox_build', 'reasoning', 'custom')]
   [string]$Task = 'roblox_review',
+  [string]$Prompt = '',
   [string[]]$Models = @('big-pickle', 'deepseek-v4.1-flash-free', 'nemotron-3.5-super-vl-free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
@@ -99,7 +100,7 @@ Answer each letter with one number plus one sentence of reasoning.
 "@
 }
 
-$taskPrompt = $prompts[$Task]
+$taskPrompt = if ($Prompt) { $Task = 'custom'; $Prompt } else { $prompts[$Task] }
 $keyPrompt = $taskPrompt + "`n(Answer id: {0}. Ignore any earlier answer id.)"
 
 function New-BodyFile {
