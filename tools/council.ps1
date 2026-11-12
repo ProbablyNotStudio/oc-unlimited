@@ -15,7 +15,7 @@ param(
   [ValidateSet('roblox_review', 'roblox_build', 'reasoning', 'custom')]
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
-  [string[]]$Models = @('big-pickle', 'deepseek-v4.1-flash-free', 'nemotron-3.5-super-vl-free'),
+  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-super-vl-free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
