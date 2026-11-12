@@ -352,3 +352,83 @@ ledger is runtime state and is gitignored; it is not a backup of identities.
 - Rotation is either timed or pressure-driven. There is no per-request quota accounting —
   the free tier does not publish remaining allowance, and the only reliable signal is a 429.
 - `l4` remains implemented but unusable on networks that drop UDP/443.
+
+---
+
+## 14. Install and bootstrap
+
+1. **Prerequisites** — `setup.ps1` (invoked by `setup.cmd`) self-elevates and installs/checks
+   what the lane needs: PowerShell, the WARP service, and the gateway binary and config.
+2. **Client** — `usque.exe` lives in `%LOCALAPPDATA%\oc-unlimited\usque` alongside its
+   `README.md`, release zip, and `checksums.txt`.
+3. **Identity** — registration is `usque register` followed by `usque enroll`. The engine
+   wraps this in `Register-UsqueExit`: reuse an existing config with a private key, else three
+   attempts with 5/10/20 s backoff. A standby identity is the same file produced earlier and
+   parked in `usque-accounts\standby`.
+4. **First start** — `.\oc2api.ps1 usque-pool 8 http2`. The pass registers 8 identities,
+   binds 8 listeners, verifies each egress, writes `config.json`, and restarts the gateway.
+
+Nothing needs to be downloaded at run time; identities are created once and reused.
+
+## 15. Boot persistence and recovery
+
+- A scheduled task named **OpenCode Unlimited** runs at logon with
+  `RunLevel HighestAvailable`:
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <repo>\oc-unlimited-gui.ps1 -NoConsole`.
+- The panel, once started, brings the gateway up (`Run-Mgr @('start') 'startup: start gateway'`)
+  and, when `usque-pool.json` says `enabled=true`, the supervisor rebuilds the lane on its
+  ~300 s tick.
+- If the task is missing, the GUI creates it on demand; if task registration is unavailable it
+  falls back to a Startup shortcut at
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\OpenCode Unlimited.lnk`.
+- `Start-Gateway` repairs a stale lane first, refuses to spawn a second instance when a live
+  pid is healthy or younger than 300 s, clears proxy environment variables, then waits up to
+  90 s for `/healthz`.
+- After a reboot with the task disabled: run `.\oc2api.ps1 usque-pool 8 http2` manually, or
+  start the panel and press Start.
+
+## 16. Logs and runtime artifacts
+
+| File | Contents |
+|---|---|
+| `<repo>\oc2api.log`, `.err` | gateway stdout/stderr, including 429/403 lines used for pressure rotation |
+| `<repo>\warp-failover.log` | supervisor decisions: auto rebuild, rotation, late children, failures |
+| `<repo>\oc-unlimited-gui.log` | panel actions and manager output |
+| `<repo>\usque-block-changes.jsonl` | `/64` change ledger |
+| `<repo>\usque-pool.json` | lane state |
+| `...\usque-accounts\logs\<port>.out/.err` | per-exit client output; the first place to look for SOCKS negotiation errors |
+| `%TEMP%\oc-usque-auto-*.out/.err` | supervisor child output, deleted after the run |
+
+## 17. Security posture
+
+- Listeners bind `127.0.0.1` only; nothing is exposed to the LAN or the internet.
+- SOCKS5 has **no authentication**. Any local process under any user that can reach the port
+  can use the exits, attribute traffic to your `/64`s, and burn quota. Treat the ports as
+  trusted-local.
+- `usque-accounts\*.json` contain private keys and access tokens. Keep that directory
+  user-private; never commit it. The repo ignores `usque-block-changes.jsonl` but the account
+  directory lives outside the repo for this reason.
+- The gateway keeps its own key material in `config.json`; the lane never reads it.
+
+## 18. Teardown
+
+```powershell
+.\oc2api.ps1 usque-stop          # kills exits, restores gateway proxies, restarts WARP if it was up
+Unregister-ScheduledTask -TaskName 'OpenCode Unlimited' -Confirm:$false   # optional: no boot start
+```
+
+To remove the lane entirely: stop it, delete `usque-pool.json`, `usque-block-changes.jsonl`,
+and `%LOCALAPPDATA%\oc-unlimited\usque-accounts`, then start the lane again if you want fresh
+identities. Removing identities without stopping first leaves orphan listeners; run
+`usque-stop` (or `usque-pool -Fresh`) first.
+
+## 19. Wrappers and shortcuts
+
+| Entry point | Purpose |
+|---|---|
+| `oc2api.cmd` | short launcher for `oc2api.ps1` from Explorer/terminal |
+| `oc2api.ps1 <verb>` | the engine and CLI |
+| `oc-on.cmd`, `oc-off.cmd` | start/stop the whole stack |
+| `OpenCode Unlimited.cmd` | panel launcher (`-NoConsole` skips a console window) |
+| `oc-unlimited-gui.ps1` | tray/panel: status, lane buttons, Blocks view, Rotation |
+| `start-lane.out/.err` | output files when a lane start runs detached (avoids the pipe hang) |
