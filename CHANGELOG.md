@@ -2,6 +2,24 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.9.2] - 2026-11-12
+
+### Fixed
+
+- **Listener ownership is verified.** A verified start confirms the pid it spawned owns the listening port. A leaked or foreign listener can no longer be adopted as the exit, which used to make a dead exit look healthy and pin traffic to a stale `/64`.
+- **Stops are serialized and verified.** `usque-stop` waits up to 30s for the lane lock, then after killing the exits waits up to 10s and warns with any survivor ports. WARP and the gateway are restored only once the ports are free.
+- **WARP is restarted only when it was running before the lane started.** Stopping the lane no longer brings WARP back on a host that deliberately had it off.
+- **Probes no longer leak proxy environment.** `Test-UsqueExit` and the batch prober clear `ALL_PROXY` as well as `HTTP(S)_PROXY`/`NO_PROXY`, so a host-wide all-proxy cannot route the health check around the exit.
+
+### Changed
+
+- **Transport choice persists.** The lane records `preferred_mode`; `usque-pool`, `usque-auto`, and a rebuild after a reboot reuse it instead of dropping to the build default. `usque-pool <n> [l4|http2]` sets it explicitly, and `usque-status` prints `preferred` when the live fleet differs.
+- **Fleet probes run in parallel.** `usque-maintain` refreshes every exit `/64` in one 8s batch, and rotation shares that pass with the replace collision check instead of probing the fleet twice.
+
+### Verified
+
+- New Pester tests cover mode resolution order, trace parsing, ownership refusal, preferred-mode persistence, and the stop lock.
+
 ## [v1.9.1] - 2026-11-12
 
 ### Added

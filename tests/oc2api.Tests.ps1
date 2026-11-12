@@ -2128,7 +2128,8 @@ Describe 'usque MASQUE lane helpers' {
     Get-UsqueWarpWasRunning -Prior ([pscustomobject]@{ enabled = $true }) -WarpRunning $false | Should Be $false
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
     $oc | Should Match 'Get-UsqueWarpWasRunning -Prior \$prior -WarpRunning \$warpWasRunning'
-    $oc | Should Match '(?s)function Stop-UsquePool.*?if \(\$warpWasRunning -or \$wasEnabled\)'
+    $oc | Should Match '(?s)function Stop-UsquePool.*?if \(\$warpWasRunning\) \{'
+    $oc | Should Not Match 'if \(\$warpWasRunning -or \$wasEnabled\)'
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
     $sv | Should Match '(?s)function Set-WarpMode.*?Start-Service -Name ''CloudflareWARP'''
   }
@@ -3630,6 +3631,48 @@ Describe 'Usque transport accounting' {
     $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
     $oc | Should Match 'transport\s+: \{0\} exits \(l4 \{1\}, http2 \{2\}\)'
     $oc | Should Match 'fallbacks \{3\}, \{4\} total'
+  }
+}
+
+Describe 'Usque lane hardening' {
+  It 'resolves transport as requested then persisted then default' {
+    (Resolve-UsqueLaneMode -Requested 'http2' -Persisted 'l4' -Default 'l4') | Should Be 'http2'
+    (Resolve-UsqueLaneMode -Requested '' -Persisted 'http2' -Default 'l4') | Should Be 'http2'
+    (Resolve-UsqueLaneMode -Requested '' -Persisted '' -Default 'l4') | Should Be 'l4'
+    (Resolve-UsqueLaneMode -Requested 'bogus' -Persisted 'bogus' -Default 'l4') | Should Be 'l4'
+    (Resolve-UsqueLaneMode -Requested '' -Persisted '' -Default 'bogus') | Should Be 'http2'
+  }
+
+  It 'parses a warp trace and rejects a direct route' {
+    $ok = ConvertFrom-UsqueTrace -Text "fl=1`nip=2a09:bac5:4faa:137d::1f1:1de`nwarp=on`ncolo=SIN"
+    $ok.Ok | Should Be $true
+    $ok.Ip | Should Be '2a09:bac5:4faa:137d::1f1:1de'
+    (ConvertFrom-UsqueTrace -Text "ip=1.2.3.4`nwarp=off").Ok | Should Be $false
+    (ConvertFrom-UsqueTrace -Text '').Ok | Should Be $false
+  }
+
+  It 'requires the spawned pid to own the listener' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'OwningProcess -ne \[int\]\$proc\.Id'
+  }
+
+  It 'persists the preferred transport and prints it' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'preferred_mode\s+= \$laneMode'
+    $oc | Should Match 'NotePropertyName preferred_mode'
+    $oc | Should Match 'preferred  :'
+  }
+
+  It 'stops with a bounded lock and verifies the kill' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match "usque-stop' -TimeoutSec 30"
+    $oc | Should Match 'process\(es\) still alive on port\(s\)'
+  }
+
+  It 'batches fleet probes and shares them with a rotation' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'Invoke-UsqueProbeBatch'
+    $oc | Should Match '-Probes \$rotateProbes'
   }
 }
 
