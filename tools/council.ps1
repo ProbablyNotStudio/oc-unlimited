@@ -15,7 +15,7 @@ param(
   [ValidateSet('roblox_review', 'roblox_build', 'reasoning', 'custom')]
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
-  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-super-vl-free', 'mimo-v2.6-flash-free'),
+  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-super-vl-free', 'mimo-v2.6-flash-free', 'workbuddy/deepseek-v4.1-flash'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
@@ -25,7 +25,8 @@ param(
   [int]$MaxPromptChars = 48000,
   [string]$OutDir = '',
   [string]$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions',
-  [string]$ApiKey = 'local-test-key'
+  [string]$ApiKey = 'local-test-key',
+  [string]$ProfileFile = (Join-Path $env:USERPROFILE '.config\oc-unlimited\council-profiles.json')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,21 @@ if (-not $OutDir) {
   $OutDir = Join-Path $env:TEMP ('council-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# Optional per-model routes for providers that are not on the local gateway.
+# File shape: { "models": { "<id>": { "baseUrl": "...", "apiKey": "...", "model": "..." } } }
+# Keep this file outside the repository; it holds credentials.
+$profiles = @{}
+if ($ProfileFile -and (Test-Path -LiteralPath $ProfileFile)) {
+  try {
+    $cfg = [IO.File]::ReadAllText($ProfileFile) | ConvertFrom-Json
+    if ($cfg.PSObject.Properties['models']) {
+      foreach ($p in $cfg.models.PSObject.Properties) { $profiles[$p.Name] = $p.Value }
+    }
+  } catch {
+    Write-Host ("council: profile file unreadable ({0}); gateway routes only" -f $_.Exception.Message) -ForegroundColor Yellow
+  }
+}
 
 $prompts = @{
   roblox_build = @"
@@ -131,13 +147,26 @@ function New-BodyFile {
   [IO.File]::WriteAllText($Path, $body, [Text.UTF8Encoding]::new($false))
 }
 
+function Get-ModelRoute {
+  param([string]$Model)
+  if ($profiles.ContainsKey($Model)) {
+    $x = $profiles[$Model]
+    $m = if ($x.PSObject.Properties['model'] -and $x.model) { [string]$x.model } else { $Model }
+    $u = if ($x.PSObject.Properties['baseUrl'] -and $x.baseUrl) { [string]$x.baseUrl } else { $BaseUrl }
+    $k = if ($x.PSObject.Properties['apiKey'] -and $x.apiKey) { [string]$x.apiKey } else { $ApiKey }
+    return [pscustomobject]@{ Label = $Model; Model = $m; BaseUrl = $u; ApiKey = $k; Profiled = $true }
+  }
+  [pscustomobject]@{ Label = $Model; Model = $Model; BaseUrl = $BaseUrl; ApiKey = $ApiKey; Profiled = $false }
+}
+
 function Start-Call {
   param([string]$Model, [string]$Prompt, [string]$Tag, [int]$Max = $MaxTokens, [string]$EffortName = $Effort)
+  $route = Get-ModelRoute $Model
   $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
   $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
   $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
-  New-BodyFile -Model $Model -Content $Prompt -Path $bodyPath -Max $Max -EffortName $EffortName
-  $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $ApiKey, $bodyPath, $respPath, $BaseUrl
+  New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $Max -EffortName $EffortName
+  $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
   [pscustomobject]@{ Model = $Model; Tag = $Tag; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
