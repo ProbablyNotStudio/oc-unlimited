@@ -19,9 +19,10 @@ param(
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
-  [string]$ChairmanEffort = 'high',
+  [string]$ChairmanEffort = 'low',
   [int]$MaxTokens = 16384,
   [string]$Effort = 'low',
+  [int]$MaxPromptChars = 48000,
   [string]$OutDir = '',
   [string]$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions',
   [string]$ApiKey = 'local-test-key'
@@ -101,6 +102,18 @@ Answer each letter with one number plus one sentence of reasoning.
 }
 
 $taskPrompt = if ($Prompt) { $Task = 'custom'; $Prompt } else { $prompts[$Task] }
+
+# Long prompts are the main latency and timeout driver: seats at ~22k tokens took
+# 84s each and the chairman 166s, while a 2.4k prompt finished in 60s. Keep the
+# opening (requirements) and the closing (the ask), drop the middle.
+if ($taskPrompt.Length -gt $MaxPromptChars) {
+  $keepHead = [int]($MaxPromptChars * 0.7)
+  $keepTail = $MaxPromptChars - $keepHead
+  $dropped = $taskPrompt.Length - $MaxPromptChars
+  $taskPrompt = $taskPrompt.Substring(0, $keepHead) + "`n`n[... $dropped characters omitted ...]`n`n" + $taskPrompt.Substring($taskPrompt.Length - $keepTail)
+  Write-Host ("council: prompt truncated to {0} chars (-{1})" -f $MaxPromptChars, $dropped) -ForegroundColor Yellow
+}
+
 $keyPrompt = $taskPrompt + "`n(Answer id: {0}. Ignore any earlier answer id.)"
 
 function New-BodyFile {
@@ -167,7 +180,7 @@ function Save-Stage {
   }
 }
 
-Write-Host "council: task=$Task members=$($Models.Count) chairman=$Chairman effort=$Effort" -ForegroundColor Cyan
+Write-Host "council: task=$Task members=$($Models.Count) chairman=$Chairman effort=$Effort chairman_effort=$ChairmanEffort" -ForegroundColor Cyan
 Write-Host "council: output $OutDir" -ForegroundColor DarkGray
 
 # ---------- Stage 1 ----------
@@ -263,7 +276,14 @@ $aggregate | ForEach-Object { Write-Host ("  {0,-32} avg {1} ({2} votes)" -f $_.
 }
 
 # ---------- Stage 3 (synthesis) ----------
-$s1Text = (@($stage1 | ForEach-Object { "Seat: $($_.Model)`nAnswer:`n$($_.Content)" }) -join "`n`n")
+# Cap each seat answer so three verbose replies cannot push the chairman past the
+# model window or the gateway timeout.
+$seatCap = 6000
+$s1Text = (@($stage1 | ForEach-Object {
+  $answer = [string]$_.Content
+  if ($answer.Length -gt $seatCap) { $answer = $answer.Substring(0, $seatCap) + "`n[... seat answer truncated ...]" }
+  "Seat: $($_.Model)`nAnswer:`n$answer"
+}) -join "`n`n")
 $s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { "Judge: $($_.Model)`nRanking:`n$($_.Content)" }) -join "`n`n") } else { '(not collected)' }
 $failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
 $chairPrompt = @"
