@@ -1,0 +1,326 @@
+#requires -Version 5.1
+<#
+  council.ps1 - LLM council over the local gateway.
+  Stage 1: every member answers the task (independent, no peer visibility).
+  Stage 2: optional audit ranking (pass -Rank); a mean rank is reported, it
+           does not decide the answer.
+  Stage 3: a chairman synthesizes answers into one answer with an explicit
+           consensus report. Synthesis is not a vote: a majority of seats can
+           share a blind spot, so the chairman weighs instead of counting.
+  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent;
+  runs against http://127.0.0.1:8080.
+#>
+[CmdletBinding()]
+param(
+  [ValidateSet('roblox_review', 'roblox_build', 'reasoning')]
+  [string]$Task = 'roblox_review',
+  [string[]]$Models = @('big-pickle', 'deepseek-v4.1-flash-free', 'nemotron-3.5-super-vl-free'),
+  [hashtable]$SeatPrompts = @{},
+  [switch]$Rank,
+  [string]$Chairman = 'deepseek-v4.1-flash-free',
+  [string]$ChairmanEffort = 'high',
+  [int]$MaxTokens = 16384,
+  [string]$Effort = 'low',
+  [string]$OutDir = '',
+  [string]$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions',
+  [string]$ApiKey = 'local-test-key'
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+if (-not $OutDir) {
+  $OutDir = Join-Path $env:TEMP ('council-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$prompts = @{
+  roblox_build = @"
+You are writing production Roblox Luau. Return one ModuleScript (server-side) named CoinService and a short list of client/server boundaries.
+
+Requirements:
+1. Award coins when a player touches a part named "CoinPad" (server script must react; never trust the client).
+2. Each player may earn at most once per second (server-side debounce).
+3. Persist coins in DataStoreService with UpdateAsync, pcall everywhere, and a per-player session lock stored via MemoryStoreService so two servers cannot double-award.
+4. Strict typing: --!strict, typed table alias for the player record, explicit return types.
+5. Handle player leaving: release the lock, flush the pending value.
+6. No polling loops. No deprecated APIs (no wait(), no spawn()).
+7. At the end, list the exact exploit surfaces a client could try and why each is closed.
+
+Be concise; code first, notes last. Luau only.
+"@
+  roblox_review = @"
+Review this Roblox server code. Find every security and correctness bug, rank by severity, then give a corrected version.
+
+    local DataStoreService = game:GetService("DataStoreService")
+    local store = DataStoreService:GetDataStore("Coins")
+    local remote = game.ReplicatedStorage:FindFirstChild("GiveCoins")
+
+    remote.OnServerEvent:Connect(function(player, amount, targetName)
+        local target = game.Players:FindFirstChild(targetName)
+        if target then
+            local coins = store:GetAsync(target.UserId) or 0
+            coins = coins + amount
+            store:SetAsync(target.UserId, coins)
+            print(player.Name, "gave", amount, "to", target.Name)
+        end
+    end)
+
+    game.Players.PlayerAdded:Connect(function(player)
+        while true do
+            local part = workspace:FindFirstChild("CoinPad")
+            if part then
+                part.Touched:Connect(function(hit)
+                    local hum = hit.Parent:FindFirstChild("Humanoid")
+                    if hum then
+                        local coins = store:GetAsync(player.UserId) or 0
+                        store:SetAsync(player.UserId, coins + 10)
+                    end
+                end)
+            end
+            wait(1)
+        end
+    end)
+
+List each bug as: line concept -> severity (critical/high/medium) -> why. Then the fixed code. Note any remaining risk.
+"@
+  reasoning = @"
+Solve precisely and show the arithmetic. No code.
+
+A gateway rotates between 8 egress exits. Each exit's IPv6 /64 carries a free allowance of B = 90 requests per 30-minute window, and the allowance resets only when the exit is replaced (a replaced exit starts a fresh window).
+Rotation replaces exactly one exit every T minutes (the oldest). Requests arrive at a steady 240 per hour.
+
+(a) What is the sustained renewal rate in requests/hour at T = 15 minutes?
+(b) At 240 requests/hour, does the pool drain? Give the net rate and time-to-drain (or "never").
+(c) What is the largest T that still sustains 240 requests/hour with 8 exits?
+(d) If demand doubles to 480 requests/hour at T = 15 minutes, how long until the pool is exhausted, starting from a full 8-exit buffer? Show the buffer and the net drain.
+
+Answer each letter with one number plus one sentence of reasoning.
+"@
+}
+
+$taskPrompt = $prompts[$Task]
+$keyPrompt = $taskPrompt + "`n(Answer id: {0}. Ignore any earlier answer id.)"
+
+function New-BodyFile {
+  param([string]$Model, [string]$Content, [string]$Path, [int]$Max, [string]$EffortName = $Effort)
+  $body = @{
+    model            = $Model
+    messages         = @(@{ role = 'user'; content = $Content })
+    temperature      = 0.2
+    max_tokens       = $Max
+    reasoning_effort = $EffortName
+    tool_choice      = 'none'
+    tools            = @()
+    stream           = $false
+  } | ConvertTo-Json -Depth 10
+  [IO.File]::WriteAllText($Path, $body, [Text.UTF8Encoding]::new($false))
+}
+
+function Start-Call {
+  param([string]$Model, [string]$Prompt, [string]$Tag, [int]$Max = $MaxTokens, [string]$EffortName = $Effort)
+  $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
+  $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
+  $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
+  New-BodyFile -Model $Model -Content $Prompt -Path $bodyPath -Max $Max -EffortName $EffortName
+  $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $ApiKey, $bodyPath, $respPath, $BaseUrl
+  $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
+    -RedirectStandardError $errPath
+  [pscustomobject]@{ Model = $Model; Tag = $Tag; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
+}
+
+function Read-Call {
+  param($Call)
+  $Call.Process.WaitForExit()
+  $Call.Since.Stop()
+  $text = ''
+  if (Test-Path -LiteralPath $Call.Resp) { $text = [IO.File]::ReadAllText($Call.Resp) }
+  $err = ''
+  if (Test-Path -LiteralPath $Call.Err) { $err = ([IO.File]::ReadAllText($Call.Err)).Trim() }
+  $content = ''; $reasoning = ''; $finish = ''; $usage = $null; $errorText = $err
+  if ($text) {
+    try {
+      $obj = $text | ConvertFrom-Json
+      if ($obj.error) { $errorText = [string]$obj.error.message }
+      else {
+        $msg = $obj.choices[0].message
+        $content = [string]$msg.content
+        if ($msg.PSObject.Properties['reasoning_content']) { $reasoning = [string]$msg.reasoning_content }
+        $finish = [string]$obj.choices[0].finish_reason
+        $usage = $obj.usage
+      }
+    } catch { $errorText = 'unparseable response: ' + $_.Exception.Message }
+  }
+  [pscustomobject]@{
+    Model = $Call.Model; Tag = $Call.Tag; Ms = [int]$Call.Since.ElapsedMilliseconds
+    Content = $content; Reasoning = $reasoning; Finish = $finish; Usage = $usage; Error = $errorText
+  }
+}
+
+function Save-Stage {
+  param([string]$Name, $Results)
+  foreach ($r in $Results) {
+    $head = "# $($r.Model) / $Name`n`n- ms: $($r.Ms)`n- finish: $($r.Finish)`n- error: $($r.Error)`n`n---`n`n"
+    $file = Join-Path $OutDir ("{0}--{1}.md" -f $Name, ($r.Model -replace '[^A-Za-z0-9._-]', '_'))
+    [IO.File]::WriteAllText($file, $head + $r.Content, [Text.UTF8Encoding]::new($false))
+  }
+}
+
+Write-Host "council: task=$Task members=$($Models.Count) chairman=$Chairman effort=$Effort" -ForegroundColor Cyan
+Write-Host "council: output $OutDir" -ForegroundColor DarkGray
+
+# ---------- Stage 1 ----------
+$calls = @()
+for ($i = 0; $i -lt $Models.Count; $i++) {
+  $seat = ''
+  if ($SeatPrompts -and $SeatPrompts.ContainsKey($Models[$i])) { $seat = ([string]$SeatPrompts[$Models[$i]]).Trim() }
+  $prompt = if ($seat) { $seat + "`n`n" + ($keyPrompt -f "S1-$i") } else { $keyPrompt -f "S1-$i" }
+  $calls += Start-Call -Model $Models[$i] -Prompt $prompt -Tag ("s1-{0}" -f $i)
+}
+$all1 = @($calls | ForEach-Object { Read-Call $_ })
+$stage1 = @($all1 | Where-Object { $_.Content -and -not $_.Error })
+$failed1 = @($all1 | Where-Object { -not ($_.Content -and -not $_.Error) })
+Save-Stage -Name 'stage1' -Results $all1
+if ($stage1.Count -eq 0) { throw 'council: no member produced a stage-1 answer' }
+if ($failed1.Count) {
+  Write-Host ("stage 1: {0} seat(s) failed: {1}" -f $failed1.Count, (($failed1 | ForEach-Object { $_.Model }) -join ', ')) -ForegroundColor Yellow
+}
+Write-Host ("stage 1: {0}/{1} answered ({2})" -f $stage1.Count, $Models.Count, (($stage1 | ForEach-Object { '{0} {1}s' -f $_.Model, [math]::Round($_.Ms / 1000, 1) }) -join ', ')) -ForegroundColor Green
+
+# ---------- Stage 2 (optional audit) ----------
+$aggregate = @()
+if (-not $Rank) {
+  Write-Host 'stage 2: skipped (synthesis-first; pass -Rank for the audit ranking)' -ForegroundColor DarkGray
+} else {
+$labels = @(); for ($i = 0; $i -lt $stage1.Count; $i++) { $labels += [string][char](65 + $i) }
+$labelToModel = @{}
+for ($i = 0; $i -lt $stage1.Count; $i++) { $labelToModel["Response $($labels[$i])"] = $stage1[$i].Model }
+$responsesText = (@($stage1 | ForEach-Object -Begin { $i = 0 } -Process {
+  $block = "Response $($labels[$i]):`n$($_.Content)"
+  $i++
+  $block
+}) -join "`n`n")
+$rankingPrompt = @"
+You are evaluating different responses to the following question:
+
+Question: $taskPrompt
+
+Here are the responses from different models (anonymized):
+
+$responsesText
+
+Your task:
+1. First, evaluate each response individually. For each response, explain what it does well and what it does poorly.
+2. Then, at the very end of your response, provide a final ranking.
+
+IMPORTANT: Your final ranking MUST be formatted EXACTLY as follows:
+- Start with the line "FINAL RANKING:" (all caps, with colon)
+- Then list the responses from best to worst as a numbered list
+- Each line should be: number, period, space, then ONLY the response label (e.g., "1. Response A")
+- Do not add any other text or explanations in the ranking section
+
+Now provide your evaluation and ranking:
+"@
+
+$calls = @()
+for ($i = 0; $i -lt $Models.Count; $i++) {
+  $calls += Start-Call -Model $Models[$i] -Prompt $rankingPrompt -Tag ("s2-{0}" -f $i) -Max 16384
+}
+$stage2 = @($calls | ForEach-Object { Read-Call $_ } | Where-Object { $_.Content -and -not $_.Error })
+Save-Stage -Name 'stage2' -Results $stage2
+Write-Host ("stage 2: {0}/{1} ranked" -f $stage2.Count, $Models.Count) -ForegroundColor Green
+
+function Get-Ranking {
+  param([string]$Text)
+  if (-not $Text) { return @() }
+  $section = $Text
+  if ($Text -match '(?s)FINAL RANKING:\s*(.*)$') { $section = $Matches[1] }
+  $found = [regex]::Matches($section, 'Response [A-Z]') | ForEach-Object { $_.Value }
+  # keep first occurrence order, drop duplicates
+  $seen = @{}; $order = @()
+  foreach ($f in $found) { if (-not $seen.ContainsKey($f)) { $seen[$f] = $true; $order += $f } }
+  return $order
+}
+
+$positions = @{}
+foreach ($r in $stage2) {
+  $order = Get-Ranking -Text $r.Content
+  Write-Host ("  {0}: {1}" -f $r.Model, (($order -join ' > ') -replace 'Response ', '')) -ForegroundColor DarkGray
+  for ($p = 0; $p -lt $order.Count; $p++) {
+    $model = $labelToModel[$order[$p]]
+    if (-not $model) { continue }
+    if (-not $positions.ContainsKey($model)) { $positions[$model] = @() }
+    $positions[$model] += ($p + 1)
+  }
+}
+$aggregate = @($positions.Keys | ForEach-Object {
+  [pscustomobject]@{ Model = $_; Avg = [math]::Round((($positions[$_] | Measure-Object -Average).Average), 2); Votes = $positions[$_].Count }
+} | Sort-Object Avg)
+
+Write-Host 'aggregate:' -ForegroundColor Cyan
+$aggregate | ForEach-Object { Write-Host ("  {0,-32} avg {1} ({2} votes)" -f $_.Model, $_.Avg, $_.Votes) }
+}
+
+# ---------- Stage 3 (synthesis) ----------
+$s1Text = (@($stage1 | ForEach-Object { "Seat: $($_.Model)`nAnswer:`n$($_.Content)" }) -join "`n`n")
+$s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { "Judge: $($_.Model)`nRanking:`n$($_.Content)" }) -join "`n`n") } else { '(not collected)' }
+$failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
+$chairPrompt = @"
+You are the synthesiser of an LLM council. Several independent models answered the same question without seeing each other's work.
+Seats that answered: $((@($stage1 | ForEach-Object { $_.Model })) -join ', ')
+Seats that failed: $failedText
+
+Original question:
+$taskPrompt
+
+Answers:
+$s1Text
+
+Audit rankings (optional signal, not a vote):
+$s2Text
+
+Your job: write one answer that is better than any single seat. Weigh the answers by substance. Do not average, and do not treat agreement as proof: seats can share a blind spot, so keep a correct minority point and drop a confident majority error. Say so when the evidence is thin.
+
+Return EXACTLY these sections, in this order:
+
+## Council Response
+<the synthesized answer, with concrete detail; code stays in fenced blocks>
+
+## Per-Councillor Details
+<one bullet per seat, named by seat; key insight, confidence (high/medium/low), agreement or disagreement with the eventual answer; name failed seats here too>
+
+## Council Summary
+- Consensus Level: unanimous | majority | split
+- Agreed Points:
+- Disagreements:
+- Remaining Uncertainty:
+- Recommended Action:
+"@
+$chair = Read-Call (Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max 32768 -EffortName $ChairmanEffort)
+if ($chair.Content) {
+  Save-Stage -Name 'stage3' -Results @($chair)
+} else {
+  Write-Host ("chairman failed ({0}); falling back to a seat answer" -f $chair.Error) -ForegroundColor Yellow
+  $top = if ($aggregate.Count) { $aggregate[0].Model } else { ($stage1 | Sort-Object { $_.Content.Length } -Descending | Select-Object -First 1).Model }
+  $fallback = $stage1 | Where-Object { $_.Model -eq $top } | Select-Object -First 1
+  $chair.Content = $fallback.Content
+  $chair.Model = "$Chairman(->$top)"
+  Save-Stage -Name 'stage3' -Results @($chair)
+}
+
+$finalPath = Join-Path $OutDir 'FINAL.md'
+[IO.File]::WriteAllText($finalPath, $chair.Content, [Text.UTF8Encoding]::new($false))
+
+$summary = [pscustomobject]@{
+  task = $Task; effort = $Effort; chairman = $Chairman; rank_audit = [bool]$Rank
+  seats_failed = @($failed1 | ForEach-Object { $_.Model })
+  stage1 = @($stage1 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
+  stage2 = @($stage2 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
+  aggregate = $aggregate
+  chairman_ms = $chair.Ms; chairman_chars = $chair.Content.Length; chairman_finish = $chair.Finish
+  final = $finalPath
+}
+[IO.File]::WriteAllText((Join-Path $OutDir 'summary.json'), ($summary | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+
+Write-Host ("stage 3: {0} in {1}s, {2} chars, finish={3}" -f $chair.Model, [math]::Round($chair.Ms / 1000, 1), $chair.Content.Length, $chair.Finish) -ForegroundColor Green
+Write-Host "final: $finalPath" -ForegroundColor Cyan
