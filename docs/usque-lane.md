@@ -215,11 +215,15 @@ Exit codes follow the dispatcher: `0` success, `1` failure.
 - `renewal ≈ B / rotate_minutes` — one fresh block per pass.
 - 8 exits at 15 minutes: 8 identities cycle in ≈ 2 hours; each identity returns after 2 hours,
   well past the 30-minute window.
-- A 429 on a single request does not mean the lane is dead: the gateway retries across exits
-  (up to `max_anonymous_exits`). An error surfaces only when every attempted exit is burned.
-- Free-tier requests are shaped with the official OpenCode system prompt; a body with foreign
-  tool vocabulary can be rejected with `FreeUsageLimitError` even on a fresh `/64`. A
-  brand-new identity answering 429 is therefore a shaping refusal, not exhaustion.
+- **Verified 2026-11-12:** a 429 is usually a *shaping* refusal, not exhaustion. A fresh
+  identity on a brand-new `/64` still answered `FreeUsageLimitError` to a raw body, while
+  `opencode run` through the gateway returned 200 in 2.7 s (`tier=zen`, `attempts=1`,
+  `legs="anon:200:2641ms@***"`). The gateway shapes anonymous requests with the official
+  OpenCode system prompt and tool set, so shaped traffic passes where raw traffic does not.
+- Exit-level 429s still happen and are handled: one observed request logged `attempts=3` and
+  `legs="anon:429:2633ms@*** anon:429:2483ms@*** anon:200:4284ms@***"` before succeeding. The
+  gateway visits exits up to `max_anonymous_exits` and surfaces an error only when every
+  attempt is refused.
 
 ---
 
@@ -281,6 +285,20 @@ function Get-ExitProxy {
   concurrently with another start/stop.
 - The lane and WARP/wgcf are mutually exclusive.
 
+### Gateway vs direct free endpoint (verified)
+
+Use the gateway (`http://127.0.0.1:8080/v1/chat/completions` with a `server_keys` value) or the
+official CLI (`opencode run -m opencode-unlimited/<model>`) — both send officially shaped
+traffic and pass.
+
+If you point your own client at a usque SOCKS port and call the free endpoint directly, you must
+replicate official OpenCode shaping (system prompt and tool vocabulary). A minimal JSON body is
+rejected with `FreeUsageLimitError` / 429 no matter how fresh the egress `/64` is — verified with
+a fresh registration and the same minimal body.
+
+Consequence: a 429 from a hand-written probe says nothing about lane health. Judge the lane with
+a shaped completion through the gateway, not with a raw canary.
+
 ---
 
 ## 10. Troubleshooting
@@ -290,7 +308,7 @@ function Get-ExitProxy {
 | `usque-blocks` shows `changed -` for recent exits | last change predates the stamping code | run `usque-maintain` once; new rows stamp `replaced_at` |
 | exit has no `ip`, trace empty | probe failed at startup | `usque-maintain`, or `usque-replace` that port |
 | gateway `proxies 1/1` while 8 exits live | the list was written when only one exit was healthy | next maintain pass appends missing ports and restarts the gateway |
-| 429 on every exit | blocks burned, or request shaping refused | wait for rotation, or reshape the request to look official |
+| 429 on every exit | blocks burned, or an unshaped direct request | use the gateway/CLI; a direct client must send official shaping |
 | `l4` reports "did not carry WARP traffic" | UDP/443 blocked on this network | use `http2` (`usque-mode http2`) |
 | lane start/stop never returns | spawned children inherit the console pipe | run via `Start-Process` with redirected out/err files; supervisor bounds the child and accepts a complete lane |
 | WARP still stopped after `usque-stop` | stale `warp_was_running=false` | `Start-Service CloudflareWARP` manually, or start the lane and stop it again |
@@ -350,7 +368,8 @@ ledger is runtime state and is gitignored; it is not a backup of identities.
   registration binds the key pair, not the host.
 - `/64` selection is Cloudflare's; you cannot request a specific block.
 - Rotation is either timed or pressure-driven. There is no per-request quota accounting —
-  the free tier does not publish remaining allowance, and the only reliable signal is a 429.
+  the free tier does not publish remaining allowance. A 429 is a signal, not proof of
+  exhaustion: an unshaped request is refused even on a fresh `/64` (see §8).
 - `l4` remains implemented but unusable on networks that drop UDP/443.
 
 ---
