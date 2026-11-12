@@ -1,16 +1,22 @@
 #requires -Version 5.1
 <#
-  council.ps1 - three-stage LLM council over the local gateway.
-  Stage 1: every member answers the task.
-  Stage 2: every member ranks the anonymized answers (A, B, C...).
-  Stage 3: a chairman synthesizes the final answer from answers + rankings.
-  Modeled on karpathy/llm-council; runs against http://127.0.0.1:8080.
+  council.ps1 - LLM council over the local gateway.
+  Stage 1: every member answers the task (independent, no peer visibility).
+  Stage 2: optional audit ranking (pass -Rank); a mean rank is reported, it
+           does not decide the answer.
+  Stage 3: a chairman synthesizes answers into one answer with an explicit
+           consensus report. Synthesis is not a vote: a majority of seats can
+           share a blind spot, so the chairman weighs instead of counting.
+  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent;
+  runs against http://127.0.0.1:8080.
 #>
 [CmdletBinding()]
 param(
   [ValidateSet('roblox_review', 'roblox_build', 'reasoning')]
   [string]$Task = 'roblox_review',
   [string[]]$Models = @('big-pickle', 'deepseek-v4.1-flash-free', 'nemotron-3.5-super-vl-free'),
+  [hashtable]$SeatPrompts = @{},
+  [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
   [string]$ChairmanEffort = 'high',
   [int]$MaxTokens = 16384,
@@ -166,14 +172,26 @@ Write-Host "council: output $OutDir" -ForegroundColor DarkGray
 # ---------- Stage 1 ----------
 $calls = @()
 for ($i = 0; $i -lt $Models.Count; $i++) {
-  $calls += Start-Call -Model $Models[$i] -Prompt ($keyPrompt -f "S1-$i") -Tag ("s1-{0}" -f $i)
+  $seat = ''
+  if ($SeatPrompts -and $SeatPrompts.ContainsKey($Models[$i])) { $seat = ([string]$SeatPrompts[$Models[$i]]).Trim() }
+  $prompt = if ($seat) { $seat + "`n`n" + ($keyPrompt -f "S1-$i") } else { $keyPrompt -f "S1-$i" }
+  $calls += Start-Call -Model $Models[$i] -Prompt $prompt -Tag ("s1-{0}" -f $i)
 }
-$stage1 = @($calls | ForEach-Object { Read-Call $_ } | Where-Object { $_.Content -and -not $_.Error })
-Save-Stage -Name 'stage1' -Results $stage1
+$all1 = @($calls | ForEach-Object { Read-Call $_ })
+$stage1 = @($all1 | Where-Object { $_.Content -and -not $_.Error })
+$failed1 = @($all1 | Where-Object { -not ($_.Content -and -not $_.Error) })
+Save-Stage -Name 'stage1' -Results $all1
 if ($stage1.Count -eq 0) { throw 'council: no member produced a stage-1 answer' }
+if ($failed1.Count) {
+  Write-Host ("stage 1: {0} seat(s) failed: {1}" -f $failed1.Count, (($failed1 | ForEach-Object { $_.Model }) -join ', ')) -ForegroundColor Yellow
+}
 Write-Host ("stage 1: {0}/{1} answered ({2})" -f $stage1.Count, $Models.Count, (($stage1 | ForEach-Object { '{0} {1}s' -f $_.Model, [math]::Round($_.Ms / 1000, 1) }) -join ', ')) -ForegroundColor Green
 
-# ---------- Stage 2 ----------
+# ---------- Stage 2 (optional audit) ----------
+$aggregate = @()
+if (-not $Rank) {
+  Write-Host 'stage 2: skipped (synthesis-first; pass -Rank for the audit ranking)' -ForegroundColor DarkGray
+} else {
 $labels = @(); for ($i = 0; $i -lt $stage1.Count; $i++) { $labels += [string][char](65 + $i) }
 $labelToModel = @{}
 for ($i = 0; $i -lt $stage1.Count; $i++) { $labelToModel["Response $($labels[$i])"] = $stage1[$i].Model }
@@ -226,10 +244,10 @@ function Get-Ranking {
 
 $positions = @{}
 foreach ($r in $stage2) {
-  $rank = Get-Ranking -Text $r.Content
-  Write-Host ("  {0}: {1}" -f $r.Model, (($rank -join ' > ') -replace 'Response ', '')) -ForegroundColor DarkGray
-  for ($p = 0; $p -lt $rank.Count; $p++) {
-    $model = $labelToModel[$rank[$p]]
+  $order = Get-Ranking -Text $r.Content
+  Write-Host ("  {0}: {1}" -f $r.Model, (($order -join ' > ') -replace 'Response ', '')) -ForegroundColor DarkGray
+  for ($p = 0; $p -lt $order.Count; $p++) {
+    $model = $labelToModel[$order[$p]]
     if (-not $model) { continue }
     if (-not $positions.ContainsKey($model)) { $positions[$model] = @() }
     $positions[$model] += ($p + 1)
@@ -241,34 +259,49 @@ $aggregate = @($positions.Keys | ForEach-Object {
 
 Write-Host 'aggregate:' -ForegroundColor Cyan
 $aggregate | ForEach-Object { Write-Host ("  {0,-32} avg {1} ({2} votes)" -f $_.Model, $_.Avg, $_.Votes) }
+}
 
-# ---------- Stage 3 ----------
-$s1Text = (@($stage1 | ForEach-Object { "Model: $($_.Model)`nResponse: $($_.Content)" }) -join "`n`n")
-$s2Text = (@($stage2 | ForEach-Object { "Model: $($_.Model)`nRanking: $($_.Content)" }) -join "`n`n")
+# ---------- Stage 3 (synthesis) ----------
+$s1Text = (@($stage1 | ForEach-Object { "Seat: $($_.Model)`nAnswer:`n$($_.Content)" }) -join "`n`n")
+$s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { "Judge: $($_.Model)`nRanking:`n$($_.Content)" }) -join "`n`n") } else { '(not collected)' }
+$failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
 $chairPrompt = @"
-You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+You are the synthesiser of an LLM council. Several independent models answered the same question without seeing each other's work.
+Seats that answered: $((@($stage1 | ForEach-Object { $_.Model })) -join ', ')
+Seats that failed: $failedText
 
-Original Question: $taskPrompt
+Original question:
+$taskPrompt
 
-STAGE 1 - Individual Responses:
+Answers:
 $s1Text
 
-STAGE 2 - Peer Rankings:
+Audit rankings (optional signal, not a vote):
 $s2Text
 
-Your task as Chairman is to synthesize all of this information into a single, comprehensive, accurate answer to the user's original question. Consider:
-- The individual responses and their insights
-- The peer rankings and what they reveal about response quality
-- Any patterns of agreement or disagreement
+Your job: write one answer that is better than any single seat. Weigh the answers by substance. Do not average, and do not treat agreement as proof: seats can share a blind spot, so keep a correct minority point and drop a confident majority error. Say so when the evidence is thin.
 
-Provide a clear, well-reasoned final answer that represents the council's collective wisdom:
+Return EXACTLY these sections, in this order:
+
+## Council Response
+<the synthesized answer, with concrete detail; code stays in fenced blocks>
+
+## Per-Councillor Details
+<one bullet per seat, named by seat; key insight, confidence (high/medium/low), agreement or disagreement with the eventual answer; name failed seats here too>
+
+## Council Summary
+- Consensus Level: unanimous | majority | split
+- Agreed Points:
+- Disagreements:
+- Remaining Uncertainty:
+- Recommended Action:
 "@
 $chair = Read-Call (Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max 32768 -EffortName $ChairmanEffort)
 if ($chair.Content) {
   Save-Stage -Name 'stage3' -Results @($chair)
 } else {
-  Write-Host ("chairman failed ({0}); falling back to the top-ranked member answer" -f $chair.Error) -ForegroundColor Yellow
-  $top = $aggregate[0].Model
+  Write-Host ("chairman failed ({0}); falling back to a seat answer" -f $chair.Error) -ForegroundColor Yellow
+  $top = if ($aggregate.Count) { $aggregate[0].Model } else { ($stage1 | Sort-Object { $_.Content.Length } -Descending | Select-Object -First 1).Model }
   $fallback = $stage1 | Where-Object { $_.Model -eq $top } | Select-Object -First 1
   $chair.Content = $fallback.Content
   $chair.Model = "$Chairman(->$top)"
@@ -279,7 +312,8 @@ $finalPath = Join-Path $OutDir 'FINAL.md'
 [IO.File]::WriteAllText($finalPath, $chair.Content, [Text.UTF8Encoding]::new($false))
 
 $summary = [pscustomobject]@{
-  task = $Task; effort = $Effort; chairman = $Chairman
+  task = $Task; effort = $Effort; chairman = $Chairman; rank_audit = [bool]$Rank
+  seats_failed = @($failed1 | ForEach-Object { $_.Model })
   stage1 = @($stage1 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
   stage2 = @($stage2 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
   aggregate = $aggregate
