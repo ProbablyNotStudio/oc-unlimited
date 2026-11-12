@@ -6493,6 +6493,7 @@ $script:UsqueRoot         = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque'
 $script:UsqueAccountsDir  = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque-accounts'
 $script:UsqueStandbyDir   = Join-Path $env:LOCALAPPDATA 'oc-unlimited\usque-accounts\standby'
 $script:UsqueStatePath    = Join-Path $root 'usque-pool.json'
+$script:UsqueBlockLog     = Join-Path $root 'usque-block-changes.jsonl'
 $script:UsqueAutoStatePath = Join-Path $root 'usque-auto.json'
 $script:UsqueWarpService  = 'CloudflareWARP'
 $script:UsqueBasePort     = 41100
@@ -7579,6 +7580,7 @@ function Invoke-UsqueExitReplace {
       }
     }
     $st.exits = $exits
+    Add-UsqueBlockChange -Port $port -OldIp ([string]$oldExit.ip) -NewIp ([string]$best.Ip) -Source $best.Source -Reason 'replace'
     if ([string]$best.Mode -ne [string]$mode) { Add-UsqueFallbackCount -State $st | Out-Null }
     Write-UsqueState -State $st
 
@@ -7641,6 +7643,7 @@ function Invoke-UsqueMaintain {
         $probe = $probes[[int]$e.port]
         if (-not $probe -or -not $probe.Ok) { continue }
         if ([string]$e.ip -ne [string]$probe.Ip) {
+          Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$probe.Ip) -Reason 'refresh'
           $e.ip = [string]$probe.Ip
           $e.healthy = $true
           $refreshed = $true
@@ -7657,6 +7660,7 @@ function Invoke-UsqueMaintain {
         $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
         if ($r) {
           $prevMode = if ($e.mode) { [string]$e.mode } else { '' }
+          Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$r.Ip) -Reason 'revive'
           $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
           if ($r.Mode) {
             if ($prevMode -and [string]$r.Mode -ne $prevMode) { Add-UsqueFallbackCount -State $st | Out-Null }
@@ -7994,6 +7998,69 @@ function Invoke-UsqueModeSwitch {
   } finally { Exit-UsqueLaneLock $lock }
 }
 
+# An exit's egress /64 is the unit of free-tier quota. Keep an append-only
+# record of every real change so drift is auditable after the fact instead of
+# only visible in the latest state snapshot.
+function Add-UsqueBlockChange {
+  param([int]$Port, [string]$OldIp, [string]$NewIp, [string]$Source = '', [string]$Reason = '')
+  try {
+    $oldSubnet = Get-UsqueSubnet64 $OldIp
+    $newSubnet = Get-UsqueSubnet64 $NewIp
+    if (-not $newSubnet -or $oldSubnet -eq $newSubnet) { return }
+    $entry = [ordered]@{
+      time       = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      port       = $Port
+      old_subnet = $oldSubnet
+      new_subnet = $newSubnet
+      source     = $Source
+      reason     = $Reason
+    } | ConvertTo-Json -Compress
+    [IO.File]::AppendAllText($script:UsqueBlockLog, $entry + "`n", (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Get-UsqueBlockRows {
+  param($State)
+  $rows = @()
+  foreach ($e in @($State.exits)) {
+    if (-not $e -or -not $e.ip) { continue }
+    $subnet = Get-UsqueSubnet64 ([string]$e.ip)
+    if (-not $subnet) { $subnet = [string]$e.ip }
+    $replacedAt = [int64]0
+    if ($null -ne $e.replaced_at) { $replacedAt = [int64]$e.replaced_at }
+    $source = ''
+    if ($e.PSObject.Properties['source']) { $source = [string]$e.source }
+    $rows += [pscustomobject]@{
+      Port = [int]$e.port; Ip = [string]$e.ip; Subnet = [string]$subnet
+      Pid = [int]$e.pid; Source = $source; ReplacedAt = $replacedAt
+    }
+  }
+  return $rows
+}
+
+function Show-UsqueBlocks {
+  param([switch]$Watch)
+  do {
+    if ($Watch) { Clear-Host }
+    $state = Read-UsqueState
+    if (-not $state) { Write-Info 'usque blocks: not configured (run: oc2api.ps1 usque-pool 8)'; return }
+    $rows = @(Get-UsqueBlockRows -State $state)
+    $subnets = @($rows | ForEach-Object { $_.Subnet } | Sort-Object -Unique)
+    Write-Host ("  egress blocks: {0} distinct /64 across {1} exit(s)" -f @($subnets).Count, @($rows).Count)
+    foreach ($row in $rows) {
+      $when = '-'
+      if ($row.ReplacedAt -gt 0) { $when = [DateTimeOffset]::FromUnixTimeSeconds($row.ReplacedAt).LocalDateTime.ToString('MM-dd HH:mm:ss') }
+      $src = if ($row.Source) { $row.Source } else { '-' }
+      Write-Host ("    port {0}  {1,-30} pid {2,-6} {3,-9} changed {4}" -f $row.Port, $row.Subnet, $row.Pid, $src, $when)
+    }
+    if ($script:UsqueBlockLog -and (Test-Path -LiteralPath $script:UsqueBlockLog)) {
+      $last = @(Get-Content -LiteralPath $script:UsqueBlockLog -Tail 1 -ErrorAction SilentlyContinue)
+      if ($last.Count -gt 0) { Write-Host ("  ledger     : {0}" -f $last[0]) }
+    }
+    if ($Watch) { Start-Sleep -Seconds 5 }
+  } while ($Watch)
+}
+
 function Show-UsqueStatus {
   $state = Read-UsqueState
   if (-not $state) { Write-Info 'usque lane: not configured (run: oc2api.ps1 usque-pool 6)'; return }
@@ -8007,6 +8074,13 @@ function Show-UsqueStatus {
   if ($sum) {
     $live = if ($sum.LiveFallbacks -gt 0) { "$($sum.LiveFallbacks) live" } else { 'none live' }
     Write-Host ("  transport  : {0} exits (l4 {1}, http2 {2}); fallbacks {3}, {4} total" -f $sum.Total, $sum.L4, $sum.Http2, $live, $sum.FallbackCount)
+  }
+  $blockRows = @(Get-UsqueBlockRows -State $state)
+  if ($blockRows.Count -gt 0) {
+    $distinctBlocks = @($blockRows | ForEach-Object { $_.Subnet } | Sort-Object -Unique).Count
+    $newestBlock = ($blockRows | Sort-Object ReplacedAt -Descending | Select-Object -First 1).ReplacedAt
+    $blockWhen = if ($newestBlock -gt 0) { [DateTimeOffset]::FromUnixTimeSeconds($newestBlock).LocalDateTime.ToString('HH:mm:ss') } else { '-' }
+    Write-Host ("  blocks     : {0} distinct /64; last change {1}" -f $distinctBlocks, $blockWhen)
   }
   $standby = Get-UsqueStandbyCount
   Write-Host ("  standby    : {0}/{1} pre-registered" -f $standby, [int]$script:UsqueStandbyTarget)
@@ -8417,6 +8491,12 @@ switch ($cmd) {
     }
     exit 0
   }
+  'usque-blocks' {
+    # Show the egress /64 each exit is actually using, plus the ledger tail.
+    $watch = @($rest | Where-Object { $_ -match '(?i)^-?-?watch$' }).Count -gt 0
+    Show-UsqueBlocks -Watch:$watch
+    exit 0
+  }
   'usque-replace' {
     # Re-register one exit in place on its existing port until its egress /64
     # differs from its siblings. No gateway restart, no fleet drop.
@@ -8458,7 +8538,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

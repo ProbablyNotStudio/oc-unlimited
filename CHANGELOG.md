@@ -2,6 +2,17 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.0] - 2026-11-12
+
+### Added
+
+- **`usque-blocks` view.** Lists every exit's port, egress `/64`, pid, provenance, and when that identity last changed, plus the distinct-block count and the ledger tail. `-Watch` redraws every 5 s so a drift is visible while it happens.
+- **Block-change ledger.** `usque-block-changes.jsonl` records one line per real `/64` change (`time`, `port`, `old_subnet`, `new_subnet`, `source`, `reason`) from replacements, probe refreshes, and revivals. `usque-status` gained `blocks : N distinct /64; last change HH:mm:ss`.
+
+### Notes
+
+- The ledger is append-only and local: `Get-Content .\usque-block-changes.jsonl -Tail 20` or `-Wait` is the whole audit trail. A probe that reports the same `/64` writes nothing, so the file stays a change log rather than a heartbeat.
+
 ## [v1.10.0] - 2026-11-12
 
 ### Added

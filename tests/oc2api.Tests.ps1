@@ -3811,4 +3811,52 @@ Describe 'Usque standby pool and pressure rotation (v1.10.0)' {
   }
 }
 
+Describe 'Usque egress block ledger (v1.11.0)' {
+  It 'records a change only when the /64 differs' {
+    $tmp = Join-Path $env:TEMP ('oc-blocks-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $oldLog = $script:UsqueBlockLog
+    try {
+      $script:UsqueBlockLog = Join-Path $tmp 'blocks.jsonl'
+      Add-UsqueBlockChange -Port 41100 -OldIp '2a09:bac1:5ac0:8::1:1' -NewIp '2a09:bac1:5ae0:8::2:2' -Reason 'test'
+      Add-UsqueBlockChange -Port 41100 -OldIp '2a09:bac1:5ae0:8::2:2' -NewIp '2a09:bac1:5ae0:8::2:9' -Reason 'test'
+      Add-UsqueBlockChange -Port 41101 -OldIp '' -NewIp '2a09:bac5:4fa5:16d2::246:82' -Reason 'test'
+      $rows = @(Get-Content -LiteralPath $script:UsqueBlockLog)
+      $rows.Count | Should Be 2
+      ($rows[0] | ConvertFrom-Json).new_subnet | Should Be '2a09:bac1:5ae0:8'
+      ($rows[1] | ConvertFrom-Json).old_subnet | Should BeNullOrEmpty
+    } finally {
+      $script:UsqueBlockLog = $oldLog
+      Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  It 'maps state exits to block rows with provenance' {
+    $state = [pscustomobject]@{ exits = @(
+        [pscustomobject]@{ port = 41100; pid = 11; ip = '2a09:bac1:5ae0:8::1:1'; replaced_at = 100; source = 'standby' },
+        [pscustomobject]@{ port = 41101; pid = 12; ip = '' }
+      ) }
+    $rows = @(Get-UsqueBlockRows -State $state)
+    $rows.Count | Should Be 1
+    $rows[0].Subnet | Should Be '2a09:bac1:5ae0:8'
+    $rows[0].Source | Should Be 'standby'
+    $rows[0].ReplacedAt | Should Be 100
+  }
+
+  It 'wires the command, the status line, and the change hooks' {
+    # Resolve the engine from the loaded function so the assertion works both
+    # in-place and under the gate hook's relocated copy.
+    $engine = (Get-Command Show-UsqueBlocks).ScriptBlock.File
+    if (-not $engine -or -not (Test-Path -LiteralPath $engine)) { $engine = Join-Path $root 'oc2api.ps1' }
+    $oc = Get-Content -LiteralPath $engine -Raw
+    $oc | Should Match "'usque-blocks' \{"
+    $oc | Should Match 'Show-UsqueBlocks -Watch:\$watch'
+    $oc | Should Match 'blocks     : \{0\} distinct /64'
+    $oc | Should Match 'usque-block-changes\.jsonl'
+    $oc | Should Match '-Reason ''replace'''
+    $oc | Should Match '-Reason ''refresh'''
+    $oc | Should Match '-Reason ''revive'''
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
