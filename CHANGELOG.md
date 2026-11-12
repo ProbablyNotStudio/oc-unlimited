@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.5] - 2026-11-13
+
+### Added
+
+- **Our Free Model toggle.** The panel now starts and stops the local model service behind the `our-free-model` provider without launching OmniRoute. The lamp mirrors the live `/health` answer (off is the default and nothing auto-starts), the engine reuses OmniRoute's own `Start-Our-Free-Model.ps1` launcher so mutex and stale-lock handling stay in one place, and every action streams its log into the panel. `ofm-start`, `ofm-stop`, and `ofm-status` are available from the CLI too. Stop refuses to kill a port 18900 owner that is not the service's `node cli.mjs`, and disconnect asks for confirmation because anything pointed at that endpoint fails until it is started again.
+
 ## [v1.11.4] - 2026-11-12
 
 ### Fixed

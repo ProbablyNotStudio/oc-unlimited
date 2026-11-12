@@ -938,7 +938,7 @@ $bFresh.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('fresh', $m) "fresh WARP block (verify with $m)"
 })
-$lblHint = New-Lbl 'direct opencode/<model> lane only - the agent uses the gateway pool' 224 518 400 16 $C.Dim
+$lblHint = New-Lbl 'direct lane only' 402 518 220 16 $C.Dim
 $x = 40
 foreach ($pair in @(
   @{Text='wgcf Download';  Cmd='wgcf-download'; Color=$C.Yellow; W=130},
@@ -1013,6 +1013,40 @@ $script:UsqueBtn.Add_Click({
     $script:UsqueOn = $true
     Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $true
     Run-Mgr @('usque-pool') 'start usque lane (TCP/443 exits)'
+  }
+})
+# Our Free Model sidecar toggle. Default OFF: the panel never starts it by
+# itself, and the lamp mirrors the live /health answer. OmniRoute may own the
+# same service; the launcher's mutex keeps the two from double-starting.
+function Get-OfmOn {
+  try {
+    $h = Invoke-RestMethod -Uri 'http://127.0.0.1:18900/health' -TimeoutSec 1 -ErrorAction Stop
+    return ([bool]$h.ok -and [string]$h.service -eq 'our-free-model-standalone')
+  } catch { return $false }
+}
+function Update-OfmToggle {
+  if (-not $script:OfmBtn) { return }
+  $on = Get-OfmOn
+  if ($on -eq $script:OfmOn) { return }
+  $script:OfmOn = $on
+  Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
+}
+$script:OfmOn = Get-OfmOn
+$script:OfmBtn = New-Btn 'Our Free Model' 224 510 170 32
+Set-ToggleStyle $script:OfmBtn 'Our Free Model' $script:OfmOn
+$script:OfmBtn.Add_Click({
+  if ($script:OfmOn) {
+    $r = [Windows.Forms.MessageBox]::Show(
+      "Disconnect Our Free Model?`n`nAnything using it (OmniRoute, OpenCode our-free-model/*) fails until it is started again.",
+      'OpenCode Unlimited', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $script:OfmOn = $false
+    Set-ToggleStyle $script:OfmBtn 'Our Free Model' $false
+    Run-Mgr @('ofm-stop') 'disconnect Our Free Model'
+  } else {
+    $script:OfmOn = $true
+    Set-ToggleStyle $script:OfmBtn 'Our Free Model' $true
+    Run-Mgr @('ofm-start') 'connect Our Free Model'
   }
 })
 # Rotation controls: Auto-Rotate is the single master switch over the wgcf
@@ -4842,6 +4876,9 @@ $statusTimer.Add_Tick({
     # The usque lane can be rebuilt by the supervisor without a click, so the
     # toggle follows the live marker instead of trusting its last click.
     Update-UsqueToggle
+    # Same for the Our Free Model sidecar: OmniRoute or a crash can change it
+    # between clicks, so the lamp mirrors /health.
+    Update-OfmToggle
     # Advance-RcState used to run only from PendingTimer, which is stopped the
     # moment the restart command completes. Polling here lets "Restart &
     # Continue" reach the launch step after Pending has cleared.

@@ -3876,4 +3876,45 @@ Describe 'Usque egress block ledger (v1.11.0)' {
   }
 }
 
+Describe 'Our Free Model sidecar' {
+  It 'treats a closed port as not ready' {
+    (Test-OfmReady -Port 55991) | Should Be $false
+  }
+  It 'never mistakes a non-cli.mjs process for the service' {
+    (Test-OfmProcess 0) | Should Be $false
+    (Test-OfmProcess $PID) | Should Be $false
+  }
+  It 'requires the standalone service identity and advertises all three commands' {
+    (Get-Command Test-OfmReady -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    (Get-Command Start-OfmService -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    (Get-Command Stop-OfmService -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    (Get-Command Show-OfmStatus -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    (Get-Command Test-OfmReady).Definition | Should Match 'our-free-model-standalone'
+  }
+  It 'starts the shared launcher with the panel defaults' {
+    $script:OfmLauncher | Should Match 'Start-Our-Free-Model\.ps1'
+    $script:OfmPort | Should Be 18900
+    $def = (Get-Command Start-OfmService).Definition
+    $def.Contains("'-Port', [string]`$script:OfmPort") | Should Be $true
+    $def.Contains("'-DataDir', ") | Should Be $true
+  }
+  It 'refuses to kill a port owner that is not the service' {
+    (Get-Command Stop-OfmService).Definition | Should Match 'refusing to kill it'
+    (Get-Command Test-OfmProcess).Definition.Contains('cli\.mjs') | Should Be $true
+  }
+  It 'wires an off-by-default GUI toggle that streams logs' {
+    $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+    if (Test-Path -LiteralPath $guiPath) {
+      $gui = Get-Content -LiteralPath $guiPath -Raw
+      $gui | Should Match "New-Btn 'Our Free Model' 224 510 170 32"
+      $gui | Should Match '\$script:OfmOn = Get-OfmOn'
+      $gui | Should Match 'Update-OfmToggle'
+      $gui | Should Match "Run-Mgr @\('ofm-start'\)"
+      $gui | Should Match "Run-Mgr @\('ofm-stop'\)"
+    } else {
+      (Get-Command Start-OfmService -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    }
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

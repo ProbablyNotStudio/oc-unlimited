@@ -8126,6 +8126,120 @@ function Show-UsqueStatus {
   }
 }
 
+# --- Our Free Model sidecar -------------------------------------------------
+# The local model service behind the "our-free-model" provider. OmniRoute owns
+# the normal lifecycle; this lets the panel start or stop that same unit (same
+# mutex, same stale-lock repair, same readiness wait) without launching
+# OmniRoute itself.
+$script:OfmPort = 18900
+$script:OfmDataDir = if ($env:OFM_HOME) { $env:OFM_HOME } else { Join-Path $env:USERPROFILE '.our-free-model' }
+$script:OfmLauncher = if ($env:OFM_LAUNCHER) { $env:OFM_LAUNCHER } else {
+  'C:\1Development\1Dev\1MODDED\Roblox-Workflow\01-Applications\Omnichat\OmniRoute-Chat\Start-Our-Free-Model.ps1'
+}
+
+function Test-OfmReady {
+  param([int]$Port = $script:OfmPort)
+  try {
+    $h = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/health" -f $Port) -TimeoutSec 3 -ErrorAction Stop
+    return ([bool]$h.ok -and [string]$h.service -eq 'our-free-model-standalone')
+  } catch { return $false }
+}
+
+function Get-OfmPid {
+  $pidFile = Join-Path $script:OfmDataDir 'service.pid'
+  if (Test-Path -LiteralPath $pidFile) {
+    try {
+      $raw = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction Stop).Trim()
+      $n = 0
+      if ([int]::TryParse($raw, [ref]$n) -and $n -gt 0) { return $n }
+    } catch {}
+  }
+  try {
+    $conn = Get-NetTCPConnection -LocalPort $script:OfmPort -State Listen -ErrorAction Stop | Select-Object -First 1
+    if ($conn) { return [int]$conn.OwningProcess }
+  } catch {}
+  return 0
+}
+
+function Test-OfmProcess {
+  param([int]$TargetPid)
+  if ($TargetPid -le 0) { return $false }
+  try {
+    $p = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $TargetPid) -ErrorAction Stop
+    return ($null -ne $p -and [string]$p.CommandLine -match 'cli\.mjs')
+  } catch { return $false }
+}
+
+function Start-OfmService {
+  if (Test-OfmReady) {
+    Write-Ok ("Our Free Model is already running: http://127.0.0.1:{0}" -f $script:OfmPort)
+    return 0
+  }
+  if (-not (Test-Path -LiteralPath $script:OfmLauncher)) {
+    Write-Err ("Our Free Model launcher not found: {0}" -f $script:OfmLauncher)
+    return 1
+  }
+  if (-not (Test-Path -LiteralPath $script:OfmDataDir)) { New-Item -ItemType Directory -Force -Path $script:OfmDataDir | Out-Null }
+  $out = Join-Path $script:OfmDataDir 'launcher.out.log'
+  $err = Join-Path $script:OfmDataDir 'launcher.err.log'
+  Write-Info ("starting Our Free Model on port {0}" -f $script:OfmPort)
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $script:OfmLauncher),
+    '-Port', [string]$script:OfmPort, '-DataDir', ('"{0}"' -f $script:OfmDataDir))
+  $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru `
+    -RedirectStandardOutput $out -RedirectStandardError $err
+  [void]$proc.WaitForExit(120000)
+  $tail = @()
+  foreach ($f in @($out, $err)) {
+    if (Test-Path -LiteralPath $f) { $tail += @(Get-Content -LiteralPath $f -Tail 8 -ErrorAction SilentlyContinue) }
+  }
+  foreach ($line in @($tail | Where-Object { $_ -and $_.Trim() })) { Write-Host $line }
+  if (Test-OfmReady) {
+    Write-Ok ("Our Free Model is ready: http://127.0.0.1:{0}" -f $script:OfmPort)
+    return 0
+  }
+  Write-Err ("Our Free Model did not start; see {0}" -f (Join-Path $script:OfmDataDir 'service-error.log'))
+  return 1
+}
+
+function Stop-OfmService {
+  $targetPid = Get-OfmPid
+  if (-not (Test-OfmProcess $targetPid)) {
+    if (Test-OfmReady) {
+      Write-Err ("port {0} answers but its owner is not the Our Free Model node process; refusing to kill it" -f $script:OfmPort)
+      return 1
+    }
+    Write-Ok 'Our Free Model is already stopped'
+    return 0
+  }
+  Write-Info ("stopping Our Free Model (pid {0})" -f $targetPid)
+  try { Stop-Process -Id $targetPid -Force -ErrorAction Stop }
+  catch {
+    Write-Err ("could not stop pid {0}: {1}" -f $targetPid, $_.Exception.Message)
+    return 1
+  }
+  $deadline = (Get-Date).AddSeconds(15)
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Test-OfmProcess $targetPid) -and -not (Test-OfmReady)) {
+      Write-Ok 'Our Free Model disconnected'
+      return 0
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Err ("Our Free Model is still answering on port {0} after 15s" -f $script:OfmPort)
+  return 1
+}
+
+function Show-OfmStatus {
+  $ready = Test-OfmReady
+  $targetPid = Get-OfmPid
+  $alive = Test-OfmProcess $targetPid
+  $state = if ($ready) { 'running' } elseif ($alive) { 'starting' } else { 'stopped' }
+  Write-Host ("Our Free Model : {0}" -f $state)
+  Write-Host ("endpoint       : http://127.0.0.1:{0}/v1" -f $script:OfmPort)
+  if ($alive) { Write-Host ("pid            : {0} (node cli.mjs)" -f $targetPid) }
+  Write-Host ("data           : {0}" -f $script:OfmDataDir)
+}
+
 # ---- dispatch -----------------------------------------------------------
 $cmd = if ($Args -and $Args.Count -gt 0) { $Args[0].ToLower() } else { 'status' }
 $rest = @()
@@ -8535,6 +8649,9 @@ switch ($cmd) {
   }
   'usque-auto' { if (Invoke-UsqueAuto) { exit 0 } else { exit 1 } }
   'usque-status' { Show-UsqueStatus; exit 0 }
+  'ofm-start'  { exit (Start-OfmService) }
+  'ofm-stop'   { exit (Stop-OfmService) }
+  'ofm-status' { Show-OfmStatus; exit 0 }
   'session-resume' {
     # Called by the panel's free-usage watcher: resume one exact session once.
     $dir = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
@@ -8555,7 +8672,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
