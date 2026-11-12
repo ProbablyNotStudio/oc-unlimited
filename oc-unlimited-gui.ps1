@@ -1931,6 +1931,37 @@ function Test-GatewayPort {
   }
 }
 
+# A cold boot leaves the gateway process alive for one to two minutes before
+# /healthz reports ready. While it is warming the panel must say STARTING and
+# must not fire another start: the engine already treats a young pid as alive.
+function Get-GatewayPidAge {
+  try {
+    $pidFile = Join-Path $script:Root 'oc2api.pid'
+    $raw = ''
+    if (Test-Path -LiteralPath $pidFile) {
+      $raw = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction Stop).Trim()
+    }
+    $procId = 0
+    if ($raw -match '^\d+$') { $procId = [int]$raw }
+    if ($procId -le 0) {
+      $proc = Get-Process -Name 'opencode2api' -ErrorAction SilentlyContinue |
+        Sort-Object StartTime | Select-Object -First 1
+      if ($proc) { $procId = $proc.Id }
+    }
+    if ($procId -le 0) { return -1 }
+    $p = Get-Process -Id $procId -ErrorAction Stop
+    return [int]((Get-Date) - $p.StartTime).TotalSeconds
+  } catch {
+    return -1
+  }
+}
+
+function Test-GatewayWarming {
+  if (-not (Test-GatewayPort)) { return $false }
+  $age = Get-GatewayPidAge
+  return ($age -ge 0 -and $age -lt 300)
+}
+
 function Convert-HealthResponse($r) {
   $body = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
   $httpOk = $r.IsSuccessStatusCode
@@ -2147,6 +2178,18 @@ function Get-OpenCodeVersionStatus {
 function Start-GatewayIfDown {
   $h = Get-HealthSync
   if ($h) { return $false }
+  if (Test-GatewayWarming) {
+    # The process is up but /healthz is not ready yet. Starting it again only
+    # produces "already running" noise; wait for the probe to flip.
+    Log 'gateway is starting - waiting for readiness'
+    if (-not $script:BootRetryUntil) {
+      # Still arm the watchdog: if the pid ages past the warm window and the
+      # probe never succeeds, Maybe-BootRetry will restart it.
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    }
+    return $false
+  }
   Log 'gateway not running - starting it'
   Run-Mgr @('start') 'startup: start gateway'
   return $true
@@ -2854,6 +2897,10 @@ function Maybe-BootRetry {
   if ($script:Pending -or $script:RcState) { return }
   $h = Get-Health
   if ($h) { $script:BootRetryUntil = 0; return }
+  # A young gateway pid means the boot is still in progress; do not log "still
+  # down" or start a second instance. A stuck process ages past the window and
+  # falls through to the retry below.
+  if (Test-GatewayWarming) { return }
   if ($now - $script:BootRetryLast -lt 60) { return }
   $script:BootRetryLast = $now
   Log 'startup: gateway still down - retrying'
@@ -4157,17 +4204,25 @@ function Refresh-StatusCore {
       $lblInfo.Text = 'waiting for WARP to register...'
       return
     }
+    if (Test-GatewayWarming) {
+      # Process is alive but /healthz is not ready: a normal cold-boot state.
+      $dot.ForeColor = $script:C.Yellow
+      $lblState.Text = 'Gateway: STARTING'
+      $lblState.ForeColor = $script:C.Yellow
+      $lblInfo.Text = 'gateway process is up - waiting for /healthz'
+      return
+    }
     $dot.ForeColor = $script:C.Red
     $lblState.Text = 'Gateway: STOPPED'
     $lblState.ForeColor = $script:C.Red
     $lblInfo.Text = 'Press "Start Gateway" to bring it up.'
     if (Test-GatewayPort) {
-      # The port answers but /healthz has not produced a snapshot yet (probe
-      # in flight, or a just-restarted gateway). Do not report STOPPED.
+      # Port open, process too old to be "warming", and no snapshot: the probe
+      # itself is failing. Say so instead of "pending" forever.
       $dot.ForeColor = $script:C.Yellow
       $lblState.Text = 'Gateway: RUNNING'
       $lblState.ForeColor = $script:C.Yellow
-      $lblInfo.Text = 'health probe pending - API: http://127.0.0.1:8080/v1'
+      $lblInfo.Text = 'health probe is failing - see oc-unlimited-gui.log'
     }
     return
   }

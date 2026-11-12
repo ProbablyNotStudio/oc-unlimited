@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.4] - 2026-11-12
+
+### Fixed
+
+- **Boot-time false "gateway down".** A cold boot leaves the gateway process alive for one to two minutes before `/healthz` answers. The panel probed with a 2 s budget, declared it down, fired a duplicate start, and sat on "health probe pending" while the process was already warming. It now detects that state (port open plus a live `opencode2api` pid younger than 300 s), shows `Gateway: STARTING` / "gateway process is up - waiting for /healthz", and neither logs "still down" nor starts a second instance. A pid older than the warm window still triggers the retry, and a failing probe on an old process now says "health probe is failing - see oc-unlimited-gui.log" instead of "pending" forever.
+
 ## [v1.11.3] - 2026-11-12
 
 ### Fixed
