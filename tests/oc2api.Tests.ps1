@@ -3856,6 +3856,23 @@ Describe 'Usque egress block ledger (v1.11.0)' {
     $oc | Should Match '-Reason ''replace'''
     $oc | Should Match '-Reason ''refresh'''
     $oc | Should Match '-Reason ''revive'''
+    $oc | Should Match "\-Source 'refresh' \-Reason 'refresh'"
+    $oc | Should Match "\-Source 'revive' \-Reason 'revive'"
+    $oc | Should Match 'Get-Content -LiteralPath \$script:UsqueBlockLog -Tail 1'
+  }
+  It 'returns true only when the ledger records a new block' {
+    $tmp = Join-Path $env:TEMP ('oc-block-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $oldLog = $script:UsqueBlockLog
+    try {
+      $script:UsqueBlockLog = Join-Path $tmp 'ledger.jsonl'
+      (Add-UsqueBlockChange -Port 1 -OldIp '2a09:bac1:5ac0:8::1:1' -NewIp '2a09:bac1:5ae0:8::2:2' -Reason 'test') | Should Be $true
+      (Add-UsqueBlockChange -Port 1 -OldIp '2a09:bac1:5ae0:8::2:2' -NewIp '2a09:bac1:5ae0:8::2:9' -Reason 'test') | Should Be $false
+      @(Get-Content -LiteralPath $script:UsqueBlockLog).Count | Should Be 1
+    } finally {
+      $script:UsqueBlockLog = $oldLog
+      Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 

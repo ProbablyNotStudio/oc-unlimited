@@ -7643,7 +7643,11 @@ function Invoke-UsqueMaintain {
         $probe = $probes[[int]$e.port]
         if (-not $probe -or -not $probe.Ok) { continue }
         if ([string]$e.ip -ne [string]$probe.Ip) {
-          Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$probe.Ip) -Reason 'refresh'
+          $changed = Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$probe.Ip) -Source 'refresh' -Reason 'refresh'
+          if ($changed) {
+            $e | Add-Member -NotePropertyName replaced_at -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
+            $e | Add-Member -NotePropertyName source -NotePropertyValue 'refresh' -Force
+          }
           $e.ip = [string]$probe.Ip
           $e.healthy = $true
           $refreshed = $true
@@ -7660,7 +7664,11 @@ function Invoke-UsqueMaintain {
         $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
         if ($r) {
           $prevMode = if ($e.mode) { [string]$e.mode } else { '' }
-          Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$r.Ip) -Reason 'revive'
+          $changed = Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$r.Ip) -Source 'revive' -Reason 'revive'
+          if ($changed) {
+            $e | Add-Member -NotePropertyName replaced_at -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
+            $e | Add-Member -NotePropertyName source -NotePropertyValue 'revive' -Force
+          }
           $e.pid = $r.Pid; $e.ip = $r.Ip; $e.healthy = $true
           if ($r.Mode) {
             if ($prevMode -and [string]$r.Mode -ne $prevMode) { Add-UsqueFallbackCount -State $st | Out-Null }
@@ -8006,7 +8014,7 @@ function Add-UsqueBlockChange {
   try {
     $oldSubnet = Get-UsqueSubnet64 $OldIp
     $newSubnet = Get-UsqueSubnet64 $NewIp
-    if (-not $newSubnet -or $oldSubnet -eq $newSubnet) { return }
+    if (-not $newSubnet -or $oldSubnet -eq $newSubnet) { return $false }
     $entry = [ordered]@{
       time       = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       port       = $Port
@@ -8016,7 +8024,8 @@ function Add-UsqueBlockChange {
       reason     = $Reason
     } | ConvertTo-Json -Compress
     [IO.File]::AppendAllText($script:UsqueBlockLog, $entry + "`n", (New-Object Text.UTF8Encoding($false)))
-  } catch {}
+    return $true
+  } catch { return $false }
 }
 
 function Get-UsqueBlockRows {
@@ -8079,6 +8088,14 @@ function Show-UsqueStatus {
   if ($blockRows.Count -gt 0) {
     $distinctBlocks = @($blockRows | ForEach-Object { $_.Subnet } | Sort-Object -Unique).Count
     $newestBlock = ($blockRows | Sort-Object ReplacedAt -Descending | Select-Object -First 1).ReplacedAt
+    # A refresh/revive can append to the ledger without a replace timestamp on
+    # older state; the ledger is the authority for "last change".
+    if ($script:UsqueBlockLog -and (Test-Path -LiteralPath $script:UsqueBlockLog)) {
+      try {
+        $tail = Get-Content -LiteralPath $script:UsqueBlockLog -Tail 1 -ErrorAction Stop
+        if ($tail) { $ledgerAt = [int64](($tail | ConvertFrom-Json).time); if ($ledgerAt -gt $newestBlock) { $newestBlock = $ledgerAt } }
+      } catch {}
+    }
     $blockWhen = if ($newestBlock -gt 0) { [DateTimeOffset]::FromUnixTimeSeconds($newestBlock).LocalDateTime.ToString('HH:mm:ss') } else { '-' }
     Write-Host ("  blocks     : {0} distinct /64; last change {1}" -f $distinctBlocks, $blockWhen)
   }

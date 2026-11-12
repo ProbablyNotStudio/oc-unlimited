@@ -2,6 +2,13 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.1] - 2026-11-12
+
+### Fixed
+
+- **Refresh and revive timestamps.** A `/64` change discovered by the maintenance probe refresh or by reviving a dead exit now stamps `replaced_at` and `source` on the exit, so the `usque-blocks` `changed` column and `usque-status` no longer lag behind the ledger.
+- **Status "last change" is ledger-backed.** When older state carries no replace timestamp, the status line falls back to the newest ledger row instead of showing `-`.
+
 ## [v1.11.0] - 2026-11-12
 
 ### Added
