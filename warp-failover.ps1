@@ -107,6 +107,28 @@ function Test-UsqueLaneActive {
   return $false
 }
 
+# A complete lane means every recorded exit has an address, no exit is marked
+# unhealthy, and every pid is still the usque process it claims to be.
+function Test-UsqueLaneComplete {
+  if (-not (Test-Path -LiteralPath $UsqueStatePath)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $UsqueStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not [bool]$j.enabled) { return $false }
+    $exits = @($j.exits)
+    if ($exits.Count -lt 1) { return $false }
+    foreach ($e in $exits) {
+      if (-not $e) { return $false }
+      if ([string]::IsNullOrWhiteSpace([string]$e.ip)) { return $false }
+      if ($e.healthy -eq $false) { return $false }
+      $procId = 0
+      if (-not [int]::TryParse([string]$e.pid, [ref]$procId) -or $procId -le 0) { return $false }
+      $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+      if (-not $p -or $p.ProcessName -ne 'usque') { return $false }
+    }
+    return $true
+  } catch { return $false }
+}
+
 # The lane's state carries the operator's intent: auto=true means "keep this
 # lane up", cleared only by usque-stop. The supervisor reads it so a reboot or
 # a crash does not need a manual usque-pool run.
@@ -139,6 +161,12 @@ function Invoke-UsqueAutoChild {
     # Hard bound so a stuck child cannot stop the supervisor from polling.
     if (-not $proc.WaitForExit(300000)) {
       try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      # The child may have finished the transition and only failed to exit
+      # (inherited handles). Judge the outcome by the lane, not by the process.
+      if (Test-UsqueLaneComplete) {
+        Write-RouteLog 'usque auto: child outlived the 300s bound but the lane is complete'
+        return $true
+      }
       Write-RouteLog 'usque auto failed: child exceeded 300s'
       return $false
     }
@@ -183,6 +211,10 @@ function Invoke-UsqueMaintainChild {
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     if (-not $proc.WaitForExit(180000)) {
       try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      if (Test-UsqueLaneComplete) {
+        Write-RouteLog 'usque maintain: child outlived the 180s bound but the lane is complete'
+        return $true
+      }
       Write-RouteLog 'usque maintain failed: child exceeded 180s'
       return $false
     }

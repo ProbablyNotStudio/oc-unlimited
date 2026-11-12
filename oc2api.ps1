@@ -7149,6 +7149,14 @@ function Start-UsquePool {
   }
 
   $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+  if ($Fresh) {
+    # A fresh rebuild replaces the lane on purpose. Clear every usque process
+    # from this install first, including a fleet the state file no longer
+    # describes, so the new exits cannot race a surviving old set onto new ports.
+    Write-Info 'usque pool: fresh rebuild - stopping any existing usque processes'
+    try { Stop-UsqueProcesses -Exits @() -Keep @() } catch {}
+    Start-Sleep -Milliseconds 300
+  }
   $exits = @()
   $started = @()
   $usedPorts = @()
@@ -7275,11 +7283,11 @@ function Start-UsquePool {
     if ($modeFellBack) { Add-UsqueFallbackCount -State $state | Out-Null }
     Write-UsqueState -State $state
 
-    if ($priorEnabled -and @($priorExits).Count -gt 0) {
-      $keep = @($healthy | ForEach-Object { [int]$_.pid })
-      $old = @($priorExits | Where-Object { $keep -notcontains [int]$_.pid })
-      if (@($old).Count -gt 0) { Stop-UsqueProcesses -Exits $old -Keep $keep }
-    }
+    # Kill whatever the previous pass left, recorded or not. A state file that
+    # says disabled can still describe live exits after a failed stop.
+    $keep = @($healthy | ForEach-Object { [int]$_.pid })
+    $old = @($priorExits | Where-Object { $keep -notcontains [int]$_.pid })
+    Stop-UsqueProcesses -Exits $old -Keep $keep
 
     $proxyLines = ConvertTo-UsqueProxyLines -Exits $healthy
     if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $proxyLines)) { throw 'could not write gateway proxies' }
@@ -7291,7 +7299,8 @@ function Start-UsquePool {
     # marker is disabled and the gateway is serving the old proxies - never call
     # that a working lane.
     if (-not (Test-UsqueLaneActive)) { throw 'usque exits did not survive the gateway restart' }
-    Write-Ok ("usque lane active: {0} exit(s) via {1} MASQUE" -f @($healthy).Count, $laneMode)
+    $modeMix = (@($healthy | Group-Object mode | Sort-Object Name | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', ')
+    Write-Ok ("usque lane active: {0} exit(s) via {1}" -f @($healthy).Count, $modeMix)
     return $true
   } catch {
     Write-Err ('usque pool failed: ' + $_.Exception.Message)
@@ -7544,6 +7553,28 @@ function Invoke-UsqueMaintain {
         if ($st) {
           $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -Force
           Write-UsqueState -State $st
+        }
+      }
+    }
+
+    # Additive proxy refresh: an exit that was still unhealthy when the gateway
+    # list was written never entered it. Add healthy ports that are missing;
+    # never remove one, because a transient probe miss must not shrink the list.
+    $st2 = Read-UsqueState
+    if ($st2 -and [bool]$st2.enabled) {
+      $wantPorts = @($st2.exits | Where-Object { $_.healthy -ne $false -and $_.ip } | ForEach-Object { [int]$_.port } | Sort-Object -Unique)
+      $havePorts = @()
+      try {
+        $cfgJson = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+        $havePorts = @($cfgJson.proxies | ForEach-Object { if ([string]$_ -match ':(\d+)\s*$') { [int]$Matches[1] } } | Sort-Object -Unique)
+      } catch {}
+      $missing = @($wantPorts | Where-Object { $havePorts -notcontains $_ })
+      if ($missing.Count -gt 0) {
+        Write-Info ('  gateway proxy list is missing {0} healthy exit(s); refreshing' -f $missing.Count)
+        $lines = ConvertTo-UsqueProxyLines -Exits @($st2.exits | Where-Object { $wantPorts -contains [int]$_.port })
+        if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
+          Stop-Gateway | Out-Null
+          if (Start-Gateway) { Write-Ok 'gateway ready on the refreshed proxy list' } else { Write-Warn 'gateway did not restart on the refreshed proxy list' }
         }
       }
     }

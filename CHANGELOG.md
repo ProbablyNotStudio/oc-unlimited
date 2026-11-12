@@ -2,6 +2,24 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.9.3] - 2026-11-12
+
+### Fixed
+
+- **A fresh rebuild sweeps the old fleet.** `usque-pool -Fresh` stops every usque process from this install before registering new exits, so a stale lane cannot survive alongside the new one.
+- **Prior exits are killed even when the state says disabled.** The previous-pass cleanup no longer depends on `enabled=true`. After a failed or hung stop, live exits were left running while a new pass started a second fleet on higher ports.
+- **The success line reports the real transport mix.** `usque lane active: N exit(s) via l4 x7, http2 x1` instead of claiming the requested transport for every exit.
+- **The gateway proxy list catches up with recovery.** When `usque-maintain` finds healthy exits that are missing from `config.json` (for example exits that failed their startup probe), it rewrites the proxy list and restarts the gateway. Ports are only added, never removed, so a transient probe miss cannot shrink the fleet.
+- **A child that outlives its bound is judged by the lane.** When a supervisor child hits its 180s/300s timeout, the supervisor kills it and then checks `usque-pool.json` plus the live pids. A complete lane counts as success instead of being logged as a build failure.
+
+### Changed
+
+- `usque-maintain` logs the proxy-list refresh so a recovering lane is visible in `warp-failover.log`.
+
+### Verified
+
+- New Pester tests cover the fresh-rebuild sweep, the unconditional prior-exit kill, the mode-mix message, the additive proxy refresh, and the late-child acceptance path.
+
 ## [v1.9.2] - 2026-11-12
 
 ### Fixed

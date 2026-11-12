@@ -3676,4 +3676,44 @@ Describe 'Usque lane hardening' {
   }
 }
 
+Describe 'Usque lane cleanup (v1.9.3)' {
+  It 'sweeps the old fleet on a fresh rebuild' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match '(?s)if \(\$Fresh\) \{.{0,500}?Stop-UsqueProcesses -Exits @\(\) -Keep @\(\)'
+  }
+
+  It 'kills recorded prior exits even when the state says disabled' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Not Match 'if \(\$priorEnabled -and @\(\$priorExits\)\.Count -gt 0\)'
+    $oc | Should Match '(?s)# Kill whatever the previous pass left.{0,500}?Stop-UsqueProcesses -Exits \$old -Keep \$keep'
+  }
+
+  It 'reports the actual mode mix, not the requested mode' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'Group-Object mode'
+    $oc | Should Match '\{0\} x\{1\}'
+    $oc | Should Match 'usque lane active: \{0\} exit\(s\) via \{1\}" -f @\(\$healthy\)\.Count, \$modeMix'
+  }
+
+  It 'adds healthy exits the gateway list is missing' {
+    $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
+    $oc | Should Match 'gateway proxy list is missing'
+    $oc | Should Match '\$missing = @\(\$wantPorts \| Where-Object \{ \$havePorts -notcontains \$_ \}\)'
+    $oc | Should Match 'gateway ready on the refreshed proxy list'
+  }
+
+  It 'treats a late child as success when the lane is complete' {
+    $sv = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\warp-failover.ps1'))
+    $sv | Should Match 'function Test-UsqueLaneComplete'
+    $sv | Should Match 'child outlived the 300s bound but the lane is complete'
+    $sv | Should Match 'child outlived the 180s bound but the lane is complete'
+  }
+
+  It 'still fails the child when the lane is incomplete on timeout' {
+    $sv = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\warp-failover.ps1'))
+    $sv | Should Match "(?s)child outlived the 300s bound but the lane is complete'.{0,300}?usque auto failed: child exceeded 300s"
+    $sv | Should Match "(?s)child outlived the 180s bound but the lane is complete'.{0,300}?usque maintain failed: child exceeded 180s"
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
