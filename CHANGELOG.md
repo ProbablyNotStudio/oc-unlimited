@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.3] - 2026-11-12
+
+### Fixed
+
+- **Usque row widths.** "Auto-Scale" and "Watchdog" wrap their toggle text and "WARP Diag" clipped at the right edge after the Blocks button landed. Rotation 76, Blocks 76, Auto-Scale 122, Watchdog 128, WARP Diag 150 — 8 px gaps, ending at x=900.
+
 ## [v1.11.2] - 2026-11-12
 
 ### Added
