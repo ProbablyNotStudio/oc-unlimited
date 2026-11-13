@@ -22,7 +22,7 @@ param(
   [string]$Chairman = 'deepseek-v4.1-flash-free',
   [string]$ChairmanEffort = 'low',
   [int]$MaxTokens = 16384,
-[int]$MaxTokensCeiling = 32768,
+[int]$MaxTokensCeiling = 65536,
 [int]$TokenEscalations = 2,
   [string]$Effort = 'low',
   [int]$MaxPromptChars = 48000,

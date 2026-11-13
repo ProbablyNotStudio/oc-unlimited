@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.11] - 2026-11-13
+
+### Changed
+
+- **Council escalation ceiling raised to 65,536.** The gateway accepts `max_tokens: 65536` (verified: HTTP 200, `finish=stop`), so a truncated seat or chairman can now take two doublings from 16,384 instead of stopping at 32,768. Pass `-MaxTokensCeiling` when a provider caps lower.
+
 ## [v1.11.10] - 2026-11-13
 
 ### Fixed
