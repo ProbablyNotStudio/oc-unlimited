@@ -1996,6 +1996,32 @@ function Test-GatewayWarming {
   return ($age -ge 0 -and $age -lt 300)
 }
 
+# A cold boot often beats DHCP/DNS. The gateway cannot become healthy without a
+# link, and restarting it only prints "already running", so probe the link once
+# (cached 10s) and let the caller wait instead of hammering start.
+function Test-InternetLink {
+  $now = [Environment]::TickCount64
+  if ($script:NetLinkAt -and ($now - $script:NetLinkAt) -lt 10000) {
+    return [bool]$script:NetLinkOk
+  }
+  $script:NetLinkAt = $now
+  $ok = $false
+  $client = $null
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $task = $client.ConnectAsync('1.1.1.1', 443)
+    if ($task.Wait(1200)) { $ok = [bool]$client.Connected }
+  } catch { $ok = $false } finally {
+    if ($client) { try { $client.Close() } catch {} }
+  }
+  $script:NetLinkOk = $ok
+  return $ok
+}
+
+# How long a live gateway may sit behind a failing health probe before the boot
+# watchdog treats it as wedged and restarts it.
+$script:GatewayStaleSec = 900
+
 function Convert-HealthResponse($r) {
   $body = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
   $httpOk = $r.IsSuccessStatusCode
@@ -2212,6 +2238,16 @@ function Get-OpenCodeVersionStatus {
 function Start-GatewayIfDown {
   $h = Get-HealthSync
   if ($h) { return $false }
+  if (-not (Test-InternetLink)) {
+    # No link yet: /healthz cannot answer, so a start only prints "already
+    # running". Wait for connectivity and let the watchdog resume.
+    Log 'no internet yet - waiting for connectivity'
+    if (-not $script:BootRetryUntil) {
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    }
+    return $false
+  }
   if (Test-GatewayWarming) {
     # The process is up but /healthz is not ready yet. Starting it again only
     # produces "already running" noise; wait for the probe to flip.
@@ -2219,6 +2255,17 @@ function Start-GatewayIfDown {
     if (-not $script:BootRetryUntil) {
       # Still arm the watchdog: if the pid ages past the warm window and the
       # probe never succeeds, Maybe-BootRetry will restart it.
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    }
+    return $false
+  }
+  $age = Get-GatewayPidAge
+  if ((Test-GatewayPort) -and $age -ge 0 -and $age -lt $script:GatewayStaleSec) {
+    # Alive and listening but not healthy: give it the stale window before a
+    # restart. Covers a slow upstream handshake, not just the first 5 minutes.
+    Log 'gateway is up but not healthy yet - waiting for the probe'
+    if (-not $script:BootRetryUntil) {
       $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
       $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
@@ -2931,10 +2978,12 @@ function Maybe-BootRetry {
   if ($script:Pending -or $script:RcState) { return }
   $h = Get-Health
   if ($h) { $script:BootRetryUntil = 0; return }
-  # A young gateway pid means the boot is still in progress; do not log "still
-  # down" or start a second instance. A stuck process ages past the window and
-  # falls through to the retry below.
-  if (Test-GatewayWarming) { return }
+  # No link: nothing to recover until connectivity returns.
+  if (-not (Test-InternetLink)) { return }
+  # A live gateway behind a failing probe is not "down". Leave it alone until
+  # it ages past the stale window; restarting it only prints "already running".
+  $age = Get-GatewayPidAge
+  if ((Test-GatewayPort) -and $age -ge 0 -and $age -lt $script:GatewayStaleSec) { return }
   if ($now - $script:BootRetryLast -lt 60) { return }
   $script:BootRetryLast = $now
   Log 'startup: gateway still down - retrying'
@@ -4244,6 +4293,15 @@ function Refresh-StatusCore {
       $lblState.Text = 'Gateway: STARTING'
       $lblState.ForeColor = $script:C.Yellow
       $lblInfo.Text = 'gateway process is up - waiting for /healthz'
+      return
+    }
+    if (-not (Test-InternetLink)) {
+      # A boot before DHCP/DNS/WARP is up. The gateway is fine; it just has
+      # nowhere to talk to. Say that instead of "STOPPED".
+      $dot.ForeColor = $script:C.Yellow
+      $lblState.Text = 'Gateway: WAITING'
+      $lblState.ForeColor = $script:C.Yellow
+      $lblInfo.Text = 'no internet connection - retrying automatically'
       return
     }
     $dot.ForeColor = $script:C.Red

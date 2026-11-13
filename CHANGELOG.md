@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.6] - 2026-11-13
+
+### Fixed
+
+- **Startup before the network is up.** On a cold boot the gateway is often alive while DHCP/DNS/WARP are not, so `/healthz` cannot answer; the panel called it down and re-fired a start every 60 s, each one answering "already running". The panel now probes the link (TCP to 1.1.1.1:443, cached 10 s) and shows `Gateway: WAITING` / "no internet connection - retrying automatically" without issuing a start or logging a false "still down". A live process behind a failing probe is also left alone for 900 s instead of being restarted, so a slow upstream handshake no longer looks like a crash; a genuinely wedged process still ages past that window and is restarted.
+
 ## [v1.11.5] - 2026-11-13
 
 ### Added
