@@ -154,9 +154,10 @@ function Get-ModelRoute {
     $m = if ($x.PSObject.Properties['model'] -and $x.model) { [string]$x.model } else { $Model }
     $u = if ($x.PSObject.Properties['baseUrl'] -and $x.baseUrl) { [string]$x.baseUrl } else { $BaseUrl }
     $k = if ($x.PSObject.Properties['apiKey'] -and $x.apiKey) { [string]$x.apiKey } else { $ApiKey }
-    return [pscustomobject]@{ Label = $Model; Model = $m; BaseUrl = $u; ApiKey = $k; Profiled = $true }
+    $mx = if ($x.PSObject.Properties['maxTokens'] -and [int]$x.maxTokens -gt 0) { [int]$x.maxTokens } else { 0 }
+    return [pscustomobject]@{ Label = $Model; Model = $m; BaseUrl = $u; ApiKey = $k; Profiled = $true; Max = $mx }
   }
-  [pscustomobject]@{ Label = $Model; Model = $Model; BaseUrl = $BaseUrl; ApiKey = $ApiKey; Profiled = $false }
+  [pscustomobject]@{ Label = $Model; Model = $Model; BaseUrl = $BaseUrl; ApiKey = $ApiKey; Profiled = $false; Max = 0 }
 }
 
 function Start-Call {
@@ -165,7 +166,8 @@ function Start-Call {
   $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
   $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
   $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
-  New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $Max -EffortName $EffortName
+  $effectiveMax = if ([int]$route.Max -gt $Max) { [int]$route.Max } else { $Max }
+  New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $effectiveMax -EffortName $EffortName
   $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
@@ -193,6 +195,9 @@ function Read-Call {
         $usage = $obj.usage
       }
     } catch { $errorText = 'unparseable response: ' + $_.Exception.Message }
+  }
+  if (-not $content -and $finish -eq 'length' -and -not $errorText) {
+    $errorText = 'empty completion: the whole max_tokens budget went to reasoning (raise -MaxTokens)'
   }
   [pscustomobject]@{
     Model = $Call.Model; Tag = $Call.Tag; Ms = [int]$Call.Since.ElapsedMilliseconds
