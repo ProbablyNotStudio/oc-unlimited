@@ -1602,9 +1602,11 @@ Describe 'panel pending completion is sentinel-driven' {
   $ptok = $null; $perr = $null
   $past = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$ptok, [ref]$perr)
   $pdefs = ($past.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
-    Where-Object { @('New-RunnerWrapper', 'ConvertTo-CmdSafe', 'Get-AnsiEncoding', 'Test-TaskDone', 'Test-PendingDone') -contains $_.Name } |
+    Where-Object { @('New-RunnerWrapper', 'ConvertTo-CmdSafe', 'Get-AnsiEncoding', 'Get-NowMs', 'Test-TaskDone', 'Test-PendingDone') -contains $_.Name } |
     ForEach-Object { $_.Extent.Text }) -join "`n`n"
   . ([scriptblock]::Create($pdefs))
+  # Get-NowMs reads $script:Clock; the panel creates it at load time.
+  $script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
 
   $script:CimCalls = 0
   function Test-TaskDone([string]$Name) { $script:CimCalls++; return $false }
@@ -1654,12 +1656,12 @@ Describe 'panel pending completion is sentinel-driven' {
 
       # No markers yet: stay quiet inside the throttle window.
       Remove-Item -LiteralPath $started, $done -Force
-      $script:TaskPollAt = [Environment]::TickCount64
+      $script:TaskPollAt = Get-NowMs
       ([bool](Test-PendingDone)) | Should Be $false
       $script:CimCalls | Should Be 0
 
       # Only a stale task (no marker after the throttle) falls back to CIM.
-      $script:TaskPollAt = [Environment]::TickCount64 - 4000
+      $script:TaskPollAt = (Get-NowMs) - 4000
       ([bool](Test-PendingDone)) | Should Be $false
       $script:CimCalls | Should Be 1
     } finally {

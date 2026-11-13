@@ -70,7 +70,9 @@ try {
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-try { Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue } catch {}
+try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {
+  try { [void][Reflection.Assembly]::Load('System.Net.Http, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a') } catch {}
+}
 try { [System.Windows.Forms.Application]::SetHighDpiMode([System.Windows.Forms.HighDpiMode]::SystemAware) } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
@@ -86,6 +88,11 @@ $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request
 $script:Exe      = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
 $script:SessionDb= Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
 $script:ApiUrl    = 'http://127.0.0.1:8080'
+# Windows PowerShell 5.1 on .NET Framework exposes only Environment.TickCount
+# (int32, wraps every 49.7 days). TickCount64 silently binds to $null there, which
+# turned every throttle check into "0 -lt N" and froze the health probe forever.
+$script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
+function Get-NowMs { return [int64]$script:Clock.ElapsedMilliseconds }
 $script:LogPath   = Join-Path $script:Root 'oc2api.log'
 $script:WgcfStateFile = Join-Path $script:Root 'wgcf-accounts\state.json'
 $script:LaneStateFile = Join-Path $script:Root 'wgcf-accounts\lane-state.json'
@@ -1927,6 +1934,7 @@ function Save-MarkedSessions {
 $script:HealthClient = $null
 $script:HealthTask = $null
 $script:HealthTaskAt = [int64]0
+$script:HealthTaskStartedAt = [int64]0
 $script:HealthSnapshot = $null
 $script:HealthSnapshotAt = [int64]0
 $script:HealthLastErrorAt = [int64]0
@@ -2000,7 +2008,7 @@ function Test-GatewayWarming {
 # link, and restarting it only prints "already running", so probe the link once
 # (cached 10s) and let the caller wait instead of hammering start.
 function Test-InternetLink {
-  $now = [Environment]::TickCount64
+  $now = Get-NowMs
   if ($script:NetLinkAt -and ($now - $script:NetLinkAt) -lt 10000) {
     return [bool]$script:NetLinkOk
   }
@@ -2038,9 +2046,21 @@ function Convert-HealthResponse($r) {
 
 # Kick a probe if none is in flight; absorb one that finished. Never blocks.
 function Update-Health {
-  $now = [Environment]::TickCount64
+  $now = Get-NowMs
   if ($script:HealthTask) {
-    if (-not $script:HealthTask.IsCompleted) { return }
+    if (-not $script:HealthTask.IsCompleted) {
+      # A probe that never completes must not wedge the panel forever.
+      if (($now - $script:HealthTaskStartedAt) -lt 5000) { return }
+      $script:HealthTask = $null
+      $script:HealthSnapshot = $null
+      $script:HealthSnapshotAt = $now
+      Reset-HealthClient
+      if (($now - $script:HealthLastErrorAt) -ge 15000) {
+        $script:HealthLastErrorAt = $now
+        Write-GuiLog 'health probe did not complete in 5s; client reset'
+      }
+      return
+    }
     $task = $script:HealthTask
     $script:HealthTask = $null
     $script:HealthSnapshotAt = $now
@@ -2050,9 +2070,8 @@ function Update-Health {
     } catch {
       $script:HealthSnapshot = $null
       Reset-HealthClient
-      $nowTicks = [Environment]::TickCount64
-      if (($nowTicks - $script:HealthLastErrorAt) -ge 15000) {
-        $script:HealthLastErrorAt = $nowTicks
+      if (($now - $script:HealthLastErrorAt) -ge 15000) {
+        $script:HealthLastErrorAt = $now
         Write-GuiLog ("health probe failed: " + $_.Exception.Message)
       }
     }
@@ -2063,11 +2082,25 @@ function Update-Health {
   try {
     Initialize-HealthClient
     $script:HealthTask = $script:HealthClient.GetAsync($script:ApiUrl + '/healthz')
+    $script:HealthTaskStartedAt = $now
   } catch {
     $script:HealthTask = $null
     $script:HealthSnapshot = $null
     $script:HealthSnapshotAt = $now
     Reset-HealthClient
+    if (($now - $script:HealthLastErrorAt) -ge 15000) {
+      $script:HealthLastErrorAt = $now
+      Write-GuiLog ("health probe init failed: " + $_.Exception.Message)
+    }
+    # If the HttpClient type is unavailable in this host, still answer the
+    # panel truthfully with a plain read (1s cap) instead of failing silently.
+    try {
+      $raw = Invoke-RestMethod -Uri ($script:ApiUrl + '/healthz') -TimeoutSec 1 -ErrorAction Stop
+      $raw | Add-Member -NotePropertyName ok -NotePropertyValue $true -Force
+      $script:HealthSnapshot = $raw
+    } catch {
+      $script:HealthSnapshot = $null
+    }
   }
 }
 
@@ -2083,11 +2116,11 @@ function Get-HealthSync {
     Initialize-HealthClient
     $r = $script:HealthClient.GetAsync($script:ApiUrl + '/healthz').GetAwaiter().GetResult()
     try { $script:HealthSnapshot = Convert-HealthResponse $r } finally { $r.Dispose() }
-    $script:HealthSnapshotAt = [Environment]::TickCount64
+    $script:HealthSnapshotAt = Get-NowMs
     return $script:HealthSnapshot
   } catch {
     $script:HealthSnapshot = $null
-    $script:HealthSnapshotAt = [Environment]::TickCount64
+    $script:HealthSnapshotAt = Get-NowMs
     Reset-HealthClient
     return $null
   }
@@ -2517,7 +2550,7 @@ function Test-PendingDone {
     if ($done -and (Test-Path -LiteralPath $done)) { return $true }
     $started = [string]$script:Pending.Started
     if ($started -and (Test-Path -LiteralPath $started)) { return $false }
-    $now = [Environment]::TickCount64
+    $now = Get-NowMs
     if (($now - [int64]$script:TaskPollAt) -ge 3000) {
       $script:TaskPollAt = $now
       return (Test-TaskDone $script:Pending.Task)
@@ -2783,7 +2816,7 @@ function Run-Mgr {
       Log 'could not start the de-elevated runner (see oc-unlimited-gui.log)'
       return
     }
-    $script:TaskPollAt = [Environment]::TickCount64
+    $script:TaskPollAt = Get-NowMs
     $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd }
   } else {
     # quote the path: Start-Process joins the array without quoting

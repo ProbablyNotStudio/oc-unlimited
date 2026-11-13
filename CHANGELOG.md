@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.8] - 2026-11-13
+
+### Fixed
+
+- **The panel's health probe could freeze forever.** Windows PowerShell 5.1 on .NET Framework exposes `Environment.TickCount` but not `Environment.TickCount64`; the latter silently binds to `$null`, so every throttle comparison read `0 -lt 1000` and `Update-Health` returned before it ever started a probe. The snapshot stayed empty and the status line claimed "health probe is failing" while `/healthz` answered in about 100 ms. The panel now uses a `Stopwatch`-based monotonic clock, drops a probe stuck for more than 5 s, logs init failures (throttled to one line per 15 s), and falls back to a plain `Invoke-RestMethod` read when `System.Net.Http` is unavailable.
+
 ## [v1.11.7] - 2026-11-13
 
 ### Fixed
