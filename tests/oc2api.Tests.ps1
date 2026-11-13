@@ -3917,4 +3917,27 @@ Describe 'Our Free Model sidecar' {
   }
 }
 
+Describe 'Usque rotation drain (v1.11.7)' {
+  It 'detects an exit that is still serving a stream' {
+    (Get-Command Test-UsqueExitBusy -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
+    $def = (Get-Command Test-UsqueExitBusy).Definition
+    $def.Contains('-State Established') | Should Be $true
+    $def.Contains('-LocalPort $Port') | Should Be $true
+  }
+  It 'skips busy exits when choosing a rotation target' {
+    $oc = Get-Content -LiteralPath (Get-Command Test-UsqueExitBusy).ScriptBlock.File -Raw
+    $oc.Contains('$busyPorts = @($st.exits | Where-Object { Test-UsqueExitBusy -Port ([int]$_.port) }') | Should Be $true
+    $oc.Contains('-and $busyPorts -notcontains [int]$_.port') | Should Be $true
+  }
+  It 'defers a replace before spending a registration' {
+    $def = (Get-Command Invoke-UsqueExitReplace).Definition
+    $def.Contains('[switch]$DeferIfBusy') | Should Be $true
+    $def.Contains('Test-UsqueExitBusy -Port $port') | Should Be $true
+  }
+  It 'passes the defer flag on both rotation paths' {
+    $oc = Get-Content -LiteralPath (Get-Command Test-UsqueExitBusy).ScriptBlock.File -Raw
+    ([regex]::Matches($oc, '-Probes \$(rotateProbes|pressureProbes) -DeferIfBusy')).Count | Should Be 2
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

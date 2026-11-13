@@ -6620,6 +6620,17 @@ function Test-UsqueExitAlive {
   return [bool]($p -and $p.ProcessName -eq 'usque')
 }
 
+# A rotation must not kill an exit that is mid-response: the gateway's SOCKS
+# stream dies and the client sees a truncated SSE event ("Invalid ... stream
+# event"). Any established connection on the exit's port means busy.
+function Test-UsqueExitBusy {
+  param([int]$Port)
+  if ($Port -le 0) { return $false }
+  try {
+    return [bool](@(Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction Stop).Count -gt 0)
+  } catch { return $false }
+}
+
 # Restart an exit on its existing config and port, then prove it still carries
 # WARP traffic. A fresh registration is slower and may land on the same /64,
 # so use this before Invoke-UsqueExitReplace.
@@ -7459,7 +7470,7 @@ function Start-UsquePool {
 # /64 differs from every sibling (or the attempts run out, in which case the
 # working-but-colliding exit is kept rather than leaving the lane short).
 function Invoke-UsqueExitReplace {
-  param([int]$Port = 0, [int]$MaxAttempts = 6, [switch]$NoLock, [hashtable]$Probes = $null)
+  param([int]$Port = 0, [int]$MaxAttempts = 6, [switch]$NoLock, [hashtable]$Probes = $null, [switch]$DeferIfBusy)
   if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
   $lock = $null
   if (-not $NoLock) {
@@ -7497,6 +7508,13 @@ function Invoke-UsqueExitReplace {
     $oldExit = $target.Exit
     $oldConfig = [string]$oldExit.config
     $others = @($live | Where-Object { $_.Port -ne $port -and $_.Subnet } | Select-Object -ExpandProperty Subnet -Unique)
+
+    # Registration is expensive and killing a busy exit truncates a client stream,
+    # so refuse before spending anything. Callers that can retry pass -DeferIfBusy.
+    if ($DeferIfBusy -and (Test-UsqueExitBusy -Port $port)) {
+      Write-Info ('  replace: port {0} is serving a stream; leaving it for the next pass' -f $port)
+      return $true
+    }
 
     $exePath = Get-UsqueExe
     if (-not $exePath) { return $false }
@@ -7691,17 +7709,25 @@ function Invoke-UsqueMaintain {
     }
     if ($replacedPorts.Count -gt 0) { $st = Read-UsqueState }
 
+    # An exit with an established connection is mid-response. Rotating it would
+    # kill the gateway's SOCKS stream and truncate the client's SSE body, so busy
+    # exits are skipped and the next pass picks them up when idle.
+    $busyPorts = @($st.exits | Where-Object { Test-UsqueExitBusy -Port ([int]$_.port) } | ForEach-Object { [int]$_.port })
+    if ($busyPorts.Count -gt 0) {
+      Write-Info ('  rotation: {0} exit(s) serving a stream; leaving them for the next pass' -f $busyPorts.Count)
+    }
+
     if (-not $NoRotate -and (Get-UsqueRotationDue -State $st -RotateMinutes $RotateMinutes)) {
       # Skip exits already handled this pass: otherwise a restart of the oldest
       # exit would satisfy the "already replaced" check and cancel rotation.
-      $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+      $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port -and $busyPorts -notcontains [int]$_.port })
       $target = Select-UsqueRotationTarget -Exits $rotatePool
       if ($target) {
         Write-Info ("  rotating exit {0} (port {1}) to a fresh /64" -f $target.index, $target.port)
         # The replace already needs every live /64 for its collision check; share
         # one probe pass instead of probing the fleet twice.
         $rotateProbes = Invoke-UsqueProbeBatch -Ports @($st.exits | ForEach-Object { [int]$_.port }) -TimeoutSec 8
-        $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $rotateProbes
+        $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $rotateProbes -DeferIfBusy
         if (-not $rotated) {
           Write-Warn ('  rotation of port {0} did not produce a fresh /64; backing off until the next interval' -f $target.port)
         }
@@ -7726,12 +7752,12 @@ function Invoke-UsqueMaintain {
       }
       $sincePressure = [DateTimeOffset]::Now.ToUnixTimeSeconds() - $lastPressure
       if ($sincePressure -ge [int]$script:UsquePressureRotateSeconds -and (Test-UsqueUpstreamPressure)) {
-        $pool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+        $pool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port -and $busyPorts -notcontains [int]$_.port })
         $target = Select-UsqueRotationTarget -Exits $pool
         if ($target) {
           Write-Info ("  pressure: a recent request failed on the anonymous lane; rotating exit {0} (port {1})" -f $target.index, $target.port)
           $pressureProbes = Invoke-UsqueProbeBatch -Ports @($st.exits | ForEach-Object { [int]$_.port }) -TimeoutSec 8
-          $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $pressureProbes
+          $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $pressureProbes -DeferIfBusy
           $st = Read-UsqueState
           if ($st) {
             $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()

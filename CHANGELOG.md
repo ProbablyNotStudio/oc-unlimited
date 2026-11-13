@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.7] - 2026-11-13
+
+### Fixed
+
+- **Rotation cut live streams.** The 15-minute rotation and the pressure rotation replaced an exit without checking whether the gateway was still streaming through it. Killing that `usque` process closed the SOCKS socket mid-response, the gateway forwarded a truncated SSE body, and the client surfaced it as `Invalid opencode-unlimited/openai-compatible-chat stream event encountered`. Rotation now treats any exit with an established connection as busy: it picks an idle exit instead, leaves the busy one for the next pass, and `Invoke-UsqueExitReplace -DeferIfBusy` refuses to spend a registration if the race is lost. A lane whose exits are all busy simply defers rotation rather than truncating a response.
+
 ## [v1.11.6] - 2026-11-13
 
 ### Fixed
