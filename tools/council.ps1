@@ -22,6 +22,8 @@ param(
   [string]$Chairman = 'deepseek-v4.1-flash-free',
   [string]$ChairmanEffort = 'low',
   [int]$MaxTokens = 16384,
+[int]$MaxTokensCeiling = 32768,
+[int]$TokenEscalations = 2,
   [string]$Effort = 'low',
   [int]$MaxPromptChars = 48000,
   [string]$OutDir = '',
@@ -177,7 +179,7 @@ function Start-Call {
   $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
-  [pscustomobject]@{ Model = $Model; Tag = $Tag; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
+  [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
 }
 
 function Read-Call {
@@ -206,9 +208,46 @@ function Read-Call {
     $errorText = 'empty completion: the whole max_tokens budget went to reasoning (raise -MaxTokens)'
   }
   [pscustomobject]@{
-    Model = $Call.Model; Tag = $Call.Tag; Ms = [int]$Call.Since.ElapsedMilliseconds
+    Model = $Call.Model; Tag = $Call.Tag; Prompt = $Call.Prompt; MaxUsed = [int]$Call.Max; Ms = [int]$Call.Since.ElapsedMilliseconds
     Content = $content; Reasoning = $reasoning; Finish = $finish; Usage = $usage; Error = $errorText
   }
+}
+
+function Select-BestAttempt {
+  param([object[]]$Results)
+  $list = @($Results)
+  if (-not $list.Count) { return $null }
+  $ok = @($list | Where-Object { $_.Content })
+  if (-not $ok.Count) { return $list[$list.Count - 1] }
+  $stopped = @($ok | Where-Object { $_.Finish -eq 'stop' })
+  $pool = if ($stopped.Count) { $stopped } else { $ok }
+  return ($pool | Sort-Object { $_.Content.Length } -Descending | Select-Object -First 1)
+}
+
+# A model that stops at max_tokens returns a truncated or empty answer. Retry it
+# with a bigger budget instead of shipping the ceiling: reasoning models can burn
+# the whole allowance before emitting a single character.
+function Invoke-CallSet {
+  param([object[]]$Calls, [string]$Label, [string]$EffortName = $Effort)
+  $results = @($Calls | ForEach-Object { Read-Call $_ })
+  for ($round = 1; $round -le $TokenEscalations; $round++) {
+    # Only the largest attempt per model is worth retrying; older truncated
+    # attempts stay as fallbacks but must not spawn duplicate calls.
+    $retry = @($results | Group-Object Model | ForEach-Object {
+      $_.Group | Sort-Object { [int]$_.MaxUsed } -Descending | Select-Object -First 1
+    } | Where-Object { $_.Finish -eq 'length' -and [int]$_.MaxUsed -lt $MaxTokensCeiling })
+    if (-not $retry.Count) { break }
+    $next = @()
+    foreach ($r in $retry) {
+      $target = [Math]::Min($MaxTokensCeiling, [Math]::Max(1024, [int]$r.MaxUsed * 2))
+      if ($target -le [int]$r.MaxUsed) { continue }
+      Write-Host ("{0}: {1} stopped at max_tokens ({2}); retrying with {3}" -f $Label, $r.Model, $r.MaxUsed, $target) -ForegroundColor Yellow
+      $next += Start-Call -Model $r.Model -Prompt $r.Prompt -Tag ("{0}-r{1}" -f $r.Tag, $round) -Max $target -EffortName $EffortName
+    }
+    if (-not $next.Count) { break }
+    $results += @($next | ForEach-Object { Read-Call $_ })
+  }
+  return $results
 }
 
 function Save-Stage {
@@ -231,9 +270,10 @@ for ($i = 0; $i -lt $Models.Count; $i++) {
   $prompt = if ($seat) { $seat + "`n`n" + ($keyPrompt -f "S1-$i") } else { $keyPrompt -f "S1-$i" }
   $calls += Start-Call -Model $Models[$i] -Prompt $prompt -Tag ("s1-{0}" -f $i)
 }
-$all1 = @($calls | ForEach-Object { Read-Call $_ })
-$stage1 = @($all1 | Where-Object { $_.Content -and -not $_.Error })
-$failed1 = @($all1 | Where-Object { -not ($_.Content -and -not $_.Error) })
+$all1 = @(Invoke-CallSet -Calls $calls -Label 'stage 1')
+$best1 = @($all1 | Group-Object Model | ForEach-Object { Select-BestAttempt $_.Group })
+$stage1 = @($best1 | Where-Object { $_.Content -and -not $_.Error })
+$failed1 = @($best1 | Where-Object { -not ($_.Content -and -not $_.Error) })
 Save-Stage -Name 'stage1' -Results $all1
 if ($stage1.Count -eq 0) { throw 'council: no member produced a stage-1 answer' }
 if ($failed1.Count) {
@@ -243,6 +283,7 @@ Write-Host ("stage 1: {0}/{1} answered ({2})" -f $stage1.Count, $Models.Count, (
 
 # ---------- Stage 2 (optional audit) ----------
 $aggregate = @()
+$stage2 = @()
 if (-not $Rank) {
   Write-Host 'stage 2: skipped (synthesis-first; pass -Rank for the audit ranking)' -ForegroundColor DarkGray
 } else {
@@ -280,7 +321,7 @@ $calls = @()
 for ($i = 0; $i -lt $Models.Count; $i++) {
   $calls += Start-Call -Model $Models[$i] -Prompt $rankingPrompt -Tag ("s2-{0}" -f $i) -Max 16384
 }
-$stage2 = @($calls | ForEach-Object { Read-Call $_ } | Where-Object { $_.Content -and -not $_.Error })
+$stage2 = @(Invoke-CallSet -Calls $calls -Label 'stage 2' | Group-Object Model | ForEach-Object { Select-BestAttempt $_.Group } | Where-Object { $_.Content -and -not $_.Error })
 Save-Stage -Name 'stage2' -Results $stage2
 Write-Host ("stage 2: {0}/{1} ranked" -f $stage2.Count, $Models.Count) -ForegroundColor Green
 
@@ -357,7 +398,8 @@ Return EXACTLY these sections, in this order:
 - Remaining Uncertainty:
 - Recommended Action:
 "@
-$chair = Read-Call (Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max 32768 -EffortName $ChairmanEffort)
+$chairAll = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max 32768 -EffortName $ChairmanEffort) -Label 'chairman' -EffortName $ChairmanEffort)
+$chair = Select-BestAttempt $chairAll
 if ($chair.Content) {
   Save-Stage -Name 'stage3' -Results @($chair)
 } else {
@@ -374,11 +416,12 @@ $finalPath = Join-Path $OutDir 'FINAL.md'
 
 $summary = [pscustomobject]@{
   task = $Task; effort = $Effort; chairman = $Chairman; rank_audit = [bool]$Rank
+  max_tokens_ceiling = $MaxTokensCeiling; token_escalations = $TokenEscalations
   seats_failed = @($failed1 | ForEach-Object { $_.Model })
-  stage1 = @($stage1 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
-  stage2 = @($stage2 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish } })
+  stage1 = @($stage1 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish; max = $_.MaxUsed } })
+  stage2 = @($stage2 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish; max = $_.MaxUsed } })
   aggregate = $aggregate
-  chairman_ms = $chair.Ms; chairman_chars = $chair.Content.Length; chairman_finish = $chair.Finish
+  chairman_ms = $chair.Ms; chairman_chars = $chair.Content.Length; chairman_finish = $chair.Finish; chairman_max = $chair.MaxUsed
   final = $finalPath
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'summary.json'), ($summary | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))

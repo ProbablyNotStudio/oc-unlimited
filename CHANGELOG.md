@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.10] - 2026-11-13
+
+### Fixed
+
+- **Council seats died at the token ceiling.** A reasoning model can spend the whole `max_tokens` budget on hidden reasoning and return `finish=length` with zero content — observed on big-pickle, which burned all 16,384 tokens and answered nothing, silently costing the stage that seat. Each call is now retried at double the budget, up to `-MaxTokensCeiling` (default 32,768) and `-TokenEscalations` rounds (default 2); only the largest attempt per model is retried, the first usable answer stays as a fallback, and a `finish=stop` answer wins over a longer truncated one. Escalations are logged, and `summary.json` records `max_tokens_ceiling`, `token_escalations`, and the `max` each call actually used. Stage 1, the optional ranking stage, and the chairman share the same retry path.
+
 ## [v1.11.9] - 2026-11-13
 
 ### Fixed
