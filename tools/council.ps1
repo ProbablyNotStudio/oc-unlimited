@@ -126,6 +126,7 @@ if ($PromptFile) {
 }
 
 $taskPrompt = if ($Prompt) { $Task = 'custom'; $Prompt } else { $prompts[$Task] }
+if (-not $taskPrompt) { throw 'no prompt: pass -Prompt or -PromptFile, or use a built-in -Task (roblox_review, roblox_build, reasoning)' }
 
 # Long prompts are the main latency and timeout driver: seats at ~22k tokens took
 # 84s each and the chairman 166s, while a 2.4k prompt finished in 60s. Keep the
@@ -176,7 +177,7 @@ function Start-Call {
   $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
   $effectiveMax = if ([int]$route.Max -gt $Max) { [int]$route.Max } else { $Max }
   New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $effectiveMax -EffortName $EffortName
-  $argLine = '-s --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
+  $argLine = '-sS --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
   [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
@@ -196,6 +197,7 @@ function Read-Call {
       $obj = $text | ConvertFrom-Json
       if ($obj.error) { $errorText = [string]$obj.error.message }
       else {
+        $errorText = ''
         $msg = $obj.choices[0].message
         $content = [string]$msg.content
         if ($msg.PSObject.Properties['reasoning_content']) { $reasoning = [string]$msg.reasoning_content }

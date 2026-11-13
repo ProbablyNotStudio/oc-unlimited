@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.12] - 2026-11-13
+
+### Fixed
+
+- **Three failure paths in `tools/council.ps1`, found by `sift council`.** `-Task custom` without `-Prompt`/`-PromptFile` crashed on a null prompt at the `.Replace` call; it now throws a named error. curl ran with `-s` but not `-S`, so transport failures (timeout, DNS, refused) wrote nothing to stderr and the seat reported an empty error; it now surfaces curl's message. `Read-Call` kept curl's stderr as the result error even when the response parsed cleanly, so a harmless warning dropped a valid answer; the success branch now clears it.
+
 ## [v1.11.11] - 2026-11-13
 
 ### Changed
