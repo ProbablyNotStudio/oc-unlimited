@@ -83,28 +83,39 @@ is cheap to reverse.
 
 ### P0 — do now, cheap, reversible
 
-1. **Route by task, not by preference.**
+0. **Build the eval set before the router.** 12–15 tasks is the minimum; the council review
+   was right that every routing claim below is unfalsifiable without it. Every rule that does
+   not replicate on the set gets deleted, not kept "because it sounds right".
+1. **Route by task, not by preference — and lock the route per session.**
    - code review → `big-pickle`
    - long build / multi-file edit → `big-pickle` (only model that finishes)
-   - plan / architecture → `nvidia/nemotron-3-ultra-550b-a55b:free`
+   - plan / architecture → `nvidia/nemotron-3-ultra-550b-a55b:free` (5/5, 13–40 s)
    - short synthesis / chair → `deepseek-v4.1-flash-free`
-   - fast chat / classification → `glm-5.3-flash-free`
-   Expected: fewer 180 s timeouts, better reviews. Measure: completion rate and wall time on
-   the 12-task set.
+   - fast chat / classification → `glm-5.3-flash-free` **until measured** — this slot has no
+     data yet, and baidu/ernie-5.5-flash (5/5, 10–21 s) is the better bet on current evidence.
+   Routing is session admission, never a per-turn switch: a mid-session model change changes
+   the model ID and busts the prefix cache.
 2. **Effort per task, not globally.** `low` for chat and synthesis, `high` for math and
-   tricky code, `none` only for formatting/classification. Do not use `medium` as a default
-   — it measured the same as `high` on our probes.
+   tricky code, `none` only for formatting/classification. Do not treat `medium` as a default,
+   but do not delete it either — it used *fewer* reasoning tokens than the default on our
+   probe, so measure it per task rather than assuming a ladder.
 3. **Protect the prompt cache.** Do not switch models or edit AGENTS.md mid-session; keep the
    system prefix frozen. At 96% cache, a busted prefix costs ~25× more input tokens for the
-   rest of the session.
+   rest of the session. Best-of-N and subagent forks share the prefix and are safe; only
+   model or prompt-byte changes are not.
 4. **Keep the lane healthy.** A 429 retry chain costs 3.6× the latency of a clean request.
    Pressure-driven rotation already exists; do not point the agent at a single exit.
+5. **Failure plane (added after review).** A circuit breaker that benches an exit after two
+   429s and caps a request at three retries; a denylist for models that return zero words
+   (hy4*) or invalid syntax (minimax); per-task `max_tokens` with a `min_out` floor so an
+   empty completion is a failure, not a result.
 
 ### P1 — harness work, biggest quality-per-dollar
 
-5. **Cap what goes in.** Tool output truncation is already on (1,000 lines / 32 KB). Add:
-   read by range, grep before read, subagent summaries capped at ~1–2k tokens. Context is a
-   budget, not a bucket.
+5. **Spend context on signal, not volume.** Tool output truncation is already on (1,000
+   lines / 32 KB). Add: read by range, grep before read, subagent summaries capped at ~1–2k
+   tokens. The 200k configured limit is a latency/cost choice, not the model wall (301k was
+   accepted); raising it is not the fix — precision is.
 6. **Order for the model.** Problem and constraints first, data second, the ask last for
    long contexts; keep one delimiter style. (Anthropic long-context guidance; Gemini 2026
    guidance agrees.)
@@ -158,3 +169,36 @@ is cheap to reverse.
 4. Agentless pipeline for one scoped repo task; compare against the current loop. (~3 h)
 5. Cache-bust audit: count prefix changes per session from logs; target zero unforced. (~1 h)
 6. Effort sweep on the real review task (none/low/high), 2 reps, same prompt. (~1 h)
+
+---
+
+## 8. Council review of this playbook (2026-11-13)
+
+Six seats, chairman deepseek, low effort. Two seats returned nothing under concurrent load
+(`workbuddy/deepseek-v4.1-flash`, `baidu/ernie-5.5-flash-preview:free`); the council degraded
+to 4/6 and still produced a usable synthesis. Consensus: **PARTIAL**.
+
+Accepted and applied above:
+- **Eval set is P0, not a footnote.** Routing rules built on n=11 and n=5 are unfalsifiable.
+- **Routing is session admission, not per-turn** — it collides with cache protection.
+- **The "fast chat → glm-5.3-flash" slot is unmeasured**; ernie/nemotron-ultra have data.
+- **Failure plane missing**: circuit breaker, retry cap, denylist, `min_out`, per-task caps.
+- **"Drop medium" contradicted our own datapoint**; it is a measure-per-task choice.
+- **Context cap framing was backwards**: the config limit is a deliberate cost/latency trade,
+  not the model wall.
+
+Rejected:
+- "Strip the 5.8k shaping prefix before the cache lookup" — it changes the bytes sent upstream
+  and defeats server-side prefix caching.
+- "Best-of-3 busts the prefix cache" — forks share the prefix; only model or prompt-byte
+  changes bust it.
+- "Council runs serial" — seats already fan out concurrently (all four finished within 39–44 s).
+
+Reordered next actions:
+1. Failure-plane config (~1–2 h): breaker, retry cap 3, denylist, per-task caps + `min_out`.
+   Test: 100 requests, retry-chain p95 < 4 s, zero >3-retry requests, zero empty completions.
+2. 15–20 task held-out set, replay the 826 turns (~3–4 h). Test: big-pickle vs deepseek on
+   review at n≥30 with CI excluding parity; every routing rule replicates or is deleted.
+3. Session-locked routing + cache discipline + verifier-gated best-of-3 (~2–3 h). Test: 200
+   sessions, zero mid-session switches, cache ≥95%, p50 TTFT ≤3 s, +10 pt pass on 30 tasks
+   with a mechanical oracle.
