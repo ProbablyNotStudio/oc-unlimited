@@ -136,7 +136,7 @@ if ($taskPrompt.Length -gt $MaxPromptChars) {
   Write-Host ("council: prompt truncated to {0} chars (-{1})" -f $MaxPromptChars, $dropped) -ForegroundColor Yellow
 }
 
-$keyPrompt = $taskPrompt + "`n(Answer id: {0}. Ignore any earlier answer id.)"
+$keyPrompt = $taskPrompt.Replace('{', '{{').Replace('}', '}}') + "`n(Answer id: {0}. Ignore any earlier answer id.)"
 
 function New-BodyFile {
   param([string]$Model, [string]$Content, [string]$Path, [int]$Max, [string]$EffortName = $Effort)
