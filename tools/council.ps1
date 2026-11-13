@@ -15,7 +15,8 @@ param(
   [ValidateSet('roblox_review', 'roblox_build', 'reasoning', 'custom')]
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
-  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'mimo-v2.6-flash-free', 'workbuddy/deepseek-v4.1-flash', 'baidu/ernie-5.5-flash-preview:free'),
+  [string]$PromptFile = '',
+  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'mimo-v2.6-flash-free', 'baidu/ernie-5.5-flash-preview:free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
@@ -115,6 +116,11 @@ Rotation replaces exactly one exit every T minutes (the oldest). Requests arrive
 
 Answer each letter with one number plus one sentence of reasoning.
 "@
+}
+
+if ($PromptFile) {
+  if (-not (Test-Path -LiteralPath $PromptFile)) { throw "prompt file not found: $PromptFile" }
+  $Prompt = Get-Content -Raw -LiteralPath $PromptFile
 }
 
 $taskPrompt = if ($Prompt) { $Task = 'custom'; $Prompt } else { $prompts[$Task] }
