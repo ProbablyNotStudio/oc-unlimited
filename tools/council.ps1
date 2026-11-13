@@ -131,9 +131,11 @@ if (-not $taskPrompt) { throw 'no prompt: pass -Prompt or -PromptFile, or use a 
 # Long prompts are the main latency and timeout driver: seats at ~22k tokens took
 # 84s each and the chairman 166s, while a 2.4k prompt finished in 60s. Keep the
 # opening (requirements) and the closing (the ask), drop the middle.
-if ($taskPrompt.Length -gt $MaxPromptChars) {
+# A cap below the marker size is raised to 80 instead of producing a negative budget.
+$promptCap = [Math]::Max(80, $MaxPromptChars)
+if ($taskPrompt.Length -gt $promptCap) {
   # Reserve room for the marker so the truncated prompt never overshoots the cap.
-  $budget = [Math]::Max(64, $MaxPromptChars - 80)
+  $budget = $promptCap - 80
   $keepHead = [int]($budget * 0.7)
   $keepTail = $budget - $keepHead
   $dropped = $taskPrompt.Length - $budget
@@ -178,9 +180,14 @@ function Start-Call {
   $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
   $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
   $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
-  $effectiveMax = [Math]::Min($MaxTokensCeiling, [Math]::Max(1, $(if ([int]$route.Max -gt $Max) { [int]$route.Max } else { $Max })))
+  $profileCap = if ([int]$route.Max -gt 0) { [int]$route.Max } else { [int]::MaxValue }
+  $effectiveMax = [Math]::Min($MaxTokensCeiling, [Math]::Max(1, [Math]::Min($Max, $profileCap)))
   New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $effectiveMax -EffortName $EffortName
-  $argLine = '-sS --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
+  # Headers go through a curl config file so the bearer key never shows up in argv.
+  $cfgPath = Join-Path $OutDir ("{0}.curl.cfg" -f $Tag)
+  $cfg = 'header = "Authorization: Bearer {0}"' -f $route.ApiKey
+  [IO.File]::WriteAllText($cfgPath, $cfg + "`n" + 'header = "Content-Type: application/json"', [Text.UTF8Encoding]::new($false))
+  $argLine = '-sS --max-time 240 -K "{0}" --data-binary "@{1}" -o "{2}" {3}' -f $cfgPath, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
   [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
@@ -188,7 +195,7 @@ function Start-Call {
 
 function Read-Call {
   param($Call)
-  $Call.Process.WaitForExit()
+  try { $Call.Process.WaitForExit() } finally { $Call.Process.Dispose() }
   $Call.Since.Stop()
   $text = ''
   if (Test-Path -LiteralPath $Call.Resp) { $text = [IO.File]::ReadAllText($Call.Resp) }
@@ -198,7 +205,9 @@ function Read-Call {
   if ($text) {
     try {
       $obj = $text | ConvertFrom-Json
-      if ($obj.error) { $errorText = [string]$obj.error.message }
+      if ($obj.error) {
+        $errorText = if ($obj.error.message) { [string]$obj.error.message } else { [string]$obj.error }
+      }
       else {
         $errorText = ''
         $msg = $obj.choices[0].message
@@ -259,7 +268,7 @@ function Save-Stage {
   param([string]$Name, $Results)
   foreach ($r in $Results) {
     $head = "# $($r.Model) / $Name`n`n- ms: $($r.Ms)`n- finish: $($r.Finish)`n- error: $($r.Error)`n`n---`n`n"
-    $file = Join-Path $OutDir ("{0}--{1}.md" -f $Name, ($r.Model -replace '[^A-Za-z0-9._-]', '_'))
+    $file = Join-Path $OutDir ("{0}--{1}--{2}.md" -f $Name, ($r.Model -replace '[^A-Za-z0-9._-]', '_'), ($r.Tag -replace '[^A-Za-z0-9._-]', '_'))
     [IO.File]::WriteAllText($file, $head + $r.Content, [Text.UTF8Encoding]::new($false))
   }
 }
@@ -325,7 +334,7 @@ Now provide your evaluation and ranking:
 
 $calls = @()
 for ($i = 0; $i -lt $Models.Count; $i++) {
-  $calls += Start-Call -Model $Models[$i] -Prompt $rankingPrompt -Tag ("s2-{0}" -f $i) -Max 16384
+  $calls += Start-Call -Model $Models[$i] -Prompt $rankingPrompt -Tag ("s2-{0}" -f $i) -Max $MaxTokens
 }
 $stage2 = @(Invoke-CallSet -Calls $calls -Label 'stage 2' | Group-Object Model | ForEach-Object { Select-BestAttempt $_.Group } | Where-Object { $_.Content -and -not $_.Error })
 Save-Stage -Name 'stage2' -Results $stage2
@@ -335,7 +344,8 @@ function Get-Ranking {
   param([string]$Text)
   if (-not $Text) { return @() }
   $section = $Text
-  if ($Text -match '(?s)FINAL RANKING:\s*(.*)$') { $section = $Matches[1] }
+  if ($Text -notmatch '(?s)FINAL RANKING:\s*(.*)$') { return @() }
+  $section = $Matches[1]
   $found = [regex]::Matches($section, 'Response [A-Z]') | ForEach-Object { $_.Value }
   # keep first occurrence order, drop duplicates
   $seen = @{}; $order = @()
@@ -371,7 +381,7 @@ $s1Text = (@($stage1 | ForEach-Object {
   if ($answer.Length -gt $seatCap) { $answer = $answer.Substring(0, $seatCap) + "`n[... seat answer truncated ...]" }
   "Seat: $($_.Model)`nAnswer:`n$answer"
 }) -join "`n`n")
-$s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { "Judge: $($_.Model)`nRanking:`n$($_.Content)" }) -join "`n`n") } else { '(not collected)' }
+$s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { $j = [string]$_.Content; if ($j.Length -gt $seatCap) { $j = $j.Substring(0, $seatCap) + "`n[... judge answer truncated ...]" }; "Judge: $($_.Model)`nRanking:`n$j" }) -join "`n`n") } else { '(not collected)' }
 $failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
 $chairPrompt = @"
 You are the synthesiser of an LLM council. Several independent models answered the same question without seeing each other's work.
@@ -404,7 +414,8 @@ Return EXACTLY these sections, in this order:
 - Remaining Uncertainty:
 - Recommended Action:
 "@
-$chairAll = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max 32768 -EffortName $ChairmanEffort) -Label 'chairman' -EffortName $ChairmanEffort)
+$chairMax = [Math]::Max($MaxTokens, 32768)
+$chairAll = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max $chairMax -EffortName $ChairmanEffort) -Label 'chairman' -EffortName $ChairmanEffort)
 $chair = Select-BestAttempt $chairAll
 if ($chair.Content) {
   Save-Stage -Name 'stage3' -Results @($chair)

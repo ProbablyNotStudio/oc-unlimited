@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.14] - 2026-11-13
+
+### Fixed
+
+- **Ten defects in `tools/council.ps1` from a second `sift council` pass (10/10 citations verified).** A profile `maxTokens` now acts as a real cap instead of being ignored when smaller than `-MaxTokens`. Stage 2 honours `-MaxTokens`; stage 3 takes `max(-MaxTokens, 32768)`. Judge text is capped at the seat cap like seat answers. A missing `FINAL RANKING:` marker no longer turns the whole evaluation into a ranking. Error objects without `.message` no longer produce an empty error. `Save-Stage` keeps one file per attempt instead of overwriting retries. `Read-Call` disposes the curl process. Prompt truncation raises a cap below the marker size to 80 characters instead of producing a negative budget. The bearer key moved out of curl argv into a `-K` config file.
+
 ## [v1.11.13] - 2026-11-13
 
 ### Fixed
