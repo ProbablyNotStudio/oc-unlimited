@@ -85,7 +85,13 @@ $script:ConfigPath = Join-Path $script:Root 'config.json'
 $script:ModelsFile = Join-Path $script:Root 'models.txt'
 $script:GuiLog     = Join-Path $script:Root 'oc-unlimited-gui.log'
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request'
-$script:Exe      = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
+# Prefer the official local install (~/.opencode/bin, the layout the updater
+# recognizes) and fall back to the older hand-placed copy.
+$script:Exe = @(
+  (Join-Path $env:USERPROFILE '.opencode\bin\opencode.exe'),
+  (Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe')
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $script:Exe) { $script:Exe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe' }
 $script:SessionDb= Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
 $script:ApiUrl    = 'http://127.0.0.1:8080'
 # Windows PowerShell 5.1 on .NET Framework exposes only Environment.TickCount

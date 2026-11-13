@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.9] - 2026-11-13
+
+### Fixed
+
+- **The panel launched the legacy OpenCode binary, so the TUI's `/update` never worked.** The CLI now lives at `%USERPROFILE%\.opencode\bin\opencode.exe` — the local-install layout the official updater recognizes (verified: `opencode upgrade 2.3.0` reports `Using method: curl`). The panel resolves that path first and falls back to the old `%LOCALAPPDATA%\opencode\bin` copy, so an existing install keeps working.
+
 ## [v1.11.8] - 2026-11-13
 
 ### Fixed
