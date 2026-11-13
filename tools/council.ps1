@@ -132,11 +132,14 @@ if (-not $taskPrompt) { throw 'no prompt: pass -Prompt or -PromptFile, or use a 
 # 84s each and the chairman 166s, while a 2.4k prompt finished in 60s. Keep the
 # opening (requirements) and the closing (the ask), drop the middle.
 if ($taskPrompt.Length -gt $MaxPromptChars) {
-  $keepHead = [int]($MaxPromptChars * 0.7)
-  $keepTail = $MaxPromptChars - $keepHead
-  $dropped = $taskPrompt.Length - $MaxPromptChars
-  $taskPrompt = $taskPrompt.Substring(0, $keepHead) + "`n`n[... $dropped characters omitted ...]`n`n" + $taskPrompt.Substring($taskPrompt.Length - $keepTail)
-  Write-Host ("council: prompt truncated to {0} chars (-{1})" -f $MaxPromptChars, $dropped) -ForegroundColor Yellow
+  # Reserve room for the marker so the truncated prompt never overshoots the cap.
+  $budget = [Math]::Max(64, $MaxPromptChars - 80)
+  $keepHead = [int]($budget * 0.7)
+  $keepTail = $budget - $keepHead
+  $dropped = $taskPrompt.Length - $budget
+  $marker = "`n`n[... $dropped characters omitted ...]`n`n"
+  $taskPrompt = $taskPrompt.Substring(0, $keepHead) + $marker + $taskPrompt.Substring($taskPrompt.Length - $keepTail)
+  Write-Host ("council: prompt truncated to {0} chars (-{1})" -f $taskPrompt.Length, $dropped) -ForegroundColor Yellow
 }
 
 $keyPrompt = $taskPrompt.Replace('{', '{{').Replace('}', '}}') + "`n(Answer id: {0}. Ignore any earlier answer id.)"
@@ -163,7 +166,7 @@ function Get-ModelRoute {
     $m = if ($x.PSObject.Properties['model'] -and $x.model) { [string]$x.model } else { $Model }
     $u = if ($x.PSObject.Properties['baseUrl'] -and $x.baseUrl) { [string]$x.baseUrl } else { $BaseUrl }
     $k = if ($x.PSObject.Properties['apiKey'] -and $x.apiKey) { [string]$x.apiKey } else { $ApiKey }
-    $mx = if ($x.PSObject.Properties['maxTokens'] -and [int]$x.maxTokens -gt 0) { [int]$x.maxTokens } else { 0 }
+    $mx = if ($x.PSObject.Properties['maxTokens'] -and (($x.maxTokens -as [int]) -gt 0)) { [int]$x.maxTokens } else { 0 }
     return [pscustomobject]@{ Label = $Model; Model = $m; BaseUrl = $u; ApiKey = $k; Profiled = $true; Max = $mx }
   }
   [pscustomobject]@{ Label = $Model; Model = $Model; BaseUrl = $BaseUrl; ApiKey = $ApiKey; Profiled = $false; Max = 0 }
@@ -175,7 +178,7 @@ function Start-Call {
   $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
   $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
   $errPath = Join-Path $OutDir ("{0}.curl.err" -f $Tag)
-  $effectiveMax = if ([int]$route.Max -gt $Max) { [int]$route.Max } else { $Max }
+  $effectiveMax = [Math]::Min($MaxTokensCeiling, [Math]::Max(1, $(if ([int]$route.Max -gt $Max) { [int]$route.Max } else { $Max })))
   New-BodyFile -Model $route.Model -Content $Prompt -Path $bodyPath -Max $effectiveMax -EffortName $EffortName
   $argLine = '-sS --max-time 240 -H "Authorization: Bearer {0}" -H "Content-Type: application/json" --data-binary "@{1}" -o "{2}" {3}' -f $route.ApiKey, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
@@ -289,6 +292,7 @@ $stage2 = @()
 if (-not $Rank) {
   Write-Host 'stage 2: skipped (synthesis-first; pass -Rank for the audit ranking)' -ForegroundColor DarkGray
 } else {
+if ($stage1.Count -gt 26) { throw ('ranking supports at most 26 seats; got ' + $stage1.Count) }
 $labels = @(); for ($i = 0; $i -lt $stage1.Count; $i++) { $labels += [string][char](65 + $i) }
 $labelToModel = @{}
 for ($i = 0; $i -lt $stage1.Count; $i++) { $labelToModel["Response $($labels[$i])"] = $stage1[$i].Model }

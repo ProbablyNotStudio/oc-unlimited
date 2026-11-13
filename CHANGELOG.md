@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.13] - 2026-11-13
+
+### Fixed
+
+- **Four hardening issues in `tools/council.ps1`, found by `sift council`.** A profile `maxTokens` above `-MaxTokensCeiling` is now clamped on the first call instead of only on retries. A non-numeric profile `maxTokens` no longer throws a cast error. Prompt truncation reserves room for the omission marker, so the result stays under `-MaxPromptChars`. `-Rank` with more than 26 seats throws a named error instead of emitting labels the ranking regex cannot match.
+
 ## [v1.11.12] - 2026-11-13
 
 ### Fixed
