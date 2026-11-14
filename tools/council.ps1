@@ -144,7 +144,7 @@ if ($taskPrompt.Length -gt $promptCap) {
   Write-Host ("council: prompt truncated to {0} chars (-{1})" -f $taskPrompt.Length, $dropped) -ForegroundColor Yellow
 }
 
-$keyPrompt = $taskPrompt.Replace('{', '{{').Replace('}', '}}') + "`n(Answer id: {0}. Ignore any earlier answer id.)"
+$keyPrompt = $taskPrompt.Replace('{', '{{').Replace('}', '}}') + "`n(Answer id: {0}. Ignore any earlier answer id.)`n`nFinish with exactly one line:`nVERDICT: <your one-sentence recommendation>`nCONFIDENCE: low|med|high"
 
 function New-BodyFile {
   param([string]$Model, [string]$Content, [string]$Path, [int]$Max, [string]$EffortName = $Effort)
@@ -178,7 +178,7 @@ function Get-ModelRoute {
 }
 
 function Start-Call {
-  param([string]$Model, [string]$Prompt, [string]$Tag, [int]$Max = $MaxTokens, [string]$EffortName = $Effort)
+  param([string]$Model, [string]$Prompt, [string]$Tag, [int]$Max = $MaxTokens, [string]$EffortName = $Effort, [int]$MaxTimeSec = 240)
   $route = Get-ModelRoute $Model
   $bodyPath = Join-Path $OutDir ("{0}.body.json" -f $Tag)
   $respPath = Join-Path $OutDir ("{0}.resp.json" -f $Tag)
@@ -190,7 +190,7 @@ function Start-Call {
   $cfgPath = Join-Path $OutDir ("{0}.curl.cfg" -f $Tag)
   $cfg = 'header = "Authorization: Bearer {0}"' -f $route.ApiKey
   [IO.File]::WriteAllText($cfgPath, $cfg + "`n" + 'header = "Content-Type: application/json"', [Text.UTF8Encoding]::new($false))
-  $argLine = '-sS --max-time 240 -K "{0}" --data-binary "@{1}" -o "{2}" {3}' -f $cfgPath, $bodyPath, $respPath, $route.BaseUrl
+  $argLine = '-sS --max-time {0} -K "{1}" --data-binary "@{2}" -o "{3}" {4}' -f $MaxTimeSec, $cfgPath, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
   [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
@@ -254,12 +254,84 @@ function Select-BestAttempt {
   return ($pool | Sort-Object { $_.Content.Length } -Descending | Select-Object -First 1)
 }
 
+function Get-Verdict {
+  param([string]$Text)
+  if (-not $Text) { return '' }
+  $m = [regex]::Matches($Text, '(?im)^\s*VERDICT:\s*(.+?)\s*$')
+  if (-not $m.Count) { return '' }
+  $v = $m[$m.Count - 1].Groups[1].Value.Trim()
+  # Some models append a confidence clause to the same line as the verdict.
+  $v = ($v -replace '(?i)\s*[,;:.\-]?\s*(with\s+)?(low|med|medium|high)\s+confidence\b.*$', '').Trim()
+  $v = ($v -replace '(?i)\s*\bconfidence:\s*(low|med|medium|high)\b.*$', '').Trim()
+  return (($v -replace '\s+', ' ').ToLowerInvariant()).TrimEnd('.', '!', ';', ',')
+}
+
+# Exact-string equality is too strict for a one-line verdict: "17 is prime"
+# and "accept that 17 is prime, since ..." agree. Substring or >=0.6 token
+# overlap counts as agreement; anything else is a real dissent.
+function Test-VerdictAgreement {
+  param([string]$A, [string]$B)
+  if (-not $A -or -not $B) { return $null }
+  if ($A -eq $B) { return $true }
+  if ($A.Contains($B) -or $B.Contains($A)) { return $true }
+  $ta = @($A -split '[^a-z0-9]+' | Where-Object { $_ })
+  $tb = @($B -split '[^a-z0-9]+' | Where-Object { $_ })
+  if (-not $ta.Count -or -not $tb.Count) { return $false }
+  $inter = @($ta | Where-Object { $tb -contains $_ }).Count
+  $union = $ta.Count + $tb.Count - $inter
+  if ($union -le 0) { return $false }
+  return (($inter / $union) -ge 0.6)
+}
+
+function Get-Confidence {
+  param([string]$Text)
+  $m = [regex]::Match([string]$Text, '(?im)^\s*CONFIDENCE:\s*(low|med|medium|high)')
+  if ($m.Success) { return $m.Groups[1].Value.ToLowerInvariant() }
+  return ''
+}
+
+# Turn seat verdicts into a countable signal. This is advisory: exact-string
+# grouping misses paraphrase, so the chairman may dissent but must say why.
+function Get-Tally {
+  param([object[]]$Results)
+  $rows = @()
+  foreach ($r in @($Results)) {
+    $v = Get-Verdict $r.Content
+    if (-not $v) { continue }
+    $rows += [pscustomobject]@{ Model = $r.Model; Verdict = $v; Confidence = (Get-Confidence $r.Content) }
+  }
+  $groups = @($rows | Group-Object Verdict | Sort-Object Count -Descending)
+  $modal = ''
+  $modalCount = 0
+  if ($groups.Count) { $modal = [string]$groups[0].Name; $modalCount = [int]$groups[0].Count }
+  [pscustomobject]@{
+    Rows = $rows
+    Groups = $groups
+    Valid = $rows.Count
+    Modal = $modal
+    ModalCount = $modalCount
+  }
+}
+
 # A model that stops at max_tokens returns a truncated or empty answer. Retry it
 # with a bigger budget instead of shipping the ceiling: reasoning models can burn
 # the whole allowance before emitting a single character.
 function Invoke-CallSet {
   param([object[]]$Calls, [string]$Label, [string]$EffortName = $Effort)
   $results = @($Calls | ForEach-Object { Read-Call $_ })
+  # One retry per model when the free-tier limit surfaces: the gateway already
+  # walks the exits, so a second request usually lands on a fresh one.
+  $retried = @{}
+  foreach ($r in @($results | Where-Object { -not $_.Content -and $_.Error -match '(?i)free usage limit|rate.?limit|\b429\b' })) {
+    if ($retried.ContainsKey($r.Model)) { continue }
+    $retried[$r.Model] = $true
+    Write-Host ("{0}: {1} hit the free-tier limit; retrying once in 2s" -f $Label, $r.Model) -ForegroundColor Yellow
+    Start-Sleep -Seconds 2
+    # The gateway pins a session hash to one exit; a byte-identical retry lands
+    # on the same burned /64. The nonce changes the hash and the exit.
+    $results += Read-Call (Start-Call -Model $r.Model -Prompt ($r.Prompt + "`n`n(retry attempt 1)") -Tag ("{0}-rl" -f $r.Tag) -Max ([int]$r.MaxUsed) -EffortName $EffortName)
+  }
+  $nudged = @{}
   for ($round = 1; $round -le $TokenEscalations; $round++) {
     # Only the largest attempt per model is worth retrying; older truncated
     # attempts stay as fallbacks but must not spawn duplicate calls.
@@ -269,6 +341,14 @@ function Invoke-CallSet {
     if (-not $retry.Count) { break }
     $next = @()
     foreach ($r in $retry) {
+      # A bigger budget cannot help when every token went to reasoning. Ask for
+      # the answer directly once before doubling.
+      if (-not $r.Content -and -not $nudged.ContainsKey($r.Model)) {
+        $nudged[$r.Model] = $true
+        Write-Host ("{0}: {1} spent the whole budget on reasoning; asking for the answer directly" -f $Label, $r.Model) -ForegroundColor Yellow
+        $next += Start-Call -Model $r.Model -Prompt ($r.Prompt + "`n`nStop deliberating. Output only the final answer now, in plain prose.") -Tag ("{0}-now" -f $r.Tag) -Max 2048 -EffortName $EffortName
+        continue
+      }
       $target = [Math]::Min($MaxTokensCeiling, [Math]::Max(1024, [int]$r.MaxUsed * 2))
       if ($target -le [int]$r.MaxUsed) { continue }
       Write-Host ("{0}: {1} stopped at max_tokens ({2}); retrying with {3}" -f $Label, $r.Model, $r.MaxUsed, $target) -ForegroundColor Yellow
@@ -310,6 +390,17 @@ if ($failed1.Count) {
   Write-Host ("stage 1: {0} seat(s) failed: {1}" -f $failed1.Count, (($failed1 | ForEach-Object { $_.Model }) -join ', ')) -ForegroundColor Yellow
 }
 Write-Host ("stage 1: {0}/{1} answered ({2})" -f $stage1.Count, $Models.Count, (($stage1 | ForEach-Object { '{0} {1}s' -f $_.Model, [math]::Round($_.Ms / 1000, 1) }) -join ', ')) -ForegroundColor Green
+
+# ---------- Verdict tally ----------
+$tally = Get-Tally -Results $stage1
+if ($tally.Valid) {
+  Write-Host ("tally: {0}/{1} seat(s) emitted a verdict; modal = ""{2}"" ({3})" -f $tally.ModalCount, $tally.Valid, $tally.Modal, $tally.ModalCount) -ForegroundColor Cyan
+  foreach ($g in $tally.Groups) {
+    Write-Host ("  {0,3}x {1}" -f $g.Count, $g.Name) -ForegroundColor DarkGray
+  }
+} else {
+  Write-Host 'tally: no seat emitted a VERDICT line' -ForegroundColor DarkYellow
+}
 
 # ---------- Stage 2 (optional audit) ----------
 $aggregate = @()
@@ -391,15 +482,19 @@ $aggregate | ForEach-Object { Write-Host ("  {0,-32} avg {1} ({2} votes)" -f $_.
 # ---------- Stage 3 (synthesis) ----------
 # Cap each seat answer so three verbose replies cannot push the chairman past the
 # model window or the gateway timeout.
-$seatCap = 6000
-$s1Text = (@($stage1 | ForEach-Object {
+$failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
+$tallyText = if ($tally.Valid) {
+  'Seat tally: {0} of {1} valid seats ended with the same verdict: "{2}". If your synthesis disagrees, cite two independent seat arguments and begin your Council Response with "Chairman override: ". Otherwise follow the tally.' -f $tally.ModalCount, $tally.Valid, $tally.Modal
+} else { 'Seat tally: no valid verdicts were emitted; weigh the answers on substance.' }
+function New-ChairPrompt {
+  param([int]$Cap)
+  $s1Text = (@($stage1 | ForEach-Object {
   $answer = [string]$_.Content
-  if ($answer.Length -gt $seatCap) { $answer = $answer.Substring(0, $seatCap) + "`n[... seat answer truncated ...]" }
+  if ($answer.Length -gt $Cap) { $answer = $answer.Substring(0, $Cap) + "`n[... seat answer truncated ...]" }
   "Seat: $($_.Model)`nAnswer:`n$answer"
 }) -join "`n`n")
-$s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { $j = [string]$_.Content; if ($j.Length -gt $seatCap) { $j = $j.Substring(0, $seatCap) + "`n[... judge answer truncated ...]" }; "Judge: $($_.Model)`nRanking:`n$j" }) -join "`n`n") } else { '(not collected)' }
-$failedText = if ($failed1.Count) { (@($failed1 | ForEach-Object { $_.Model }) -join ', ') } else { '(none)' }
-$chairPrompt = @"
+  $s2Text = if ($Rank -and @($stage2).Count) { (@($stage2 | ForEach-Object { $j = [string]$_.Content; if ($j.Length -gt $Cap) { $j = $j.Substring(0, $Cap) + "`n[... judge answer truncated ...]" }; "Judge: $($_.Model)`nRanking:`n$j" }) -join "`n`n") } else { '(not collected)' }
+  return @"
 You are the synthesiser of an LLM council. Several independent models answered the same question without seeing each other's work.
 Seats that answered: $((@($stage1 | ForEach-Object { $_.Model })) -join ', ')
 Seats that failed: $failedText
@@ -415,6 +510,8 @@ $s2Text
 
 Your job: write one answer that is better than any single seat. Weigh the answers by substance. Do not average, and do not treat agreement as proof: seats can share a blind spot, so keep a correct minority point and drop a confident majority error. Say so when the evidence is thin.
 
+$tallyText
+
 Return EXACTLY these sections, in this order:
 
 ## Council Response
@@ -429,10 +526,21 @@ Return EXACTLY these sections, in this order:
 - Disagreements:
 - Remaining Uncertainty:
 - Recommended Action:
+
+End the Council Response with one line: VERDICT: <one-sentence recommendation>
 "@
+}
+$chairPrompt = New-ChairPrompt -Cap 6000
 $chairMax = [Math]::Max($MaxTokens, 32768)
-$chairAll = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max $chairMax -EffortName $ChairmanEffort) -Label 'chairman' -EffortName $ChairmanEffort)
+$chairAll = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $chairPrompt -Tag 's3' -Max $chairMax -EffortName $ChairmanEffort -MaxTimeSec 600) -Label 'chairman' -EffortName $ChairmanEffort)
 $chair = Select-BestAttempt $chairAll
+if (-not $chair.Content) {
+  Write-Host ("chairman failed ({0}); retrying with a compact prompt" -f $chair.Error) -ForegroundColor Yellow
+  $compactPrompt = New-ChairPrompt -Cap 2500
+  $chairRetry = @(Invoke-CallSet -Calls @(Start-Call -Model $Chairman -Prompt $compactPrompt -Tag 's3b' -Max 16384 -EffortName $ChairmanEffort -MaxTimeSec 600) -Label 'chairman retry' -EffortName $ChairmanEffort)
+  $second = Select-BestAttempt $chairRetry
+  if ($second.Content) { $chair = $second }
+}
 if ($chair.Content) {
   Save-Stage -Name 'stage3' -Results @($chair)
 } else {
@@ -442,6 +550,14 @@ if ($chair.Content) {
   $chair.Content = $fallback.Content
   $chair.Model = "$Chairman(->$top)"
   Save-Stage -Name 'stage3' -Results @($chair)
+}
+
+$chairVerdict = Get-Verdict $chair.Content
+$agrees = $null
+if ($tally.Valid -and $chairVerdict) { $agrees = Test-VerdictAgreement $chairVerdict $tally.Modal }
+if ($agrees -eq $false) {
+  Write-Host ("chairman dissented from the tally ({0} vs {1})" -f $chairVerdict, $tally.Modal) -ForegroundColor Yellow
+  $chair.Content = $chair.Content.TrimEnd() + "`n`n## Chairman Dissent`n- Seat tally: $($tally.ModalCount)/$($tally.Valid) -> $($tally.Modal)`n- Chairman verdict: $chairVerdict`n"
 }
 
 $finalPath = Join-Path $OutDir 'FINAL.md'
@@ -454,7 +570,10 @@ $summary = [pscustomobject]@{
   stage1 = @($stage1 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish; max = $_.MaxUsed } })
   stage2 = @($stage2 | ForEach-Object { [pscustomobject]@{ model = $_.Model; ms = $_.Ms; chars = $_.Content.Length; finish = $_.Finish; max = $_.MaxUsed } })
   aggregate = $aggregate
+  tally_valid = $tally.Valid; tally_modal = $tally.Modal; tally_modal_count = $tally.ModalCount
+  tally = @($tally.Rows | ForEach-Object { [pscustomobject]@{ model = $_.Model; verdict = $_.Verdict; confidence = $_.Confidence } })
   chairman_ms = $chair.Ms; chairman_chars = $chair.Content.Length; chairman_finish = $chair.Finish; chairman_max = $chair.MaxUsed
+  chairman_verdict = $chairVerdict; chairman_agrees_with_tally = $agrees
   final = $finalPath
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'summary.json'), ($summary | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))

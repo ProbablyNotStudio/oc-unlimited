@@ -1,3 +1,11 @@
+## v1.11.20 - 2026-11-14
+
+- Seats end with `VERDICT:` and `CONFIDENCE:`; council tallies them and prints the modal verdict.
+- The chairman is told the tally and must mark a disagreement `Chairman override:`; a differing verdict appends `## Chairman Dissent`.
+- `summary.json` gains `tally_valid`, `tally_modal`, `tally_modal_count`, `tally[]`, `chairman_verdict`, `chairman_agrees_with_tally`.
+- Chairman gets a 600 s client budget and one compact-prompt retry (2.5k per seat, 16k tokens) before falling back to a seat answer.
+- A seat that spends the whole budget on reasoning gets one direct "answer now" retry before the budget doubles; a verdict line that also carries CONFIDENCE is split correctly.
+- A seat that hits the free-tier limit gets one retry after 2 s; verdict agreement tolerates paraphrase instead of demanding identical strings.
 ## v1.11.19 - 2026-11-14
 
 - Fixed a false-positive junk rejection: a long answer that quotes the tool-call token list is now kept; only short tool-call blobs are rejected.
