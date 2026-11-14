@@ -1,3 +1,7 @@
+## v1.11.17 - 2026-11-14
+
+- Added 
+emotron-3.5-super-vl-free as a sixth council seat.
 ## v1.11.16 - 2026-11-14
 
 - Replaced the retired 
