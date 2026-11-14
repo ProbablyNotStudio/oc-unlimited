@@ -1,3 +1,6 @@
+## v1.11.19 - 2026-11-14
+
+- Fixed a false-positive junk rejection: a long answer that quotes the tool-call token list is now kept; only short tool-call blobs are rejected.
 ## v1.11.18 - 2026-11-14
 
 - Added `flint-40b-free` as a seventh council seat (correct code, no hidden reasoning).

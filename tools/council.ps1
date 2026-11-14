@@ -225,7 +225,9 @@ function Read-Call {
     $errorText = 'junk: finish_reason=tool_calls'
     $content = ''
   }
-  if (-not $errorText -and $content -match '(?i)<\|?DSML\|?|<tool_call>|</tool_call>|<function_calls>|invoke name=') {
+  # Only short blobs are junk. A long answer that merely quotes the token list
+  # (e.g. when the prompt names the patterns) is still a real answer.
+  if (-not $errorText -and $content.Length -lt 2000 -and $content -match '(?i)<\|?DSML\|?|<tool_call>|</tool_call>|<function_calls>|invoke name=') {
     $errorText = 'junk: emitted tool-call syntax instead of an answer'
     $content = ''
   }
