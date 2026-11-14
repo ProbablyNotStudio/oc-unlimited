@@ -1,3 +1,9 @@
+## v1.11.21 - 2026-11-15
+
+- Added `tools/council-eval`: a frozen gold set and runner that scores a
+  single-model baseline against the council on correctness and latency.
+  Measured: both saturate the current set (20/20 easy, 10/10 hard); the
+  council costs 30-40x the latency on closed-form questions.
 ## v1.11.20 - 2026-11-14
 
 - Seats end with `VERDICT:` and `CONFIDENCE:`; council tallies them and prints the modal verdict.
