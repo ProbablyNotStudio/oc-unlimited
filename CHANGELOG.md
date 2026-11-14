@@ -1,3 +1,9 @@
+## v1.11.16 - 2026-11-14
+
+- Replaced the retired 
+vidia/nemotron-3-ultra-550b-a55b:free seat with
+  
+emotron-3.5-lightning-free (the Nvidia route now returns model_not_found).
 # Changelog
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
