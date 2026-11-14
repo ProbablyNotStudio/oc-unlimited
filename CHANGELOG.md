@@ -1,3 +1,6 @@
+## v1.11.18 - 2026-11-14
+
+- Added `flint-40b-free` as a seventh council seat (correct code, no hidden reasoning).
 ## v1.11.17 - 2026-11-14
 
 - Added 
