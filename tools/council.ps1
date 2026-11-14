@@ -150,7 +150,10 @@ function New-BodyFile {
   param([string]$Model, [string]$Content, [string]$Path, [int]$Max, [string]$EffortName = $Effort)
   $body = @{
     model            = $Model
-    messages         = @(@{ role = 'user'; content = $Content })
+    messages         = @(
+      @{ role = 'system'; content = 'You are a text-only analyst. You have no tools, no shell, and no file access. Never emit tool calls, function calls, XML, DSML, or markdown code fences. Answer in plain prose.' }
+      @{ role = 'user'; content = $Content }
+    )
     temperature      = 0.2
     max_tokens       = $Max
     reasoning_effort = $EffortName
@@ -217,6 +220,17 @@ function Read-Call {
         $usage = $obj.usage
       }
     } catch { $errorText = 'unparseable response: ' + $_.Exception.Message }
+  }
+  if (-not $errorText -and $finish -eq 'tool_calls') {
+    $errorText = 'junk: finish_reason=tool_calls'
+    $content = ''
+  }
+  if (-not $errorText -and $content -match '(?i)<\|?DSML\|?|<tool_call>|</tool_call>|<function_calls>|invoke name=') {
+    $errorText = 'junk: emitted tool-call syntax instead of an answer'
+    $content = ''
+  }
+  if (-not $errorText -and -not $content -and $finish -eq 'stop') {
+    $errorText = 'empty completion: no content returned'
   }
   if (-not $content -and $finish -eq 'length' -and -not $errorText) {
     $errorText = 'empty completion: the whole max_tokens budget went to reasoning (raise -MaxTokens)'

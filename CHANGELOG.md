@@ -2,6 +2,12 @@
 
 All notable changes to `oc-unlimited`. Versions follow semver and are tagged `vX.Y.Z`; check out any release with `git checkout vX.Y.Z` (fetch tags first with `git fetch --tags`).
 
+## [v1.11.15] - 2026-11-14
+
+### Fixed
+
+- **Council seats that emit tool-call syntax no longer count as answers.** Every request now carries a system message stating the model has no tools and must answer in plain prose, and `Read-Call` marks a result failed when `finish_reason` is `tool_calls`, when the content matches DSML/`<tool_call>`/`<function_calls>`/`invoke name=` markers, or when a `stop` response has no content. Junk is excluded from the "answered" count and from synthesis, so a dead chairman falls back to the best real seat instead of a tool-call blob.
+
 ## [v1.11.14] - 2026-11-13
 
 ### Fixed
