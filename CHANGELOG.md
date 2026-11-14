@@ -1,3 +1,12 @@
+## v1.11.22 - 2026-11-15
+
+- Rotation no longer freezes when the gateway holds keep-alive sockets: an exit
+  counts as busy only for connections younger than 20 minutes, busy deferrals are
+  capped at two passes (then one rotation is forced), and pressure rotation
+  ignores busy exits.
+- New `usque-refresh [count]`: re-register live exits in place for fresh egress
+  /64s without stopping WARP or restarting the gateway (the automated version of
+  the manual off/on that recovered a burned lane).
 ## v1.11.21 - 2026-11-15
 
 - Added `tools/council-eval`: a frozen gold set and runner that scores a

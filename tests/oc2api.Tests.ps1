@@ -3942,4 +3942,28 @@ Describe 'Usque rotation drain (v1.11.7)' {
   }
 }
 
+Describe 'Usque rotation liveness (v1.11.22)' {
+  $script:oc = Get-Content -LiteralPath (Get-Command Test-UsqueExitBusy).ScriptBlock.File -Raw
+
+  It 'treats only recent connections as busy' {
+    $script:oc | Should Match 'function Test-UsqueExitBusy \{\s*param\(\[int\]\$Port, \[int\]\$IdleMinutes = 20\)'
+    $script:oc | Should Match '\$c\.CreationTime -gt \$cut'
+  }
+
+  It 'caps busy deferrals and forces a rotation' {
+    $script:oc | Should Match 'rotation_deferred'
+    $script:oc | Should Match 'all candidates busy for \{0\} pass\(es\); rotating anyway'
+  }
+
+  It 'does not let busy exits block pressure rotation' {
+    ([regex]::Matches($script:oc, '\$replacedPorts -notcontains \[int\]\$_\.port -and \$busyPorts -notcontains \[int\]\$_\.port')).Count | Should Be 1
+  }
+
+  It 'ships an in-place refresh command' {
+    $script:oc | Should Match 'function Invoke-UsqueRefresh'
+    $script:oc | Should Match "'usque-refresh' \{"
+    $script:oc | Should Match 'usque refresh: \{0\} fresh, \{1\} unchanged'
+    $script:oc | Should Match 'usque-refresh \[count\]'
+  }
+}
 $env:OC2API_LIBRARY = $script:oldLibrary

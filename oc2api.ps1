@@ -6622,12 +6622,20 @@ function Test-UsqueExitAlive {
 
 # A rotation must not kill an exit that is mid-response: the gateway's SOCKS
 # stream dies and the client sees a truncated SSE event ("Invalid ... stream
-# event"). Any established connection on the exit's port means busy.
+# event"). A recent established connection means busy; sockets older than the
+# idle window are keep-alive handles the gateway reuses, not live responses,
+# and treating them as busy froze rotation forever (every exit looked busy).
 function Test-UsqueExitBusy {
-  param([int]$Port)
+  param([int]$Port, [int]$IdleMinutes = 20)
   if ($Port -le 0) { return $false }
   try {
-    return [bool](@(Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction Stop).Count -gt 0)
+    $conns = @(Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction Stop)
+    if ($conns.Count -eq 0) { return $false }
+    $cut = (Get-Date).AddMinutes(-1 * [Math]::Max(1, $IdleMinutes))
+    foreach ($c in $conns) {
+      try { if ($c.CreationTime -gt $cut) { return $true } } catch { return $true }
+    }
+    return $false
   } catch { return $false }
 }
 
@@ -7721,6 +7729,21 @@ function Invoke-UsqueMaintain {
       # Skip exits already handled this pass: otherwise a restart of the oldest
       # exit would satisfy the "already replaced" check and cancel rotation.
       $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port -and $busyPorts -notcontains [int]$_.port })
+      if ($rotatePool.Count -eq 0 -and $busyPorts.Count -gt 0) {
+        # Every candidate is busy. One deferred pass is fine; a second means the
+        # lane would never refresh, so force the oldest and accept a cut stream.
+        $deferred = 0
+        if ($st.PSObject.Properties['rotation_deferred']) { try { $deferred = [int]$st.rotation_deferred } catch { $deferred = 0 } }
+        $deferred++
+        $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue $deferred -Force
+        Write-UsqueState -State $st
+        if ($deferred -ge 2) {
+          Write-Warn ('  rotation: all candidates busy for {0} pass(es); rotating anyway to keep the lane fresh' -f $deferred)
+          $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+          $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue 0 -Force
+          Write-UsqueState -State $st
+        }
+      }
       $target = Select-UsqueRotationTarget -Exits $rotatePool
       if ($target) {
         Write-Info ("  rotating exit {0} (port {1}) to a fresh /64" -f $target.index, $target.port)
@@ -7728,7 +7751,9 @@ function Invoke-UsqueMaintain {
         # one probe pass instead of probing the fleet twice.
         $rotateProbes = Invoke-UsqueProbeBatch -Ports @($st.exits | ForEach-Object { [int]$_.port }) -TimeoutSec 8
         $rotated = Invoke-UsqueExitReplace -Port ([int]$target.port) -NoLock -MaxAttempts 4 -Probes $rotateProbes -DeferIfBusy
-        if (-not $rotated) {
+        if ($rotated) {
+          $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue 0 -Force
+        } else {
           Write-Warn ('  rotation of port {0} did not produce a fresh /64; backing off until the next interval' -f $target.port)
         }
         # Advance the clock on an attempt too: a failed replace already spent up to
@@ -7752,7 +7777,10 @@ function Invoke-UsqueMaintain {
       }
       $sincePressure = [DateTimeOffset]::Now.ToUnixTimeSeconds() - $lastPressure
       if ($sincePressure -ge [int]$script:UsquePressureRotateSeconds -and (Test-UsqueUpstreamPressure)) {
-        $pool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port -and $busyPorts -notcontains [int]$_.port })
+        # Pressure means a request already failed, so a busy exit is fair game:
+        # waiting for it to go idle is how the lane stayed burned until a manual
+        # off/on. One rotation per cooldown keeps the cost bounded.
+        $pool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
         $target = Select-UsqueRotationTarget -Exits $pool
         if ($target) {
           Write-Info ("  pressure: a recent request failed on the anonymous lane; rotating exit {0} (port {1})" -f $target.index, $target.port)
@@ -7804,6 +7832,49 @@ function Invoke-UsqueMaintain {
 # warp-cli has no built-in timeout, and the WARP daemon can accept the socket
 # but never answer while the supervisor races us to reconnect the service. An
 # unbounded status call then hangs usque-stop forever, so every call is bounded.
+# Re-register every live exit in place, keeping the same ports and the gateway
+# list untouched. This is the light version of off/on: fresh egress /64s without
+# stopping WARP, restarting the gateway, or rebuilding the lane.
+function Invoke-UsqueRefresh {
+  param([int]$Count = 0)
+  $lock = Enter-UsqueLaneLock -Label 'usque-refresh' -TimeoutSec 60
+  if (-not $lock) { Write-Err 'usque lane: another transition is running; not refreshing'; return $false }
+  try {
+    $st = Read-UsqueState
+    if (-not $st -or -not [bool]$st.enabled -or -not (Test-UsqueLaneActive)) {
+      Write-Err 'usque lane is not active; start it with usque-pool first'
+      return $false
+    }
+    $exits = @($st.exits | Where-Object { Test-UsqueExitAlive -Exit $_ })
+    if ($Count -gt 0) { $exits = @($exits | Select-Object -First $Count) }
+    if ($exits.Count -eq 0) { Write-Err 'usque lane: no live exits to refresh'; return $false }
+    Write-Info ('usque refresh: re-registering {0} exit(s) in place' -f $exits.Count)
+    $fresh = 0
+    $failed = 0
+    foreach ($e in $exits) {
+      $port = [int]$e.port
+      if ($port -le 0) { continue }
+      if (Invoke-UsqueExitReplace -Port $port -NoLock -MaxAttempts 3) {
+        $fresh++
+        Write-Ok ('  refreshed port {0}' -f $port)
+      } else {
+        $failed++
+        Write-Warn ('  port {0} kept its old /64' -f $port)
+      }
+    }
+    $st = Read-UsqueState
+    if ($st) {
+      $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      $st | Add-Member -NotePropertyName last_rotate -NotePropertyValue $nowSec -Force
+      $st | Add-Member -NotePropertyName last_pressure_rotate -NotePropertyValue $nowSec -Force
+      $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue 0 -Force
+      Write-UsqueState -State $st
+    }
+    Write-Ok ('usque refresh: {0} fresh, {1} unchanged' -f $fresh, $failed)
+    return ($fresh -gt 0)
+  } finally { Exit-UsqueLaneLock $lock }
+}
+
 function Invoke-WarpCliBounded {
   param([string[]]$CliArgs, [int]$TimeoutSec = 8, [string]$Exe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe", [switch]$RawArgs)
   $exePath = if (Test-Path -LiteralPath $Exe) { $Exe } else {
@@ -8667,6 +8738,12 @@ switch ($cmd) {
     $noRot = @($rest | Where-Object { $_ -match '(?i)^-?-?no-?rotate$' }).Count -gt 0
     if (Invoke-UsqueMaintain -RotateMinutes $rot -NoRotate:$noRot) { exit 0 } else { exit 1 }
   }
+  'usque-refresh' {
+    # Re-register every live exit in place: fresh /64s without stopping WARP or
+    # restarting the gateway. This is the automated version of off/on.
+    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
+    if (Invoke-UsqueRefresh -Count $n) { exit 0 } else { exit 1 }
+  }
   'usque-mode' {
     # Restart every exit on one transport without rebuilding the lane. l4 is
     # HTTP/3 (fast, no idle tunnel); http2 is TCP/443 for QUIC-blocked networks.
@@ -8698,7 +8775,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
