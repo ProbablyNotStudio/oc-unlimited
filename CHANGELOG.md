@@ -1,3 +1,21 @@
+## v1.12.1 - 2026-11-15
+
+- Usque rotation is now per-exit instead of one global gate. The maintenance
+  pass derives a tick of `rotate_minutes * 60 / exit_count` (floor 60s), then
+  refreshes only the exits whose `replaced_at`/`created_at` is older than
+  `rotate_minutes`, oldest first. A busy pool no longer starves rotation: the
+  deferral message changed to "all due exits busy ... rotating anyway", and
+  pressure rotation still ignores busy exits entirely.
+- Exit registration is paced and breakered. `Register-UsqueExit` spaces
+  attempts by `UsqueRegisterSpacingSec` (3s) and stops early when
+  `UsqueRegisterBreakerCount` (4) failures land inside
+  `UsqueRegisterBreakerWindowSec` (300s), so a Cloudflare registration throttle
+  no longer burns the whole attempt budget into a 10s backoff burst.
+- Every registration attempt is appended to `usque-attempts.jsonl`
+  (`{time,op,label,ok,mode,error}`), labelled at each call site
+  (`standby`, `exitN`, `replace-N`), giving per-exit attribution for the
+  429-vs-429 correlation the council asked for.
+
 ## v1.12.0 - 2026-11-15
 
 - Elevated windows no longer run a private `--standalone` server, so they stay

@@ -6518,6 +6518,15 @@ $script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
 $script:UsqueStandbyTarget = 2
 $script:UsquePressureRotateSeconds = 60
 $script:UsquePressureWindowSeconds = 120
+# Registration is throttled per source IP, so a rotated fleet must not burst:
+# space enrollments at least this far apart. If the upstream keeps refusing,
+# the breaker opens instead of burning every remaining attempt.
+$script:UsqueAttemptLog = Join-Path $root 'usque-attempts.jsonl'
+$script:UsqueRegisterSpacingSec = 3
+$script:UsqueRegisterBreakerCount = 4
+$script:UsqueRegisterBreakerWindowSec = 300
+$script:UsqueRegisterLastAt = [int64]0
+$script:UsqueRegisterFailTimes = @()
 
 # Start/stop rewrite config.json, stop or start the WARP service, and replace the
 # whole exit set. A manual run and the supervisor's auto rebuild can overlap (they
@@ -6681,6 +6690,58 @@ function Restart-UsqueExit {
   return (Start-UsqueExitVerified -Exe $Exe -ConfigPath $cfg -Port $port -LogDir $LogDir -Mode $mode -AllowFallback)
 }
 
+# Per-exit freshness. A replace/revive/refresh changes the /64 an exit carries,
+# and each /64 cools on its own upstream clock, so rotation must key off each
+# exit's own timestamp instead of one lane-wide last_rotate.
+function Get-UsqueExitRefreshAt {
+  param($Exit)
+  if (-not $Exit) { return [int64]0 }
+  if ($null -ne $Exit.replaced_at) { try { return [int64]$Exit.replaced_at } catch {} }
+  if ($null -ne $Exit.created_at) { try { return [int64]$Exit.created_at } catch {} }
+  return [int64]0
+}
+
+# One enrollment per tick spreads the fleet across a full period without a
+# burst: tick = period / exit-count, floored at 60 s. A 0 period still disables
+# timed rotation exactly as before.
+function Get-UsqueRotationTickSeconds {
+  param($State, [int]$RotateMinutes = -1)
+  if ($RotateMinutes -lt 0) {
+    $RotateMinutes = 0
+    if ($State -and $null -ne $State.rotate_minutes) { try { $RotateMinutes = [int]$State.rotate_minutes } catch {} }
+  }
+  if ($RotateMinutes -le 0) { return 0 }
+  $n = 1
+  if ($State) {
+    $c = @($State.exits | Where-Object { $_ }).Count
+    if ($c -gt 0) { $n = $c }
+  }
+  $tick = [int][Math]::Ceiling(($RotateMinutes * 60) / $n)
+  if ($tick -lt 60) { $tick = 60 }
+  return $tick
+}
+
+# Exits whose own /64 is older than the refresh period, oldest first. Empty
+# means nothing is due yet (a freshly built fleet is not rotated on day one).
+function Get-UsqueRotationDueExits {
+  param($State, [int64]$Now = 0, [int]$RotateMinutes = -1)
+  if (-not $State) { return @() }
+  if ($RotateMinutes -lt 0) {
+    $RotateMinutes = 0
+    if ($null -ne $State.rotate_minutes) { try { $RotateMinutes = [int]$State.rotate_minutes } catch {} }
+  }
+  if ($RotateMinutes -le 0) { return @() }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $period = [int64]$RotateMinutes * 60
+  $due = @()
+  foreach ($e in @($State.exits)) {
+    if (-not $e) { continue }
+    if (($Now - (Get-UsqueExitRefreshAt -Exit $e)) -ge $period) { $due += $e }
+  }
+  if ($due.Count -eq 0) { return @() }
+  return @($due | Sort-Object { Get-UsqueExitRefreshAt -Exit $_ })
+}
+
 function Get-UsqueRotationDue {
   param($State, [int64]$Now = 0, [int]$RotateMinutes = -1)
   if (-not $State) { return $false }
@@ -6801,8 +6862,37 @@ function Get-UsqueExe {
 
 # Never overwrite an existing config: it holds a WARP private key. A valid config
 # is reused; registration only runs when the file is missing or unreadable.
+# Append-only attempt journal. A rotation that keeps failing, or a build that
+# trips the breaker, is then visible after the fact instead of only in stderr.
+function Add-UsqueAttemptRecord {
+  param([string]$Op, [string]$Label = '', [bool]$Ok = $false, [string]$Mode = '', [string]$ErrorText = '')
+  if (-not $script:UsqueAttemptLog) { return }
+  try {
+    $rec = [ordered]@{
+      time  = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      op    = $Op
+      label = $Label
+      ok    = [bool]$Ok
+      mode  = $Mode
+      error = $ErrorText
+    } | ConvertTo-Json -Compress
+    [IO.File]::AppendAllText($script:UsqueAttemptLog, $rec + "`n", (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+# Enrollments are rate-limited per source IP. Space them, and open a breaker
+# after repeated refusals: burning the remaining attempts only deepens the
+# throttle and leaves the lane without a fresh identity anyway.
+function Test-UsqueRegisterBreakerOpen {
+  param([int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $window = [int]$script:UsqueRegisterBreakerWindowSec
+  $script:UsqueRegisterFailTimes = @($script:UsqueRegisterFailTimes | Where-Object { ($Now - [int64]$_) -lt $window })
+  return (@($script:UsqueRegisterFailTimes).Count -ge [int]$script:UsqueRegisterBreakerCount)
+}
+
 function Register-UsqueExit {
-  param([string]$Exe, [string]$ConfigPath, [string]$AccountsDir)
+  param([string]$Exe, [string]$ConfigPath, [string]$AccountsDir, [string]$Label = '')
   if (Test-Path -LiteralPath $ConfigPath) {
     try {
       $j = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -6811,7 +6901,16 @@ function Register-UsqueExit {
   }
   $dir = Split-Path -Parent $ConfigPath
   if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  if (Test-UsqueRegisterBreakerOpen) {
+    Write-Warn ('  registration circuit open ({0} failures in {1}s); leaving the lane as-is' -f @($script:UsqueRegisterFailTimes).Count, $script:UsqueRegisterBreakerWindowSec)
+    Add-UsqueAttemptRecord -Op 'register' -Label $Label -Ok $false -ErrorText 'circuit open'
+    return $null
+  }
   for ($attempt = 1; $attempt -le 3; $attempt++) {
+    # Pace enrollments so a multi-exit rotation does not look like a burst.
+    $wait = [int]$script:UsqueRegisterSpacingSec - ([DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$script:UsqueRegisterLastAt)
+    if ($wait -gt 0) { Start-Sleep -Seconds $wait }
+    $script:UsqueRegisterLastAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     # A fresh registration logs "Config file not found" to stderr on purpose.
     # Under the script's Stop preference that line becomes a terminating error
     # before the exit code is read, so judge success from the code and the file.
@@ -6821,9 +6920,20 @@ function Register-UsqueExit {
       $out = (& $Exe register -a -c $ConfigPath 2>&1 | Out-String)
       $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prevEap }
-    if ($code -eq 0 -and (Test-Path -LiteralPath $ConfigPath)) { return $ConfigPath }
+    if ($code -eq 0 -and (Test-Path -LiteralPath $ConfigPath)) {
+      $script:UsqueRegisterFailTimes = @()
+      Add-UsqueAttemptRecord -Op 'register' -Label $Label -Ok $true
+      return $ConfigPath
+    }
     $tail = (@($out -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1)
-    Write-Warn ("  usque register failed (attempt {0}/3): {1}" -f $attempt, ("$tail").Trim())
+    $msg = ("$tail").Trim()
+    $script:UsqueRegisterFailTimes += [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    Add-UsqueAttemptRecord -Op 'register' -Label $Label -Ok $false -ErrorText $msg
+    Write-Warn ("  usque register failed (attempt {0}/3): {1}" -f $attempt, $msg)
+    if (Test-UsqueRegisterBreakerOpen) {
+      Write-Warn ('  registration circuit tripped after {0} failures; aborting this registration' -f @($script:UsqueRegisterFailTimes).Count)
+      return $null
+    }
     if ($attempt -lt 3) { Start-Sleep -Seconds ([int][Math]::Min(30, [Math]::Pow(2, $attempt - 1) * 5)) }
   }
   return $null
@@ -6884,7 +6994,7 @@ function Invoke-UsqueStandbyRefill {
   if (Test-Path -LiteralPath $path) {
     $path = Join-Path $dir ('standby-{0}-{1}.json' -f $stamp, [Guid]::NewGuid().ToString('N').Substring(0, 6))
   }
-  $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $path -AccountsDir $script:UsqueAccountsDir
+  $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $path -AccountsDir $script:UsqueAccountsDir -Label 'standby'
   if (-not $cfg) { Write-Warn 'standby: registration failed; the next pass retries'; return 0 }
   Write-Info ('standby: pre-registered {0}' -f (Split-Path -Leaf $cfg))
   return 1
@@ -7334,7 +7444,7 @@ function Start-UsquePool {
     for ($i = 1; $i -le $Count; $i++) {
       $cfgName = if ($Fresh) { "exit-$stamp-$i.json" } else { "exit$i.json" }
       $cfgPath = Join-Path $script:UsqueAccountsDir $cfgName
-      $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+      $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir -Label ("exit{0}" -f $i)
       if (-not $cfg) { Write-Warn ("  exit {0}: registration failed - skipping" -f $i); continue }
       $port = Get-UsquePort -Used $usedPorts
       if ($port -le 0) { Write-Warn '  no free loopback port left; stopping at the exits already up'; break }
@@ -7573,7 +7683,7 @@ function Invoke-UsqueExitReplace {
       }
       if (-not $cfg) {
         Write-Info ('  replace attempt {0}/{1}: registering a fresh WARP identity' -f $attempt, $MaxAttempts)
-        $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir
+        $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir -Label ("replace-{0}" -f $attempt)
       }
       if (-not $cfg) { Write-Warn '  registration failed; retrying'; continue }
 
@@ -7747,21 +7857,35 @@ function Invoke-UsqueMaintain {
       Write-Info ('  rotation: {0} exit(s) serving a stream; leaving them for the next pass' -f $busyPorts.Count)
     }
 
-    if (-not $NoRotate -and (Get-UsqueRotationDue -State $st -RotateMinutes $RotateMinutes)) {
-      # Skip exits already handled this pass: otherwise a restart of the oldest
-      # exit would satisfy the "already replaced" check and cancel rotation.
-      $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port -and $busyPorts -notcontains [int]$_.port })
-      if ($rotatePool.Count -eq 0 -and $busyPorts.Count -gt 0) {
-        # Every candidate is busy. One deferred pass is fine; a second means the
-        # lane would never refresh, so force the oldest and accept a cut stream.
+    # Per-exit rotation: an exit is eligible once its own /64 is older than the
+    # refresh period. One enrollment per tick keeps the fleet cycling without a
+    # burst; a burned block is refreshed on its own clock instead of waiting a
+    # full N-exit cycle behind one lane-wide timer.
+    $rotateTick = Get-UsqueRotationTickSeconds -State $st -RotateMinutes $RotateMinutes
+    $spacingOpen = $false
+    if ($rotateTick -gt 0) {
+      $lastRotate = [int64]0
+      if ($st.PSObject.Properties['last_rotate']) { try { $lastRotate = [int64]$st.last_rotate } catch { $lastRotate = 0 } }
+      $spacingOpen = (([DateTimeOffset]::Now.ToUnixTimeSeconds() - $lastRotate) -ge $rotateTick)
+    }
+    if (-not $NoRotate -and $rotateTick -gt 0 -and $spacingOpen) {
+      $dueExits = @(Get-UsqueRotationDueExits -State $st -RotateMinutes $RotateMinutes)
+      $duePorts = @($dueExits | ForEach-Object { [int]$_.port })
+      # Skip exits already handled this pass: otherwise a restart of a due exit
+      # would satisfy the "already replaced" check and cancel rotation.
+      $eligible = @($st.exits | Where-Object { $duePorts -contains [int]$_.port -and $replacedPorts -notcontains [int]$_.port })
+      $rotatePool = @($eligible | Where-Object { $busyPorts -notcontains [int]$_.port })
+      if ($rotatePool.Count -eq 0 -and $eligible.Count -gt 0) {
+        # Every due candidate is busy. One deferred pass is fine; a second means
+        # the lane would never refresh, so force the oldest and accept a cut stream.
         $deferred = 0
         if ($st.PSObject.Properties['rotation_deferred']) { try { $deferred = [int]$st.rotation_deferred } catch { $deferred = 0 } }
         $deferred++
         $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue $deferred -Force
         Write-UsqueState -State $st
         if ($deferred -ge 2) {
-          Write-Warn ('  rotation: all candidates busy for {0} pass(es); rotating anyway to keep the lane fresh' -f $deferred)
-          $rotatePool = @($st.exits | Where-Object { $replacedPorts -notcontains [int]$_.port })
+          Write-Warn ('  rotation: all due exits busy for {0} pass(es); rotating anyway to keep the lane fresh' -f $deferred)
+          $rotatePool = $eligible
           $st | Add-Member -NotePropertyName rotation_deferred -NotePropertyValue 0 -Force
           Write-UsqueState -State $st
         }

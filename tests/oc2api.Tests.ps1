@@ -3929,7 +3929,7 @@ Describe 'Usque rotation drain (v1.11.7)' {
   It 'skips busy exits when choosing a rotation target' {
     $oc = Get-Content -LiteralPath (Get-Command Test-UsqueExitBusy).ScriptBlock.File -Raw
     $oc.Contains('$busyPorts = @($st.exits | Where-Object { Test-UsqueExitBusy -Port ([int]$_.port) }') | Should Be $true
-    $oc.Contains('-and $busyPorts -notcontains [int]$_.port') | Should Be $true
+    $oc.Contains('$rotatePool = @($eligible | Where-Object { $busyPorts -notcontains [int]$_.port })') | Should Be $true
   }
   It 'defers a replace before spending a registration' {
     $def = (Get-Command Invoke-UsqueExitReplace).Definition
@@ -3952,11 +3952,13 @@ Describe 'Usque rotation liveness (v1.11.22)' {
 
   It 'caps busy deferrals and forces a rotation' {
     $script:oc | Should Match 'rotation_deferred'
-    $script:oc | Should Match 'all candidates busy for \{0\} pass\(es\); rotating anyway'
+    $script:oc | Should Match 'all due exits busy for \{0\} pass\(es\); rotating anyway'
   }
 
   It 'does not let busy exits block pressure rotation' {
-    ([regex]::Matches($script:oc, '\$replacedPorts -notcontains \[int\]\$_\.port -and \$busyPorts -notcontains \[int\]\$_\.port')).Count | Should Be 1
+    $script:oc | Should Match '\$pool = @\(\$st\.exits \| Where-Object \{ \$replacedPorts -notcontains \[int\]\$_\.port \}\)'
+    $pressureBlock = ([regex]::Match($script:oc, '(?s)\$pool = @\(\$st\.exits.*?\$rotated = Invoke-UsqueExitReplace')).Value
+    $pressureBlock.Contains('$busyPorts') | Should Be $false
   }
 
   It 'ships an in-place refresh command' {
@@ -4009,6 +4011,59 @@ Describe 'Atomic BOM+CRLF gateway config write' {
     $parsed = $raw | ConvertFrom-Json
     $parsed.proxies[0] | Should Be 'socks5://127.0.0.1:41100'
     $parsed.other | Should Be 1
+  }
+}
+
+Describe 'Usque per-exit rotation + registration pacing (v1.12.1)' {
+  It 'reads the newest per-exit refresh stamp' {
+    (Get-UsqueExitRefreshAt ([pscustomobject]@{ replaced_at = 500; created_at = 100 })) | Should Be 500
+    (Get-UsqueExitRefreshAt ([pscustomobject]@{ created_at = 100 })) | Should Be 100
+    (Get-UsqueExitRefreshAt ([pscustomobject]@{ port = 41100 })) | Should Be 0
+  }
+  It 'derives a per-exit tick from the period and exit count' {
+    $st = [pscustomobject]@{ rotate_minutes = 15; exits = @(1..8 | ForEach-Object { [pscustomobject]@{ port = 41100 + $_ } }) }
+    (Get-UsqueRotationTickSeconds -State $st) | Should Be 113
+  }
+  It 'floors the tick at 60 s and disables on a zero period' {
+    $big = [pscustomobject]@{ rotate_minutes = 15; exits = @(1..40 | ForEach-Object { [pscustomobject]@{ port = $_ } }) }
+    (Get-UsqueRotationTickSeconds -State $big) | Should Be 60
+    (Get-UsqueRotationTickSeconds -State ([pscustomobject]@{ rotate_minutes = 0; exits = @() })) | Should Be 0
+  }
+  It 'selects only exits past their own refresh period, oldest first' {
+    $st = [pscustomobject]@{ rotate_minutes = 15; exits = @(
+      [pscustomobject]@{ port = 41100; replaced_at = 100000 },
+      [pscustomobject]@{ port = 41101; created_at = 100000 - 1200 },
+      [pscustomobject]@{ port = 41102; replaced_at = 100000 - 2000 }
+    ) }
+    $due = @(Get-UsqueRotationDueExits -State $st -Now 100000 -RotateMinutes 15)
+    @($due).Count | Should Be 2
+    $due[0].port | Should Be 41102
+    $due[1].port | Should Be 41101
+  }
+  It 'reports nothing due for a freshly built fleet' {
+    $st = [pscustomobject]@{ rotate_minutes = 15; exits = @([pscustomobject]@{ port = 41100; created_at = 100000 }) }
+    @(Get-UsqueRotationDueExits -State $st -Now 100000 -RotateMinutes 15).Count | Should Be 0
+  }
+  It 'drives maintenance from due exits and tick spacing' {
+    $ocRot = Get-Content -LiteralPath (Get-Command Get-UsqueRotationDueExits).ScriptBlock.File -Raw
+    $ocRot | Should Match 'Get-UsqueRotationDueExits -State \$st'
+    $ocRot | Should Match 'Get-UsqueRotationTickSeconds -State \$st'
+  }
+  It 'paces registrations and opens a breaker instead of bursting' {
+    $ocReg = Get-Content -LiteralPath (Get-Command Register-UsqueExit).ScriptBlock.File -Raw
+    $ocReg | Should Match 'UsqueRegisterSpacingSec'
+    $ocReg | Should Match 'registration circuit open'
+    $ocReg | Should Match 'Add-UsqueAttemptRecord'
+  }
+  It 'writes one JSON line per attempt' {
+    $p = Join-Path $TestDrive 'attempts.jsonl'
+    $script:UsqueAttemptLog = $p
+    Add-UsqueAttemptRecord -Op 'register' -Label 'exit1' -Ok $true -Mode 'l4'
+    $line = (Get-Content -LiteralPath $p -Raw).Trim()
+    $rec = $line | ConvertFrom-Json
+    $rec.op | Should Be 'register'
+    $rec.label | Should Be 'exit1'
+    $rec.ok | Should Be $true
   }
 }
 
