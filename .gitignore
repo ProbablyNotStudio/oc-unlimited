@@ -17,6 +17,7 @@
 /usque-auto.json
 /usque-block-changes.jsonl
 /usque-attempts.jsonl
+/.availability-*.tmp
 /free-usage-resume.json
 /free-usage-resume-last.json
 /oc-router-state.json
