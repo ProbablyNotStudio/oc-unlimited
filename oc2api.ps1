@@ -7222,14 +7222,22 @@ function Test-UsqueExit {
     $env:HTTP_PROXY = ''
     $env:HTTPS_PROXY = ''
     $env:ALL_PROXY = ''
-    $trace = (& curl.exe -s --max-time $TimeoutSec --socks5-hostname ('127.0.0.1:' + $Port) 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null | Out-String)
+    # Probe over IPv6 first: WARP's IPv4 egress is a shared NAT pool, so an
+    # A-record trace reports an address two devices can share. The per-device
+    # /64 is only visible over IPv6, and that is the key the quota uses.
+    $trace = (& curl.exe -s --max-time $TimeoutSec --socks5-hostname ('127.0.0.1:' + $Port) 'https://[2606:4700:4700::1111]/cdn-cgi/trace' 2>$null | Out-String)
+    $parsed = ConvertFrom-UsqueTrace -Text $trace
+    if (-not $parsed.Ok) {
+      $trace = (& curl.exe -s --max-time $TimeoutSec --socks5-hostname ('127.0.0.1:' + $Port) 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null | Out-String)
+      $parsed = ConvertFrom-UsqueTrace -Text $trace
+    }
   } finally {
     if ($null -eq $oldNoProxy) { Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue } else { $env:NO_PROXY = $oldNoProxy }
     if ($null -eq $oldHttp) { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $oldHttp }
     if ($null -eq $oldHttps) { Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $oldHttps }
     if ($null -eq $oldAll) { Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue } else { $env:ALL_PROXY = $oldAll }
   }
-  return ConvertFrom-UsqueTrace -Text $trace
+  return $parsed
 }
 
 # Probing exits one at a time costs up to 20s each, so a single maintenance
@@ -7254,7 +7262,7 @@ function Invoke-UsqueProbeBatch {
         $out = Join-Path $outDir ("$p.out")
         $err = Join-Path $outDir ("$p.err")
         $proc = Start-Process -FilePath 'curl.exe' -WindowStyle Hidden -PassThru `
-          -ArgumentList @('-s', '--max-time', "$TimeoutSec", '--socks5-hostname', ('127.0.0.1:' + $p), 'https://www.cloudflare.com/cdn-cgi/trace') `
+          -ArgumentList @('-s', '--max-time', "$TimeoutSec", '--socks5-hostname', ('127.0.0.1:' + $p), 'https://[2606:4700:4700::1111]/cdn-cgi/trace') `
           -RedirectStandardOutput $out -RedirectStandardError $err
         $jobs += [pscustomobject]@{ Port = $p; Proc = $proc; Out = $out }
       } catch {
@@ -7274,7 +7282,9 @@ function Invoke-UsqueProbeBatch {
       $text = ''
       try { if (Test-Path -LiteralPath $j.Out) { $text = [IO.File]::ReadAllText($j.Out) } } catch {}
       try { if (-not $j.Proc.HasExited) { Stop-Process -Id $j.Proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
-      $result[[int]$j.Port] = ConvertFrom-UsqueTrace -Text $text
+      $parsed = ConvertFrom-UsqueTrace -Text $text
+      if (-not $parsed.Ok) { $parsed = Test-UsqueExit -Port ([int]$j.Port) -TimeoutSec $TimeoutSec }
+      $result[[int]$j.Port] = $parsed
     }
   } finally {
     try { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}

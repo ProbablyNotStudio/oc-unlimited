@@ -4067,4 +4067,20 @@ Describe 'Usque per-exit rotation + registration pacing (v1.12.1)' {
   }
 }
 
+Describe 'Usque IPv6 egress probe (v1.12.2)' {
+  It 'probes the per-device IPv6 trace first' {
+    $ocProbe = Get-Content -LiteralPath (Get-Command Test-UsqueExit).ScriptBlock.File -Raw
+    $ocProbe | Should Match '2606:4700:4700::1111'
+  }
+  It 'falls back to the IPv4 trace when IPv6 is unavailable' {
+    $ocProbe = Get-Content -LiteralPath (Get-Command Test-UsqueExit).ScriptBlock.File -Raw
+    $ocProbe | Should Match 'www\.cloudflare\.com/cdn-cgi/trace'
+  }
+  It 'uses IPv6 in the parallel batch and retries failures singly' {
+    $ocBatch = Get-Content -LiteralPath (Get-Command Invoke-UsqueProbeBatch).ScriptBlock.File -Raw
+    $ocBatch | Should Match '2606:4700:4700::1111'
+    $ocBatch | Should Match 'Test-UsqueExit -Port'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

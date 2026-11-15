@@ -1,3 +1,14 @@
+## v1.12.2 - 2026-11-15
+
+- The usque exit probe now traces over IPv6 first and falls back to IPv4.
+  WARP's IPv4 egress is a shared NAT pool, so the A-record trace reported an
+  address two devices can share; the distinct-/64 admission gate then dropped
+  healthy exits as "duplicates" (4 of 8 at the last build, all on
+  104.28.194.x/104.28.226.x). Probing `https://[2606:4700:4700::1111]/cdn-cgi/trace`
+  returns the per-device `2a09:...` /64, which is the key the quota actually
+  uses. The parallel batch probes IPv6 and retries failed ports through the
+  single-exit path, which owns the IPv4 fallback.
+
 ## v1.12.1 - 2026-11-15
 
 - Usque rotation is now per-exit instead of one global gate. The maintenance
