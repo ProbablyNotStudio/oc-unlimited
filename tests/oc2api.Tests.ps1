@@ -1947,7 +1947,8 @@ Describe 'usque MASQUE lane helpers' {
       'exit /b 0'
     ) -join "`r`n"
     [IO.File]::WriteAllText($fake, $body, (New-Object System.Text.UTF8Encoding($false)))
-    $got = Register-UsqueExit -Exe $fake -ConfigPath $cfg -AccountsDir $TestDrive
+    $script:UsqueAttemptLog = Join-Path $TestDrive 'attempts.jsonl'
+    $got = Register-UsqueExit -Exe $fake -ConfigPath $cfg -AccountsDir $TestDrive -Label 'test'
     $got | Should Be $cfg
     (Test-Path -LiteralPath $cfg) | Should Be $true
   }
