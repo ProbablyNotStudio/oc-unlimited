@@ -16,6 +16,10 @@ import { spawn } from 'node:child_process'
 const BLOCKED = new Set(['alpha-free', 'beta-free', 'gamma-free'])
 const OPEN = ['delta-free', 'epsilon-free']
 const CHAIN = [...BLOCKED, ...OPEN].join(',')
+// Deliberately different from the router's own default cooldown (passed as
+// OC_ROUTER_COOLDOWN_SEC=120 below) so a cooldown that matches this value
+// proves the router trusted the header instead of its own backoff.
+const RETRY_AFTER_SEC = 900
 
 let pass = 0
 let fail = 0
@@ -88,7 +92,13 @@ function startStub(port) {
     seen.push(model)
 
     if (BLOCKED.has(model)) {
-      res.writeHead(429, { 'content-type': 'application/json' })
+      // Real upstreams send the window with the 429 (we measured 39026s). The
+      // stub sends a short one so the test can tell it apart from the router's
+      // own 120s default cooldown.
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'retry-after': String(RETRY_AFTER_SEC)
+      })
       res.end(JSON.stringify({
         error: { message: 'Free usage limit reached. Free models work in OpenCode (https://opencode.ai)', type: 'upstream_error' }
       }))
@@ -210,6 +220,14 @@ async function main() {
     check('warm probe leaves open models available',
       snap.models.filter((m) => m.state === 'open').length === OPEN.length,
       `${snap.models.filter((m) => m.state === 'open').length}/${OPEN.length} open`)
+
+    // The upstream 429 carried retry-after: 900. A cooldown near 900 proves the
+    // router honoured it; 120 would mean it fell back to its own backoff and
+    // would re-probe a 10-hour block every two minutes.
+    const coolingNow = snap.models.filter((m) => m.state === 'cooling')
+    check('retry-after header sets the cooldown window',
+      coolingNow.length === BLOCKED.size && coolingNow.every((m) => m.cooldownLeftSec > 120 && m.cooldownLeftSec <= RETRY_AFTER_SEC),
+      coolingNow.map((m) => `${m.id}=${m.cooldownLeftSec}s`).join(' '))
 
     // 1. Asking for a blocked model still gets an answer.
     let res = await post(routerPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })

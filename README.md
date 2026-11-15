@@ -462,9 +462,17 @@ oc-router.cmd stop        # stop it
 
 `x-router-model` names the model that answered, `x-router-tries` how many
 attempts it took, `x-router-requested` what you asked for. `GET /_router` is the
-same table as JSON. A model that 429s is quarantined for 300 s doubling to a
-1-hour cap; a request-level 400/404/413/422 is passed straight through and never
-retried; streaming is relayed chunk by chunk.
+same table as JSON. A request-level 400/404/413/422 is passed straight through
+and never retried; streaming is relayed chunk by chunk.
+
+When the upstream 429 carries a `Retry-After`, the router uses that window
+instead of guessing. Measured on this lane the header said `39026` seconds
+(~10.8 h) and was identical across three different `/64` exits, because the
+counter is keyed on the shared `public` credential — so the old 300 s guess was
+re-probing a ten-hour block every five minutes. The header is capped at one hour
+by default (`OC_ROUTER_RETRY_AFTER_MAX_SEC`, 60–86400; raise it to 86400 to
+trust the header outright) so a model is re-tested hourly rather than parked for
+the whole window.
 
 The chain is `OC_ROUTER_CHAIN` (comma separated) if you want a different order.
 `node tools/router-selftest.mjs` proves the routing against a stub upstream and

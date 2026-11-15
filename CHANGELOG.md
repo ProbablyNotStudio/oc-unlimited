@@ -1,3 +1,23 @@
+## v1.12.7 - 2026-11-15
+
+- The model router now trusts the upstream `Retry-After` on a 429 instead of
+  guessing. Measured on this lane the header read `39026` seconds (~10.8 h) and
+  was identical on three different `/64` exits (`41100`/`41103`/`41107`), because
+  the free-tier counter is keyed on the shared `public` credential and not on the
+  egress block. The old 300 s guess therefore re-probed a ten-hour block every
+  five minutes and spent a real request each time.
+- `parseRetryAfter()` in `tools/model-router.mjs` accepts both delta-seconds and
+  HTTP-date forms, ignores unparseable or non-positive values, and caps the
+  window with `OC_ROUTER_RETRY_AFTER_MAX_SEC` (default 3600, range 60-86400). The
+  one-hour default re-tests a blocked model hourly so a refilled budget is
+  noticed quickly; set it to 86400 to trust the header outright.
+- Applies to both paths: a live request that 429s in `routeChat`, and a
+  `--probe`/warm-probe result, so `oc-router.cmd status` shows the real window
+  (observed `cool 3595s`) rather than a five-minute fiction.
+- `tools/router-selftest.mjs` stub now sends `retry-after: 900` on its 429s and
+  asserts the cooldown reflects the header rather than the router's own
+  `OC_ROUTER_COOLDOWN_SEC=120`: 25 passed, 0 failed.
+
 ## v1.12.6 - 2026-11-15
 
 - Added a free-model router in front of the gateway: `tools/model-router.mjs`,

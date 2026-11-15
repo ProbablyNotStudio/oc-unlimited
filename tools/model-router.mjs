@@ -31,6 +31,17 @@ const SERVER_KEY = process.env.OC_ROUTER_KEY || readServerKey()
 const COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_SEC, 300, 30, 86400)
 const COOLDOWN_MAX_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_MAX_SEC, 3600, COOLDOWN_SEC, 86400)
 const SHORT_COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_SHORT_COOLDOWN_SEC, 45, 5, 900)
+// A 429 from the upstream free tier carries the real window: we measured
+// Retry-After: 39026 on one exit and 39025 on two others, i.e. ~10.8 hours,
+// identical across egress blocks because the counter is keyed on the shared
+// `public` credential. Trusting that number turns a 300s guess into one wasted
+// leg per model per window instead of one every five minutes.
+//
+// It is capped at an hour by default, not at the full 10.8h: the upstream
+// counter is a snapshot and the per-model budget may refill earlier, so one
+// cheap 429 per blocked model per hour buys back the good models sooner. Set
+// OC_ROUTER_RETRY_AFTER_MAX_SEC up to 86400 to trust the header outright.
+const RETRY_AFTER_MAX_SEC = clampInt(process.env.OC_ROUTER_RETRY_AFTER_MAX_SEC, 3600, 60, 86400)
 // A cold start may have to walk past every exhausted model in the chain before
 // it finds an open one, so the default budget covers the whole list.
 const MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, 12, 1, 12)
@@ -280,6 +291,23 @@ function classify(status) {
   return ''
 }
 
+// Retry-After is either delta-seconds or an HTTP-date. Both forms show up in
+// the wild; anything unparseable or non-positive yields 0 so the caller falls
+// back to its own backoff instead of trusting a broken header.
+function parseRetryAfter(value) {
+  if (value == null) return 0
+  const raw = String(Array.isArray(value) ? value[0] : value).trim()
+  if (!raw) return 0
+  if (/^\d+$/.test(raw)) {
+    const sec = Number.parseInt(raw, 10)
+    return sec > 0 ? Math.min(RETRY_AFTER_MAX_SEC, sec) : 0
+  }
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return 0
+  const sec = Math.ceil((at - Date.now()) / 1000)
+  return sec > 0 ? Math.min(RETRY_AFTER_MAX_SEC, sec) : 0
+}
+
 async function callUpstream(urlPath, method, headers, body) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS)
@@ -439,8 +467,14 @@ async function routeChat(req, res, body) {
       return
     }
 
-    if (kind === 'quota' || kind === 'blocked') markFail(model, kind)
-    else markFail(model, kind || `http${upstream.status}`, SHORT_COOLDOWN_SEC)
+    if (kind === 'quota' || kind === 'blocked') {
+      // Prefer the server's own window over our guess. Without it we would
+      // re-probe a 10-hour block every 5 minutes and burn a leg each time.
+      const hinted = parseRetryAfter(upstream.headers.get('retry-after'))
+      if (hinted) markFail(model, kind, hinted)
+      else markFail(model, kind)
+      if (hinted) logLine(`retry-after ${model}: ${hinted}s from upstream`)
+    } else markFail(model, kind || `http${upstream.status}`, SHORT_COOLDOWN_SEC)
     logLine(`attempt ${tried} ${model}: ${upstream.status} ${kind || ''}`)
   }
 
@@ -477,12 +511,17 @@ async function probeModel(model) {
       markOk(model)
     } else if (/free usage limit/i.test(text)) {
       state = 'QUOTA'
-      markFail(model, 'quota')
+      const hinted = parseRetryAfter(upstream.headers.get('retry-after'))
+      if (hinted) markFail(model, 'quota', hinted)
+      else markFail(model, 'quota')
+      if (hinted) note = `retry-after ${hinted}s`
     } else {
       state = status === 429 ? 'QUOTA' : `HTTP${status}`
-      markFail(model, classify(status) || `http${status}`, SHORT_COOLDOWN_SEC)
+      const hinted = status === 429 ? parseRetryAfter(upstream.headers.get('retry-after')) : 0
+      if (hinted) markFail(model, classify(status) || `http${status}`, hinted)
+      else markFail(model, classify(status) || `http${status}`, SHORT_COOLDOWN_SEC)
     }
-    note = text.slice(0, 120).replace(/\s+/g, ' ')
+    if (!note) note = text.slice(0, 120).replace(/\s+/g, ' ')
   } catch (err) {
     note = String(err && err.message ? err.message : err)
     markFail(model, 'network', SHORT_COOLDOWN_SEC)
