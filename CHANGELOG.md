@@ -1,3 +1,20 @@
+## v1.12.3 - 2026-11-15
+
+- The usque lane now refills by appending, not by shrinking. A rotation
+  recycles a slot, so the fleet stayed short whenever a build dropped a block
+  (8 requested, 7 admitted) and a shared /64 could sit in the list forever.
+  `Add-UsqueExit` picks a free loopback port, registers a fresh WARP identity,
+  and appends the exit to state — retrying up to 5 identities until the new
+  /64 does not collide with a sibling. The gateway proxy list is rewritten and
+  restarted once per appended exit, never per probe.
+- `Invoke-UsqueAppendRefill` measures lane width in distinct /64s, not live
+  processes (two exits behind one block share a quota bucket), and tops the
+  fleet up to `target_count` one exit per maintenance pass.
+- `Remove-UsqueDuplicateExits` retires the surplus exit after a successful
+  append, keeping the lowest port per /64 so the gateway list stays stable.
+- New `usque-append [target] [adds]` command; `usque-status` prints the target
+  distinct-/64 count; `Start-UsquePool` records `target_count` in state.
+
 ## v1.12.2 - 2026-11-15
 
 - The usque exit probe now traces over IPv6 first and falls back to IPv4.

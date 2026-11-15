@@ -7486,6 +7486,7 @@ function Start-UsquePool {
       base_port           = $script:UsqueBasePort
       mode                = $laneMode
       preferred_mode      = $laneMode
+      target_count        = $Count
       rotate_minutes      = $script:UsqueRotateMinutes
       last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
@@ -7566,6 +7567,7 @@ function Start-UsquePool {
       base_port           = $script:UsqueBasePort
       mode                = $laneMode
       preferred_mode      = $laneMode
+      target_count        = $Count
       rotate_minutes      = $script:UsqueRotateMinutes
       last_rotate         = [DateTimeOffset]::Now.ToUnixTimeSeconds()
       warp_was_running    = Get-UsqueWarpWasRunning -Prior $prior -WarpRunning $warpWasRunning
@@ -7762,6 +7764,213 @@ function Invoke-UsqueExitReplace {
   } finally { if ($lock) { Exit-UsqueLaneLock $lock } }
 }
 
+# Append a brand-new exit at the tail of the fleet on a free loopback port. The
+# pool is a list of quota buckets, not a fixed set of ports: when one bucket is
+# burned the lane needs another bucket, and swapping the identity on an existing
+# port only recycles the same slot. Registration is retried until the new /64
+# differs from every sibling, because a colliding append buys nothing.
+function Add-UsqueExit {
+  param([int]$MaxAttempts = 5, [switch]$NoLock, [hashtable]$Probes = $null, [string]$Reason = 'append')
+  if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+  $lock = $null
+  if (-not $NoLock) {
+    $lock = Enter-UsqueLaneLock -Label 'usque-append'
+    if (-not $lock) { Write-Err 'usque lane: another start/stop is still running; not appending'; return $false }
+  }
+  try {
+    $st = Read-UsqueState
+    if (-not $st -or -not [bool]$st.enabled) { Write-Err 'usque lane is not active; nothing to append to'; return $false }
+    $exits = @($st.exits)
+    if ($exits.Count -eq 0) { Write-Err 'usque lane has no exits recorded'; return $false }
+    if ($exits.Count -ge [int]$script:UsqueMaxExits) {
+      Write-Info ('  append: fleet already at the {0}-exit ceiling' -f $script:UsqueMaxExits)
+      return $false
+    }
+
+    $exePath = Get-UsqueExe
+    if (-not $exePath) { Write-Err '  append: usque binary unavailable'; return $false }
+    $logDir = Join-Path $script:UsqueAccountsDir 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+
+    $usedPorts = @($exits | ForEach-Object { [int]$_.port })
+    $port = Get-UsquePort -Used $usedPorts
+    if ($port -le 0) { Write-Err '  append: no free loopback port left'; return $false }
+
+    # Measure the live /64 of every sibling before spending a registration; a
+    # stale state.ip would let a duplicate through.
+    $others = @()
+    foreach ($e in $exits) {
+      $p = [int]$e.port
+      $probe = if ($Probes -and $Probes.ContainsKey($p)) { $Probes[$p] } else { $null }
+      $ip = if ($probe -and $probe.Ok) { [string]$probe.Ip } else { [string]$e.ip }
+      $subnet = Get-UsqueSubnet64 $ip
+      if ($subnet) { $others += $subnet }
+    }
+    $others = @($others | Select-Object -Unique)
+
+    $mode = if ($st.mode) { [string]$st.mode } else { $script:UsqueExitMode }
+    $maxIndex = 0
+    foreach ($e in $exits) { try { if ([int]$e.index -gt $maxIndex) { $maxIndex = [int]$e.index } } catch {} }
+    $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+    $best = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+      $cfgName = 'exit-append-{0}-{1}.json' -f $stamp, $attempt
+      $cfgPath = Join-Path $script:UsqueAccountsDir $cfgName
+      if (Test-Path -LiteralPath $cfgPath) {
+        $cfgPath = Join-Path $script:UsqueAccountsDir ('exit-append-{0}-{1}-{2}.json' -f $stamp, $attempt, [Guid]::NewGuid().ToString('N').Substring(0, 6))
+      }
+      $source = 'register'
+      $cfg = $null
+      if ($attempt -eq 1) {
+        $cfg = Move-UsqueStandbyInto -Destination $cfgPath
+        if ($cfg) { $source = 'standby'; Write-Info '  append: using a pre-registered standby identity' }
+      }
+      if (-not $cfg) {
+        Write-Info ('  append attempt {0}/{1}: registering a fresh WARP identity on port {2}' -f $attempt, $MaxAttempts, $port)
+        $cfg = Register-UsqueExit -Exe $exePath -ConfigPath $cfgPath -AccountsDir $script:UsqueAccountsDir -Label ("append-{0}" -f $attempt)
+      }
+      if (-not $cfg) { Write-Warn '  append: registration failed; retrying'; continue }
+
+      $r = Start-UsqueExitVerified -Exe $exePath -ConfigPath $cfg -Port $port -LogDir $logDir -Mode $mode -AllowFallback
+      if (-not $r) {
+        Write-Warn ('  append: no WARP traffic on port {0}; retrying' -f $port)
+        continue
+      }
+      if ($others -notcontains [string]$r.Subnet) {
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $r.Subnet; Mode = $r.Mode; Unique = $true; Source = $source }
+        break
+      }
+      if ($attempt -ge $MaxAttempts) {
+        # A live exit on a shared /64 still adds gateway concurrency even if it
+        # does not add a fresh bucket; keep it rather than leave a dead port.
+        $best = [pscustomobject]@{ Pid = $r.Pid; Config = $cfg; Ip = $r.Ip; Subnet = $r.Subnet; Mode = $r.Mode; Unique = $false; Source = $source }
+        break
+      }
+      Write-Warn ('  append: new /64 {0} collides with a sibling; retrying' -f $r.Subnet)
+      Stop-Process -Id $r.Pid -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not $best) {
+      Write-Err '  append: could not register a working exit; leaving the fleet as-is'
+      return $false
+    }
+
+    $maxIndex++
+    $exitObj = [pscustomobject]@{
+      index      = $maxIndex
+      port       = $port
+      pid        = $best.Pid
+      config     = $best.Config
+      ip         = $best.Ip
+      healthy    = $true
+      mode       = $best.Mode
+      created_at = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    }
+    $exitObj | Add-Member -NotePropertyName subnet -NotePropertyValue $best.Subnet -Force
+    $exitObj | Add-Member -NotePropertyName source -NotePropertyValue $best.Source -Force
+
+    $st.exits = @($exits) + @($exitObj)
+    $st | Add-Member -NotePropertyName count -NotePropertyValue @($st.exits).Count -Force
+    Write-UsqueState -State $st
+    Add-UsqueBlockChange -Port $port -OldIp '' -NewIp ([string]$best.Ip) -Source $best.Source -Reason $Reason | Out-Null
+    Add-UsqueAttemptRecord -Op 'append' -Label ("append-{0}" -f $maxIndex) -Ok ([bool]$best.Unique) -Mode ([string]$best.Mode) -ErrorText $(if ($best.Unique) { '' } else { 'shared /64' }) | Out-Null
+
+    # The gateway reads its proxy list only at startup, so the new port becomes
+    # usable after a restart. One restart per appended exit, never per probe.
+    $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
+    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines)) {
+      Write-Warn '  append: could not write the gateway proxy list; the exit stays idle until the next pass'
+    } else {
+      Stop-Gateway | Out-Null
+      if (Start-Gateway) { Write-Ok '  append: gateway restarted on the expanded proxy list' }
+      else { Write-Warn '  append: gateway did not restart; the new exit is not in rotation yet' }
+    }
+
+    if ($best.Unique) {
+      Write-Ok ('appended exit {0} on port {1}: {2} (distinct /64, fleet now {3})' -f $maxIndex, $port, $best.Ip, @($st.exits).Count)
+    } else {
+      Write-Warn ('appended exit {0} on port {1}: {2} - /64 still shared after {3} attempt(s)' -f $maxIndex, $port, $best.Ip, $MaxAttempts)
+    }
+    return [bool]$best.Unique
+  } finally { if ($lock) { Exit-UsqueLaneLock $lock } }
+}
+
+# Distinct egress /64s in a fleet. Two exits behind one block share a quota
+# bucket, so the live process count is the wrong measure of lane width.
+function Get-UsqueDistinctSubnets {
+  param($Exits)
+  $out = @()
+  foreach ($e in @($Exits)) {
+    if (-not $e) { continue }
+    $subnet = Get-UsqueSubnet64 ([string]$e.ip)
+    if ($subnet -and $out -notcontains $subnet) { $out += $subnet }
+  }
+  return $out
+}
+
+# Restore the fleet to its target size. The measure is DISTINCT /64s, not live
+# processes: two exits behind one block share a quota bucket, so a duplicate is
+# worth nothing. Append first, then retire the duplicate, so the fleet never
+# dips below target while the replacement is being registered.
+function Invoke-UsqueAppendRefill {
+  param([int]$Target = -1, [int]$MaxAdds = 1, [switch]$NoLock, [hashtable]$Probes = $null)
+  $st = Read-UsqueState
+  if (-not $st -or -not [bool]$st.enabled) { return 0 }
+  if ($Target -lt 0) {
+    $Target = [int]$script:UsqueDefaultExits
+    if ($null -ne $st.target_count) { try { $Target = [int]$st.target_count } catch {} }
+  }
+  if ($Target -le 0) { return 0 }
+  if ($Target -gt [int]$script:UsqueMaxExits) { $Target = [int]$script:UsqueMaxExits }
+  $healthy = @($st.exits | Where-Object { $_ -and $_.healthy -ne $false })
+  $subnets = @(Get-UsqueDistinctSubnets -Exits $healthy)
+  $short = $Target - $subnets.Count
+  if ($short -le 0) { return 0 }
+  if ($MaxAdds -lt 1) { $MaxAdds = 1 }
+  if ($short -gt $MaxAdds) { $short = $MaxAdds }
+  Write-Info ('  append: fleet has {0} distinct /64 of {1} wanted; adding {2}' -f $subnets.Count, $Target, $short)
+  $added = 0
+  for ($i = 0; $i -lt $short; $i++) {
+    if (-not (Add-UsqueExit -NoLock:$NoLock -Probes $Probes -Reason 'refill')) { break }
+    $added++
+  }
+  if ($added -gt 0) { Remove-UsqueDuplicateExits -NoLock:$NoLock | Out-Null }
+  return $added
+}
+
+# A duplicate /64 is dead weight in the gateway list: it burns a slot, adds a
+# SOCKS hop, and shares the bucket it was supposed to widen. Keep the lowest
+# port per subnet (deterministic, matches gateway list order) and retire the
+# rest once a distinct replacement is up.
+function Remove-UsqueDuplicateExits {
+  param([switch]$NoLock)
+  $st = Read-UsqueState
+  if (-not $st -or -not [bool]$st.enabled) { return 0 }
+  $exits = @($st.exits | Where-Object { $_ })
+  if ($exits.Count -lt 2) { return 0 }
+  $seen = @{}
+  $drop = @()
+  foreach ($e in ($exits | Sort-Object @{ Expression = { Get-UsqueExitRefreshAt -Exit $_ } }, @{ Expression = { [int]$_.port } })) {
+    $subnet = Get-UsqueSubnet64 ([string]$e.ip)
+    if (-not $subnet) { continue }
+    if ($seen.ContainsKey($subnet)) { $drop += $e } else { $seen[$subnet] = [int]$e.port }
+  }
+  if ($drop.Count -eq 0) { return 0 }
+  $dropPorts = @($drop | ForEach-Object { [int]$_.port })
+  $keepPids = @($exits | Where-Object { $dropPorts -notcontains [int]$_.port } | ForEach-Object { [int]$_.pid })
+  Stop-UsqueProcesses -Exits $drop -Keep $keepPids | Out-Null
+  $st.exits = @($exits | Where-Object { $dropPorts -notcontains [int]$_.port })
+  $st | Add-Member -NotePropertyName count -NotePropertyValue @($st.exits).Count -Force
+  Write-UsqueState -State $st
+  $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
+  if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
+    Stop-Gateway | Out-Null
+    if (Start-Gateway) { Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count) }
+    else { Write-Warn '  append: gateway did not restart after retiring duplicates' }
+  }
+  return $drop.Count
+}
+
 # Keep the running lane honest without rebuilding it: bring back dead exits on
 # their existing configs first, replace only what cannot be revived, then spend
 # at most one rotation on the oldest identity. One lane lock for the whole pass.
@@ -7951,6 +8160,16 @@ function Invoke-UsqueMaintain {
           }
           if (-not $rotated) { Write-Warn '  pressure rotation did not produce a fresh /64; waiting for the next window' }
         }
+      }
+    }
+
+    # Append refill: a rotation only recycles a slot; the fleet is short whenever
+    # a build dropped a block or an append target was never reached. Add one
+    # working exit at the tail per pass so the pool converges on its target
+    # instead of silently running below it.
+    if (-not $NoRotate -and $st -and [bool]$st.enabled) {
+      try { Invoke-UsqueAppendRefill -NoLock | Out-Null } catch {
+        Write-Warn ('  append: refill failed: ' + $_.Exception.Message)
       }
     }
 
@@ -8331,6 +8550,9 @@ function Show-UsqueStatus {
   Write-Host ("  usque lane : {0} ({1})" -f $(if ([bool]$state.enabled) { 'ACTIVE' } else { 'stopped' }), $laneMode)
   if ($state.PSObject.Properties['preferred_mode'] -and [string]$state.preferred_mode -and [string]$state.preferred_mode -ne [string]$laneMode) {
     Write-Host ("  preferred  : {0}" -f [string]$state.preferred_mode)
+  }
+  if ($state.PSObject.Properties['target_count'] -and [int]$state.target_count -gt 0) {
+    Write-Host ("  target     : {0} distinct /64" -f [int]$state.target_count)
   }
   $sum = Get-UsqueTransportSummary -State $state
   if ($sum) {
@@ -8887,6 +9109,29 @@ switch ($cmd) {
     $p = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
     if (Invoke-UsqueExitReplace -Port $p) { exit 0 } else { exit 1 }
   }
+  'usque-append' {
+    # Add a new exit at the tail of the fleet on a free port with a fresh /64,
+    # then reload the gateway. This is how the pool grows back after a block is
+    # burned instead of only recycling an existing slot.
+    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 1 }
+    if ($n -lt 1) { $n = 1 }
+    $added = 0
+    for ($i = 0; $i -lt $n; $i++) {
+      if (-not (Add-UsqueExit)) { break }
+      $added++
+    }
+    if ($added -gt 0) { Write-Ok ("usque append: added {0} exit(s)" -f $added); exit 0 }
+    Write-Err 'usque append: no exit was added'
+    exit 1
+  }
+  'usque-append' {
+    # Add a working exit at the tail of the fleet on a free port, keeping the
+    # fleet at its target distinct-/64 count. One append per call.
+    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { -1 }
+    $adds = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 1 }
+    $added = Invoke-UsqueAppendRefill -Target $n -MaxAdds $adds
+    if ($added -gt 0) { exit 0 } else { exit 1 }
+  }
   'usque-maintain' {
     # Reconcile dead exits, then rotate at most one /64 per pass. Safe to run
     # while the lane is live: no gateway restart, no fleet sweep.
@@ -8931,7 +9176,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

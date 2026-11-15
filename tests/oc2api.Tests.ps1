@@ -4084,4 +4084,54 @@ Describe 'Usque IPv6 egress probe (v1.12.2)' {
   }
 }
 
+Describe 'Usque append-at-tail refill (v1.12.3)' {
+  It 'appends a new exit instead of only recycling a port' {
+    $ocAdd = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
+    $ocAdd | Should Match 'function Add-UsqueExit'
+    $ocAdd | Should Match 'Get-UsquePort -Used \$usedPorts'
+    $ocAdd | Should Match 'Start-UsqueExitVerified'
+    $ocAdd | Should Match '\$st\.exits = @\(\$exits\) \+ @\(\$exitObj\)'
+  }
+  It 'refuses to append past the fleet ceiling' {
+    $ocAdd = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
+    $ocAdd | Should Match 'UsqueMaxExits'
+    $ocAdd | Should Match 'fleet already at the'
+  }
+  It 'retries until the appended /64 differs from every sibling' {
+    $ocAdd = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
+    $ocAdd | Should Match '\$others -notcontains \[string\]\$r\.Subnet'
+    $ocAdd | Should Match 'collides with a sibling; retrying'
+  }
+  It 'reloads the gateway so the appended port is actually used' {
+    $ocAdd = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
+    $ocAdd | Should Match 'Set-GatewayUsqueProxies'
+    $ocAdd | Should Match 'Stop-Gateway'
+    $ocAdd | Should Match 'Start-Gateway'
+  }
+  It 'measures the shortfall in distinct /64s, not live processes' {
+    $ocRefill = Get-Content -LiteralPath (Get-Command Invoke-UsqueAppendRefill).ScriptBlock.File -Raw
+    $ocRefill | Should Match 'Get-UsqueDistinctSubnets'
+    $ocRefill | Should Match '\$short = \$Target - \$subnets\.Count'
+    $ocDistinct = Get-Content -LiteralPath (Get-Command Get-UsqueDistinctSubnets).ScriptBlock.File -Raw
+    $ocDistinct | Should Match 'Get-UsqueSubnet64'
+    $ocDistinct | Should Match '\$out -notcontains \$subnet'
+  }
+  It 'retires a duplicate /64 only after a distinct replacement is up' {
+    $ocRefill = Get-Content -LiteralPath (Get-Command Invoke-UsqueAppendRefill).ScriptBlock.File -Raw
+    $ocRefill | Should Match 'if \(\$added -gt 0\) \{ Remove-UsqueDuplicateExits'
+    $ocDup = Get-Content -LiteralPath (Get-Command Remove-UsqueDuplicateExits).ScriptBlock.File -Raw
+    $ocDup | Should Match 'Get-UsqueExitRefreshAt -Exit \$_'
+    $ocDup | Should Match 'Stop-UsqueProcesses'
+  }
+  It 'runs the refill from maintenance and exposes usque-append' {
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match 'Invoke-UsqueAppendRefill -NoLock'
+    $ocMaint | Should Match 'append: refill failed'
+  }
+  It 'records the target count when the lane is built' {
+    $ocPool = Get-Content -LiteralPath (Get-Command Start-UsquePool).ScriptBlock.File -Raw
+    $ocPool | Should Match 'target_count\s+= \$Count'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
