@@ -1,3 +1,13 @@
+## v1.12.8 - 2026-11-15
+
+- `tools/usque-capacity.ps1` now traces egress over the IPv6 literal
+  (`https://[2606:4700:4700::1111]/cdn-cgi/trace`) first and falls back to the
+  A-record URL only when that fails. The A-record trace resolves to the shared
+  WARP IPv4 NAT, so every exit used to report the same `104.28.x.x` address and
+  the per-port listing could not tell the exits apart; the IPv6 literal shows
+  the per-device `/64`. Verified live: 12/12 exits report 12 distinct `/64`
+  blocks.
+
 ## v1.12.7 - 2026-11-15
 
 - The model router now trusts the upstream `Retry-After` on a 429 instead of

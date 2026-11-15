@@ -43,7 +43,13 @@ function Get-ExitIp {
     $env:NO_PROXY = ''
     $env:HTTP_PROXY = ''
     $env:HTTPS_PROXY = ''
-    $trace = (& curl.exe -s --max-time 15 --socks5-hostname ('127.0.0.1:' + $Port) 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null | Out-String)
+    # The A-record trace resolves to the shared WARP IPv4 NAT, identical for
+    # every exit. The IPv6 literal traces per-device /64 egress, so probe it
+    # first and fall back to the A-record only when it fails.
+    $trace = (& curl.exe -s --max-time 15 --socks5-hostname ('127.0.0.1:' + $Port) 'https://[2606:4700:4700::1111]/cdn-cgi/trace' 2>$null | Out-String)
+    if ($trace -notmatch '(?m)^ip=') {
+      $trace = (& curl.exe -s --max-time 15 --socks5-hostname ('127.0.0.1:' + $Port) 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null | Out-String)
+    }
   } finally {
     if ($null -eq $oldNo) { Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue } else { $env:NO_PROXY = $oldNo }
     if ($null -eq $oldHttp) { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $oldHttp }
