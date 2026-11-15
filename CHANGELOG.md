@@ -1,3 +1,32 @@
+## v1.12.6 - 2026-11-15
+
+- Added a free-model router in front of the gateway: `tools/model-router.mjs`,
+  started by `tools\model-router.ps1` (or `oc-router.cmd`), listening on
+  `http://127.0.0.1:8083/v1`. The upstream free tier throttles per model family,
+  not per egress block — a blocked model answers 429 on all twelve exits at once
+  (`"attempts":12`, twelve identical `anon:429` legs), while other free models on
+  the same lane answer normally. Rotating exits therefore cannot recover a
+  request; switching models can.
+- Routing: ask for any model, including a blocked one, and the router re-sends the
+  same body with the next free model in preference order. A model that answers
+  429/403 is quarantined with exponential cooldown (300 s doubling to a 3600 s
+  cap), a network failure gets 45 s, and request-level 400/404/413/422 errors are
+  passed through untouched instead of being retried. Success sets
+  `x-router-model`, `x-router-tries`, and `x-router-requested`. Quarantine
+  persists to `%LOCALAPPDATA%\oc-unlimited\router\router-state.json`, so a restart
+  keeps what live traffic already taught it.
+- Streaming is relayed chunk by chunk with `text/event-stream` intact, non-chat
+  routes pass through byte for byte, and `GET /_router` reports each model's state
+  (`open`/`cooling` with seconds left) so an operator can see which free models are
+  usable right now without spending quota.
+- `tools/router-selftest.mjs` proves it against a stub upstream (no quota spent):
+  24 checks covering quarantine, fail-open-once when every model is blocked,
+  request-error passthrough, streaming, passthrough routes, and state persistence.
+- Measured on the live lane at the time of writing: 6 of 12 free models open
+  (`beam-free` took 30/30 sequential requests with no 429 at all), 6 in quota
+  cooldown. With the router, a request for `deepseek-v4.1-flash-free` was served by
+  `nemotron-3.5-lightning-free` on try 2, streaming included.
+
 ## v1.12.5 - 2026-11-15
 
 - Killing a process that a higher integrity level spawned now works. `Stop-Process`

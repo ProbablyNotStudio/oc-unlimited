@@ -436,6 +436,40 @@ The gateway rotates internally and doesn't depend on the system client's state,
 so it is the lower-maintenance default. The system path is the one to reach for
 if you ever want to drop the gateway entirely.
 
+### When a free model answers 429 (model router)
+
+The upstream free tier throttles **per model family, not per egress block**. A
+blocked model answers 429 on every exit at once (`"attempts":12`, twelve
+identical `anon:429` legs in `oc2api.log`), while other free models on the same
+lane keep answering. More exits cannot fix that; a different model can.
+
+`oc-router.cmd start` runs `tools/model-router.mjs` on
+`http://127.0.0.1:8083/v1`. Point clients there instead of `:8080`:
+
+```
+opencode-unlimited  baseURL http://127.0.0.1:8080/v1   (direct, may 429)
+                    baseURL http://127.0.0.1:8083/v1   (router, routes around 429)
+```
+
+Ask for any model — a blocked one included — and the router re-sends the same
+body with the next free model in preference order:
+
+```
+oc-router.cmd status      # which models are open right now, and for how long
+oc-router.cmd probe       # one-shot health table (spends a little quota)
+oc-router.cmd stop        # stop it
+```
+
+`x-router-model` names the model that answered, `x-router-tries` how many
+attempts it took, `x-router-requested` what you asked for. `GET /_router` is the
+same table as JSON. A model that 429s is quarantined for 300 s doubling to a
+1-hour cap; a request-level 400/404/413/422 is passed straight through and never
+retried; streaming is relayed chunk by chunk.
+
+The chain is `OC_ROUTER_CHAIN` (comma separated) if you want a different order.
+`node tools/router-selftest.mjs` proves the routing against a stub upstream and
+spends no quota.
+
 ### Reasoning effort
 
 `reasoning_effort` is a **per-request** field on `/v1/chat/completions`, so you
