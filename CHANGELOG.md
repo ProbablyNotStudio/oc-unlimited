@@ -1,3 +1,18 @@
+## v1.12.0 - 2026-11-15
+
+- Elevated windows no longer run a private `--standalone` server, so they stay
+  live: the phone bridge can only reach the shared service, which is why an
+  admin window only showed a phone prompt after reopening the session. Admin
+  windows now attach with `--server http://127.0.0.1:<port>` to a High companion
+  service (`Get-HighLane`, password in `%LOCALAPPDATA%\oc-unlimited\high-service.json`,
+  started on first elevated launch) and stay genuinely elevated, because the
+  server that runs tools runs inside the High lane.
+- `Open-OpenCode` registers each elevated session in
+  `%LOCALAPPDATA%\oc-unlimited\high-sessions.json`, and the launch wrappers
+  export `OPENCODE_PASSWORD` from the lane config, so an elevated TUI attaches
+  without a prompt.
+- The High lane is additive: the Medium background service on 28894 is
+  untouched, so normal windows and their tools keep their current level.
 ## v1.11.23 - 2026-11-15
 
 - Usque builds now admit only distinct egress /64s: a candidate exit whose /64

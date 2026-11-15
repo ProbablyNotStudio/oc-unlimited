@@ -2495,7 +2495,9 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
     $argLiterals = @($Arguments | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
-    $psCommand = [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+    $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+    $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+    $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
     $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
@@ -2669,15 +2671,82 @@ function Invoke-OpenCodeCard {
   [void](Open-OpenCode $dir $a -Elevated:$Elevated)
 }
 
+function Get-HighLane {
+  # Elevated windows attach to a High companion server so the phone bridge can
+  # post into them live. --standalone would give them a private, unreachable
+  # server instead (the old behavior that made high windows go stale).
+  $dir = Join-Path $env:LOCALAPPDATA 'oc-unlimited'
+  $cfgPath = Join-Path $dir 'high-service.json'
+  $cfg = $null
+  try { if (Test-Path $cfgPath) { $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json } } catch {}
+  if (-not $cfg -or -not $cfg.port -or -not $cfg.password) {
+    try { [void][IO.Directory]::CreateDirectory($dir) } catch {}
+    $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.ToCharArray()
+    $pw = -join (1..40 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
+    $cfg = [pscustomobject]@{ port = 28895; password = $pw }
+    try { [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) } catch {}
+  }
+  $port = [int]$cfg.port
+  $alive = $false
+  try { $alive = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) } catch {}
+  if (-not $alive -and (Test-Elevated)) {
+    $old = $env:OPENCODE_PASSWORD
+    $env:OPENCODE_PASSWORD = [string]$cfg.password
+    try {
+      Start-Process -FilePath $script:Exe -ArgumentList 'serve', '--port', ([string]$port) -WindowStyle Hidden -WorkingDirectory $script:Root | Out-Null
+      for ($i = 0; $i -lt 40 -and -not $alive; $i++) {
+        Start-Sleep -Milliseconds 250
+        try { $alive = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) } catch {}
+      }
+    } finally {
+      $env:OPENCODE_PASSWORD = $old
+    }
+    if ($alive) { Log "high lane service listening on 127.0.0.1:$port" }
+    else { Log "high lane service did not start on 127.0.0.1:$port" }
+  }
+  return $cfg
+}
+
+function Register-HighSession([string]$SessionId, [int]$Port) {
+  if (-not $SessionId) { return }
+  $dir = Join-Path $env:LOCALAPPDATA 'oc-unlimited'
+  $path = Join-Path $dir 'high-sessions.json'
+  $map = @{}
+  try {
+    if (Test-Path $path) {
+      $raw = Get-Content $path -Raw | ConvertFrom-Json
+      foreach ($p in $raw.PSObject.Properties) { $map[$p.Name] = $p.Value }
+    }
+  } catch {}
+  $map[$SessionId] = [pscustomobject]@{ port = $Port; at = (Get-Date).ToUniversalTime().ToString('o') }
+  $cutoff = (Get-Date).ToUniversalTime().AddDays(-7)
+  foreach ($k in @($map.Keys)) {
+    $at = $null
+    try { $at = [datetime]::Parse([string]$map[$k].at).ToUniversalTime() } catch {}
+    if (-not $at -or $at -lt $cutoff) { $map.Remove($k) }
+  }
+  try {
+    [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText($path, ($map | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))
+  } catch {}
+}
+
 function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
   if (-not (Test-Path $script:Exe)) { Log "opencode.exe not found: $($script:Exe)"; return $false }
   if (-not (Test-Path $Dir)) { $Dir = $script:Root }
   if ($Elevated) {
-    # A High TUI still talks to the shared background service, and that service
-    # is what runs tools. If it is Medium the agent stays Medium even in an
-    # admin terminal. --standalone gives this elevated TUI its own private
-    # server inside the High process, so tool execution is really elevated.
-    $elevArgs = @('--standalone') + @($Arguments)
+    # A High TUI still talks to a shared server, and that server is what runs
+    # tools. Attaching the elevated TUI to the High companion service keeps
+    # tool execution elevated AND keeps the window live: the phone bridge posts
+    # into that same server, so new turns appear without reopening the session.
+    # --standalone would hide the session behind a private, unreachable server.
+    $lane = Get-HighLane
+    $elevArgs = @('--server', ('http://127.0.0.1:' + [int]$lane.port)) + @($Arguments)
+    $sidArg = ''
+    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
+      if ($Arguments[$i] -eq '-s') { $sidArg = [string]$Arguments[$i + 1] }
+    }
+    Register-HighSession $sidArg ([int]$lane.port)
     if (Test-Elevated) {
       # Panel is High: a Highest one-shot task gives the terminal an admin token
       # with no UAC prompt.
@@ -2716,7 +2785,9 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
     $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
     $argLiterals = @($Arguments | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
-    $psCommand = [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+    $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+    $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+    $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
     Start-Process -FilePath $wt -ArgumentList $wtArgs -WorkingDirectory $Dir
