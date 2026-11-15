@@ -4134,4 +4134,18 @@ Describe 'Usque append-at-tail refill (v1.12.3)' {
   }
 }
 
+Describe 'Usque unhealthy exit handling (v1.12.4)' {
+  It 'clears the healthy flag when a live exit stops answering' {
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match '\$e\.healthy = \$false'
+    $ocMaint | Should Match '\$refreshed = \$true'
+  }
+  It 'recycles a wedged listener instead of skipping it' {
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match '\$alive = Test-UsqueExitAlive -Exit \$e'
+    $ocMaint | Should Match 'answers nothing; recycling it'
+    $ocMaint | Should Match 'if \(\$alive -and \$e\.healthy -ne \$false\) \{ continue \}'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

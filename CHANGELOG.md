@@ -1,3 +1,19 @@
+## v1.12.4 - 2026-11-15
+
+- A live exit that stops answering no longer keeps `healthy = true` forever.
+  The maintenance probe refresh used to skip any failed probe (`if (-not
+  $probe.Ok) { continue }`), so a wedged listener kept its flag, stayed in the
+  gateway list, and swallowed every request routed to it. A failed probe now
+  clears the flag and persists it.
+- Maintenance recycles a wedged listener instead of skipping it. The revive
+  pass only looked at `Test-UsqueExitAlive` (pid liveness), so a pid that lived
+  while the SOCKS handshake never completed was treated as healthy and skipped.
+  It now falls through to `Restart-UsqueExit` (which kills and respawns when its
+  own probe fails) and logs `port N answers nothing; recycling it`.
+- Both defects were found on the live lane after v1.12.3: port 41104 held pid
+  9948, listened, and answered no `cdn-cgi/trace` at all while the other eleven
+  exits returned distinct /64s.
+
 ## v1.12.3 - 2026-11-15
 
 - The usque lane now refills by appending, not by shrinking. A rotation

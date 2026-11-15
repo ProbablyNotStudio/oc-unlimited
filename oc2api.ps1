@@ -8018,7 +8018,16 @@ function Invoke-UsqueMaintain {
     foreach ($e in $liveExits) {
       try {
         $probe = $probes[[int]$e.port]
-        if (-not $probe -or -not $probe.Ok) { continue }
+        if (-not $probe -or -not $probe.Ok) {
+          # A listener that stops answering is not healthy just because its pid
+          # lives. Leaving the flag true made maintenance skip it forever and the
+          # gateway kept routing to a dead port.
+          if ($e.healthy -ne $false) {
+            $e.healthy = $false
+            $refreshed = $true
+          }
+          continue
+        }
         if ([string]$e.ip -ne [string]$probe.Ip) {
           $changed = Add-UsqueBlockChange -Port ([int]$e.port) -OldIp ([string]$e.ip) -NewIp ([string]$probe.Ip) -Source 'refresh' -Reason 'refresh'
           if ($changed) {
@@ -8036,8 +8045,17 @@ function Invoke-UsqueMaintain {
     $replacedPorts = @()
     foreach ($e in $exits) {
       try {
-        if (Test-UsqueExitAlive -Exit $e) { continue }
-        Write-Warn ("  exit {0}: pid {1} is gone; restarting on port {2}" -f $e.index, $e.pid, $e.port)
+        $alive = Test-UsqueExitAlive -Exit $e
+        # A pid that lives while the probe fails is a wedged listener (usque keeps
+        # the port open but never completes a handshake). Treat it like a dead
+        # exit, otherwise it sits in the gateway list routing every request into
+        # a black hole.
+        if ($alive -and $e.healthy -ne $false) { continue }
+        if ($alive) {
+          Write-Warn ("  exit {0}: port {1} answers nothing; recycling it" -f $e.index, $e.port)
+        } else {
+          Write-Warn ("  exit {0}: pid {1} is gone; restarting on port {2}" -f $e.index, $e.pid, $e.port)
+        }
         $r = Restart-UsqueExit -Exit $e -Exe $exePath -LogDir $logDir
         if ($r) {
           $prevMode = if ($e.mode) { [string]$e.mode } else { '' }
