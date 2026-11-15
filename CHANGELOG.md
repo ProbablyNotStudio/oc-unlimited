@@ -1,3 +1,13 @@
+## v1.12.9 - 2026-11-16
+
+- The route supervisor no longer overrides a user-pinned WARP mode.
+  `Set-WarpMode` reads the current `warp-cli settings` first; when the client
+  reports `(user set) Mode: DnsOverHttps` it refuses every switch (full-tunnel
+  and proxy) and logs `user pinned WARP mode to DNS-only (HTTPS); refusing
+  '<mode>' switch`. The 429 egress-recovery ladder used to persist
+  `Mode: Warp` into the client config, silently discarding a user-set
+  DNS-only (HTTPS) pin mid-test. Recovery resumes when the pin is lifted.
+
 ## v1.12.8 - 2026-11-15
 
 - `tools/usque-capacity.ps1` now traces egress over the IPv6 literal

@@ -478,6 +478,16 @@ function Read-RouteState {
 }
 
 function Set-WarpMode([string]$Mode) {
+  # The user can pin the client to DNS-only (HTTPS) while testing. The readback
+  # is the only pin signal we have (warp-cli records the last setter, and this
+  # supervisor never sets DnsOverHttps itself), so refuse every mode switch
+  # while it is pinned instead of stomping the user's choice back to full
+  # tunnel. Recovery keeps working the moment the pin is lifted.
+  $currentMode = Get-WarpMode
+  if ($currentMode -eq 'DnsOverHttps') {
+    Write-RouteLog ("user pinned WARP mode to DNS-only (HTTPS); refusing '{0}' switch" -f $Mode)
+    return $false
+  }
   # The usque lane leaves CloudflareWARP Stopped. warp-cli cannot reach a
   # stopped daemon, so a stop/reboot after the lane leaves the supervisor's
   # fallback dead unless the service is brought back first.
