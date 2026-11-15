@@ -55,8 +55,18 @@ function Get-ExitIp {
   return ''
 }
 
+# The gateway requires a server key; without it every request is a 401.
+$configPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'config.json'
+$key = ''
+if (Test-Path -LiteralPath $configPath) {
+  try {
+    $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+    if ($cfg.server_keys -and @($cfg.server_keys).Count -gt 0) { $key = [string]@($cfg.server_keys)[0] }
+  } catch {}
+}
+
 function Invoke-CapacitySession {
-  param([string]$Base, [string]$ModelId, [string]$Sid, [int]$Count)
+  param([string]$Base, [string]$ModelId, [string]$Sid, [int]$Count, [string]$Key)
   $uri = $Base + '/v1/chat/completions'
   $payload = @{
     model      = $ModelId
@@ -65,6 +75,7 @@ function Invoke-CapacitySession {
     stream     = $false
   } | ConvertTo-Json -Depth 5 -Compress
   $headers = @{ 'x-session-id' = $Sid }
+  if ($Key) { $headers['Authorization'] = "Bearer $Key" }
   $rows = @()
   for ($i = 1; $i -le $Count; $i++) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -146,7 +157,7 @@ $jobs = @()
 $started = Get-Date
 for ($s = 1; $s -le $Sessions; $s++) {
   $sid = 'cap-' + [guid]::NewGuid().ToString('N')
-  $jobs += Start-Job -ScriptBlock ${function:Invoke-CapacitySession} -ArgumentList $BaseUrl, $Model, $sid, $Requests
+  $jobs += Start-Job -ScriptBlock ${function:Invoke-CapacitySession} -ArgumentList $BaseUrl, $Model, $sid, $Requests, $key
 }
 $null = Wait-Job -Job $jobs -Timeout 900
 $rows = @()
