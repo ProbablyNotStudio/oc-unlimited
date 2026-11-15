@@ -3693,6 +3693,28 @@ function Test-CleanAgentEgress {
     } catch { return $false }
   }
   if ($warp) { return $false }
+  # Usque lane: a live multi-exit pool is the agent egress, not the wgcf tunnel.
+  # The gateway hops exits per request, so a resume is not pinned to the burned
+  # block; a ready gateway plus one healthy exit is proof enough. No freshness
+  # requirement here: the next request may land on a different /64 anyway.
+  $usqueOn = O 'UsqueOn' { Get-UsqueLaneOn }
+  if ($usqueOn) {
+    $healthy = O 'UsqueHealthy' {
+      try {
+        $up = Join-Path $script:Root 'usque-pool.json'
+        if (-not (Test-Path -LiteralPath $up)) { return 0 }
+        $j = Get-Content -LiteralPath $up -Raw | ConvertFrom-Json
+        if (-not $j.enabled) { return 0 }
+        return [int](@($j.exits | Where-Object { $_ -and $_.healthy -eq $true }).Count)
+      } catch { return 0 }
+    }
+    if ([int]$healthy -lt 1) { return $false }
+    if (-not $IgnoreIdle) {
+      $idle = O 'UsqueIdle' { $h = Get-Health; [bool]($h -and $h.ok -eq $true) }
+      if (-not $idle) { return $false }
+    }
+    return $true
+  }
   $active = ''; $method = ''; $updated = [int64]0
   if ($Override -and $Override.ContainsKey('State')) {
     $st = $Override['State']
