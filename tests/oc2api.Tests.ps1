@@ -4148,4 +4148,56 @@ Describe 'Usque unhealthy exit handling (v1.12.4)' {
   }
 }
 
+Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
+  It 'falls back to PROCESS_TERMINATE when Stop-Process is denied' {
+    $oc = Get-Content -LiteralPath (Get-Command Stop-ProcessHard).ScriptBlock.File -Raw
+    $oc | Should Match 'function Stop-ProcessHard'
+    $oc | Should Match 'OpenProcess\(0x0001, false, pid\)'
+    $oc | Should Match 'TerminateProcess\(h, 1\)'
+    $oc | Should Match 'Stop-Process -Id \$ProcessId -Force -ErrorAction Stop'
+  }
+  It 'routes the gateway and stray sweeps through the hard kill' {
+    $oc = Get-Content -LiteralPath (Get-Command Stop-Gateway).ScriptBlock.File -Raw
+    $oc | Should Match 'if \(Stop-ProcessHard -ProcessId \(\[int\]\$t\.Id\)\) \{ continue \}'
+    $ocSweep = Get-Content -LiteralPath (Get-Command Stop-UsqueProcesses).ScriptBlock.File -Raw
+    $ocSweep | Should Match 'Stop-ProcessHard -ProcessId \(\[int\]\$_\.Id\)'
+  }
+  It 'verifies the gateway serves the expanded proxy count before claiming success' {
+    $oc = Get-Content -LiteralPath (Get-Command Restart-GatewayForProxies).ScriptBlock.File -Raw
+    $oc | Should Match 'if \(-not \(Stop-Gateway\)\) \{ return \$false \}'
+    $oc | Should Match 'if \(\$total -ge \$Wanted\) \{ return \$true \}'
+    $oc | Should Match 'a stale process may still hold port 8080'
+  }
+  It 'appends and refreshes proxies only through the verifying restart' {
+    $ocAppend = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
+    $ocAppend | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
+    # The body of Add-UsqueExit must not stop the gateway without verifying it
+    # came back: ScriptBlock.File is the whole file, so scope the check to the
+    # function text instead of grepping the source globally.
+    $body = [regex]::Match($ocAppend, '(?s)function Add-UsqueExit \{.*?\n\}').Value
+    $body.Length | Should BeGreaterThan 200
+    $body | Should Not Match 'Stop-Gateway \| Out-Null'
+  }
+  It 'retires duplicates and stops the lane through the verifying restart' {
+    $ocDedupe = Get-Content -LiteralPath (Get-Command Remove-UsqueDuplicateExits).ScriptBlock.File -Raw
+    $dedupeBody = [regex]::Match($ocDedupe, '(?s)function Remove-UsqueDuplicateExits \{.*?\n\}').Value
+    $dedupeBody.Length | Should BeGreaterThan 200
+    $dedupeBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
+    $ocStop = Get-Content -LiteralPath (Get-Command Stop-UsquePool).ScriptBlock.File -Raw
+    $stopBody = [regex]::Match($ocStop, '(?s)function Stop-UsquePool \{.*?\n\}').Value
+    $stopBody.Length | Should BeGreaterThan 200
+    $stopBody | Should Match 'Restart-GatewayForProxies -Wanted \$wanted'
+    $stopBody | Should Match 'gateway did not come back on the restored proxy list'
+  }
+  It 'builds the pool through the verifying restart' {
+    $ocPool = Get-Content -LiteralPath (Get-Command Start-UsquePool).ScriptBlock.File -Raw
+    $poolBody = [regex]::Match($ocPool, '(?s)function Start-UsquePool \{.*?\n\}').Value
+    $poolBody.Length | Should BeGreaterThan 200
+    $poolBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$proxyLines\)\.Count'
+    $poolBody | Should Match "gateway did not adopt the usque proxies"
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

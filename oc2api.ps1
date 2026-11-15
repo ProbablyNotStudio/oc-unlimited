@@ -164,6 +164,58 @@ function Start-Gateway {
   return $false
 }
 
+# Stop-Process opens the target with a wide access mask and fails with
+# ACCESS_DENIED when the process was spawned from an elevated shell, even though
+# the caller may terminate it. A wedged listener or gateway could then never be
+# replaced, and every later restart reported a false success. Fall back to the
+# minimal PROCESS_TERMINATE handle, which is enough to kill a same-user process
+# across integrity levels.
+$script:HardKillReady = $false
+function Stop-ProcessHard {
+  param([int]$ProcessId)
+  if ($ProcessId -le 0) { return $false }
+  if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { return $true }
+  try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop; return $true } catch {}
+  if (-not $script:HardKillReady) {
+    $src = @'
+using System;
+using System.Runtime.InteropServices;
+public static class OCHardKill {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool TerminateProcess(IntPtr handle, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr handle);
+  public static bool Kill(int pid) {
+    IntPtr h = OpenProcess(0x0001, false, pid);
+    if (h == IntPtr.Zero) { return false; }
+    bool ok = TerminateProcess(h, 1);
+    CloseHandle(h);
+    return ok;
+  }
+}
+'@
+    try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch {}
+    $script:HardKillReady = $true
+  }
+  try { if ([OCHardKill]::Kill($ProcessId)) { return $true } } catch {}
+  return $false
+}
+
+# The gateway loads its proxy list once at startup, so a caller that just grew
+# the list must confirm the running process actually serves the new count. A
+# restart that silently kept the old process looks identical otherwise.
+function Get-GatewayProxyTotal {
+  $h = Get-Health
+  if (-not $h) { return -1 }
+  try {
+    $j = $h | ConvertFrom-Json
+    if ($j.proxies) { return [int]$j.proxies.total }
+  } catch {}
+  return -1
+}
+
 function Stop-Gateway {
   # Only touch processes running this tool's binary - other installs are not ours.
   $targets = @(Get-Process opencode2api -ErrorAction SilentlyContinue | Where-Object {
@@ -176,13 +228,10 @@ function Stop-Gateway {
   }
   $denied = @()
   foreach ($t in $targets) {
-    try { Stop-Process -Id $t.Id -Force -ErrorAction Stop }
-    catch {
-      # Usually ACCESS_DENIED: a medium-integrity panel cannot kill a gateway
-      # an elevated run spawned. Record it instead of swallowing the failure.
-      $denied += $t.Id
-      Write-Err ("could not stop PID {0}: {1}" -f $t.Id, $_.Exception.Message)
-    }
+    if (Stop-ProcessHard -ProcessId ([int]$t.Id)) { continue }
+    # A wedged process that refuses PROCESS_TERMINATE is not ours to kill.
+    $denied += $t.Id
+    Write-Err ("could not stop PID {0}: access denied" -f $t.Id)
   }
   # Stop-Process returns before the kernel reaps the process. Wait so a caller
   # that starts a replacement knows the port and pid file are really free.
@@ -208,6 +257,25 @@ function Stop-Gateway {
   Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
   Write-Ok ("stopped (PID {0})" -f (($targets | ForEach-Object { $_.Id }) -join ', '))
   return $true
+}
+
+# Restart the gateway and prove it now serves $Wanted proxies. Returns $true only
+# when /healthz reports that count; a stop that silently failed would otherwise
+# leave the old process routing to the old list while the caller reports success.
+function Restart-GatewayForProxies {
+  param([int]$Wanted)
+  if (-not (Stop-Gateway)) { return $false }
+  if (-not (Start-Gateway)) { return $false }
+  if ($Wanted -le 0) { return $true }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt 45) {
+    $total = Get-GatewayProxyTotal
+    if ($total -ge $Wanted) { return $true }
+    Start-Sleep -Milliseconds 500
+  }
+  $seen = Get-GatewayProxyTotal
+  Write-Warn ("  gateway serves {0} proxy line(s), expected {1}; a stale process may still hold port 8080" -f $seen, $Wanted)
+  return $false
 }
 
 function Show-Status {
@@ -7342,7 +7410,7 @@ function Stop-UsqueProcesses {
     if ([int]::TryParse([string]$e.pid, [ref]$procId) -and $procId -gt 0) {
       if ($Keep -contains $procId) { continue }
       $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-      if ($p -and $p.ProcessName -eq 'usque') { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+      if ($p -and $p.ProcessName -eq 'usque') { Stop-ProcessHard -ProcessId $procId | Out-Null }
     }
   }
   # Sweep strays from this install, never another copy of usque. -Keep guards the
@@ -7352,7 +7420,7 @@ function Stop-UsqueProcesses {
     try {
       $_.Path -and $_.Path.StartsWith($ExeRoot, [StringComparison]::OrdinalIgnoreCase) -and ($Keep -notcontains $_.Id)
     } catch { $false }
-  } | Stop-Process -Force -ErrorAction SilentlyContinue
+  } | ForEach-Object { Stop-ProcessHard -ProcessId ([int]$_.Id) | Out-Null }
 }
 
 # Snapshot + replace the gateway proxy list. The caller stores the snapshot in
@@ -7588,8 +7656,7 @@ function Start-UsquePool {
     if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $proxyLines)) { throw 'could not write gateway proxies' }
 
     Write-Info 'restarting gateway on the usque proxies...'
-    Stop-Gateway | Out-Null
-    if (-not (Start-Gateway)) { throw 'gateway did not become ready on the usque proxies' }
+    if (-not (Restart-GatewayForProxies -Wanted @($proxyLines).Count)) { throw 'gateway did not adopt the usque proxies' }
     # Start-Gateway repairs a lane whose exits are gone. If that repair fired, the
     # marker is disabled and the gateway is serving the old proxies - never call
     # that a working lane.
@@ -7881,9 +7948,8 @@ function Add-UsqueExit {
     if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines)) {
       Write-Warn '  append: could not write the gateway proxy list; the exit stays idle until the next pass'
     } else {
-      Stop-Gateway | Out-Null
-      if (Start-Gateway) { Write-Ok '  append: gateway restarted on the expanded proxy list' }
-      else { Write-Warn '  append: gateway did not restart; the new exit is not in rotation yet' }
+      if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok '  append: gateway restarted on the expanded proxy list' }
+      else { Write-Warn '  append: gateway did not adopt the expanded proxy list; the new exit is not in rotation yet' }
     }
 
     if ($best.Unique) {
@@ -7964,9 +8030,8 @@ function Remove-UsqueDuplicateExits {
   Write-UsqueState -State $st
   $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
   if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-    Stop-Gateway | Out-Null
-    if (Start-Gateway) { Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count) }
-    else { Write-Warn '  append: gateway did not restart after retiring duplicates' }
+    if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count) }
+    else { Write-Warn '  append: gateway did not adopt the proxy list after retiring duplicates' }
   }
   return $drop.Count
 }
@@ -8207,8 +8272,8 @@ function Invoke-UsqueMaintain {
         Write-Info ('  gateway proxy list is missing {0} healthy exit(s); refreshing' -f $missing.Count)
         $lines = ConvertTo-UsqueProxyLines -Exits @($st2.exits | Where-Object { $wantPorts -contains [int]$_.port })
         if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-          Stop-Gateway | Out-Null
-          if (Start-Gateway) { Write-Ok 'gateway ready on the refreshed proxy list' } else { Write-Warn 'gateway did not restart on the refreshed proxy list' }
+          if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok 'gateway ready on the refreshed proxy list' }
+          else { Write-Warn 'gateway did not adopt the refreshed proxy list' }
         }
       }
     }
@@ -8334,8 +8399,13 @@ function Stop-UsquePool {
   }
 
   if ($gatewayWasRunning -or (Get-GatewayPid)) {
-    Stop-Gateway | Out-Null
-    [void](Start-Gateway)
+    # The gateway reads its proxy list only at startup, so a restored config
+    # needs a real restart; poll until it serves the restored count.
+    $wanted = 0
+    if ($state.prev -and $null -ne $state.prev.proxies) { $wanted = @($state.prev.proxies).Count }
+    if (-not (Restart-GatewayForProxies -Wanted $wanted)) {
+      Write-Warn 'usque stop: gateway did not come back on the restored proxy list'
+    }
   }
 
   if ($warpWasRunning) {

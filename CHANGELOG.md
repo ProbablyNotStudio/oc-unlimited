@@ -1,3 +1,30 @@
+## v1.12.5 - 2026-11-15
+
+- Killing a process that a higher integrity level spawned now works. `Stop-Process`
+  opens its target with a wide access mask and is refused with ACCESS_DENIED even
+  when the caller is allowed to terminate it, so a wedged `usque` listener or a
+  gateway started from an elevated shell survived every restart, kept owning its
+  port, and made each later restart report a false success. `Stop-ProcessHard`
+  tries `Stop-Process` first, then falls back to `OpenProcess(PROCESS_TERMINATE)`
+  plus `TerminateProcess`, which is enough for a same-user process across
+  integrity levels. `Stop-Gateway`, `Stop-UsqueProcesses`, and the stray sweep
+  all use it.
+- A gateway restart is no longer reported as successful when it did not happen.
+  The gateway reads its proxy list only at startup, and `Start-Gateway` returns
+  early on an already-ready instance, so `Stop-Gateway | Out-Null; if
+  (Start-Gateway)` claimed success while the old process still served the old
+  list. `Restart-GatewayForProxies` gates the restart on `Stop-Gateway`'s result
+  and then polls `/healthz` for up to 45 s until `proxies.total` reaches the
+  intended count, warning `gateway serves N proxy line(s), expected M` when a
+  stale process still holds port 8080. Appends, the additive refresh, the pool
+  build, duplicate retirement, and `usque-stop` all route through it, so a new
+  exit is only announced as in rotation when the gateway agrees, and a stop that
+  cannot put the old list back is reported instead of silently leaving the
+  gateway on a dead lane.
+- Root cause evidence: `Stop-Process -Id 13396 -Force` returned `Access is
+  denied` for a same-user pid, while `OpenProcess(0x0001)` + `TerminateProcess`
+  killed it immediately and the listener on 41102 was free again.
+
 ## v1.12.4 - 2026-11-15
 
 - A live exit that stops answering no longer keeps `healthy = true` forever.
