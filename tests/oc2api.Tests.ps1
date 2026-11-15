@@ -3966,4 +3966,50 @@ Describe 'Usque rotation liveness (v1.11.22)' {
     $script:oc | Should Match 'usque-refresh \[count\]'
   }
 }
+Describe 'Usque distinct /64 admission (v1.11.23)' {
+  It 'reduces an IPv6 address to its /64' {
+    Get-UsqueSubnet64 '2a09:bac5:4faa:16c8::245:62' | Should Be '2a09:bac5:4faa:16c8'
+  }
+  It 'leaves a short or non-IPv6 value unchanged' {
+    Get-UsqueSubnet64 '10.0.0.1' | Should Be '10.0.0.1'
+  }
+  It 'returns empty for empty input' {
+    Get-UsqueSubnet64 '' | Should Be ''
+  }
+  It 'reports a shared /64 as taken' {
+    $exits = @([pscustomobject]@{ ip = '2a09:bac5:4faa:16c8::245:62' })
+    Test-UsqueSubnetTaken -Ip '2a09:bac5:4faa:16c8::245:99' -Exits $exits | Should Be $true
+  }
+  It 'accepts a distinct /64' {
+    $exits = @([pscustomobject]@{ ip = '2a09:bac5:4faa:16c8::245:62' })
+    Test-UsqueSubnetTaken -Ip '2a09:bac5:4fab:16c8::245:e7' -Exits $exits | Should Be $false
+  }
+  It 'does not treat an empty or ip-less exit as a collision' {
+    $exits = @([pscustomobject]@{ ip = '' }, [pscustomobject]@{ port = 41101 })
+    Test-UsqueSubnetTaken -Ip '2a09:bac5:4faa:16c8::1' -Exits $exits | Should Be $false
+  }
+  It 'drops duplicate-/64 exits during a build' {
+    $ocAdm = Get-Content -LiteralPath (Get-Command Test-UsqueSubnetTaken).ScriptBlock.File -Raw
+    $ocAdm | Should Match 'Test-UsqueSubnetTaken -Ip \(\[string\]\$e\.ip\) -Exits \$healthy'
+    $ocAdm | Should Match 'duplicate /64 .* - dropping'
+  }
+}
+
+Describe 'Atomic BOM+CRLF gateway config write' {
+  It 'preserves the BOM and writes CRLF only' {
+    $p = Join-Path $TestDrive 'config.json'
+    [IO.File]::WriteAllText($p, "{`r`n  `"proxies`": [`"old`"],`r`n  `"other`": 1`r`n}`r`n", (New-Object System.Text.UTF8Encoding($true)))
+    $obj = [pscustomobject]@{ proxies = @('socks5://127.0.0.1:41100'); other = 1 }
+    Write-GatewayConfig -ConfigPath $p -ConfigObject $obj
+    $bytes = [IO.File]::ReadAllBytes($p)
+    ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should Be $true
+    $raw = [IO.File]::ReadAllText($p)
+    ([regex]::Matches($raw, "(?<!`r)`n")).Count | Should Be 0
+    ($raw.EndsWith("`r`n")) | Should Be $true
+    $parsed = $raw | ConvertFrom-Json
+    $parsed.proxies[0] | Should Be 'socks5://127.0.0.1:41100'
+    $parsed.other | Should Be 1
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

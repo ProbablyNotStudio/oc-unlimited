@@ -7183,6 +7183,20 @@ function Get-UsqueSubnet64 {
   return (($parts[0..3]) -join ':')
 }
 
+# Distinct-/64 admission. Two exits on one /64 share one upstream quota and one
+# 30-minute cooldown, so a duplicate is not a second block: it is one exit with
+# double the wasted attempts. A build keeps the first exit on a subnet and drops
+# later ones, so config.json is only ever given distinct blocks.
+function Test-UsqueSubnetTaken {
+  param([string]$Ip, $Exits)
+  $subnet = Get-UsqueSubnet64 $Ip
+  if (-not $subnet) { return $false }
+  foreach ($e in @($Exits)) {
+    if ($e -and $e.ip -and (Get-UsqueSubnet64 ([string]$e.ip)) -eq $subnet) { return $true }
+  }
+  return $false
+}
+
 # Pick one exit whose /64 is shared by another. The last port in the largest
 # duplicate group is the target so the choice is deterministic across runs.
 function Find-UsqueReplaceTarget {
@@ -7406,6 +7420,14 @@ function Start-UsquePool {
         continue
       }
       $e.ip = $probe.Ip
+      # Never admit two exits behind one /64: the gateway would list two proxies
+      # sharing one quota bucket. Drop the later candidate and free its process;
+      # the standby/refill path can add a genuinely distinct block later.
+      if (Test-UsqueSubnetTaken -Ip ([string]$e.ip) -Exits $healthy) {
+        Write-Warn ("  exit {0}: duplicate /64 {1} - dropping (shared block)" -f $e.index, (Get-UsqueSubnet64 ([string]$e.ip)))
+        Stop-Process -Id ([int]$e.pid) -Force -ErrorAction SilentlyContinue
+        continue
+      }
       $e.healthy = $true
       $healthy += $e
       Write-Ok ("  exit {0}: 127.0.0.1:{1} -> {2} ({3})" -f $e.index, $e.port, $probe.Ip, $e.mode)

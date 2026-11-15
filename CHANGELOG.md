@@ -1,3 +1,11 @@
+## v1.11.23 - 2026-11-15
+
+- Usque builds now admit only distinct egress /64s: a candidate exit whose /64
+  is already held by an admitted exit is dropped (process stopped) before the
+  gateway proxy list is written, so `config.json` never lists two proxies behind
+  one quota bucket (the N=12 build once admitted 9 exits / 6 blocks). Added the
+  `Test-UsqueSubnetTaken` helper and Pester coverage for /64 splitting, build
+  admission, and the atomic BOM+CRLF gateway config write.
 ## v1.11.22 - 2026-11-15
 
 - Rotation no longer freezes when the gateway holds keep-alive sockets: an exit
