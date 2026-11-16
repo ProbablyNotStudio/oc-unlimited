@@ -1085,7 +1085,7 @@ function Wgcf-RegisterRotated {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') { $warpWasConnected = $true }
     }
     [void](Stop-WarpCliForTunnel $warp)
@@ -1929,7 +1929,7 @@ function Test-WgcfTunnelActive {
   # actually the live egress (verified: handshakes but carries no traffic).
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (Test-Path $warp) {
-    $st = (& $warp --accept-tos status 2>&1 | Out-String)
+    $st = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($st -match 'Status update:\s*Connected') { return $false }
   }
   return $true
@@ -2181,7 +2181,7 @@ function Get-WgcfTunnelRxBytes {
 function Stop-WarpCliForTunnel {
   param([string]$WarpExe)
   if (-not $WarpExe -or -not (Test-Path $WarpExe)) { return $false }
-  $st = (& $WarpExe --accept-tos status 2>&1 | Out-String)
+  $st = try { (& $WarpExe --accept-tos status 2>&1 | Out-String) } catch { '' }
   if ($st -notmatch 'Status update:\s*Connected') { return $false }
   & $WarpExe --accept-tos disconnect *>$null 2>&1
   [void](Wait-Until ({ -not ((& $WarpExe --accept-tos status 2>&1 | Out-String) -match 'Status update:\s*Connected') }.GetNewClosure()) 6 250)
@@ -2218,7 +2218,7 @@ function Write-WgcfAttemptSnapshot {
     $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warp = 'missing'
     if (Test-Path $warpExe) {
-      $st = (& $warpExe --accept-tos status 2>&1 | Out-String)
+      $st = try { (& $warpExe --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($st -match 'Status update:\s*Connected') { $warp = 'connected' }
       elseif ($st -match 'Status update:\s*Connecting') { $warp = 'connecting' }
       elseif ($st -match 'Status update:\s*Disconnected') { $warp = 'disconnected' }
@@ -3342,7 +3342,7 @@ function Reset-WarpBlockWgcf {
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   $warpWasConnected = $false
   if (Test-Path $warp) {
-    $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+    $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($ws -match 'Status update:\s*Connected') {
       Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
       $warpWasConnected = Stop-WarpCliForTunnel $warp
@@ -3834,7 +3834,7 @@ function Wgcf-Resume {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') {
         Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
         & $warp --accept-tos disconnect *>$null 2>&1
@@ -4650,7 +4650,7 @@ function Wgcf-Audit {
   $warpWasConnected = $false
   if (Test-Path $warp) {
     try {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') { $warpWasConnected = $true }
     } catch {}
   }
@@ -4846,7 +4846,7 @@ function Wgcf-Use {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') {
         Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
         & $warp --accept-tos disconnect *>$null 2>&1
@@ -5033,7 +5033,7 @@ function Wgcf-Cleanup {
   }
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (Test-Path $warp) {
-    $st = (& $warp --accept-tos status 2>&1 | Out-String)
+    $st = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($st -notmatch 'Status update:\s*Connected') {
       Write-Info 'restoring warp-cli egress...'
       & $warp --accept-tos connect *>$null 2>&1

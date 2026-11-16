@@ -21,6 +21,7 @@
 /free-usage-resume.json
 /free-usage-resume-last.json
 /oc-router-state.json
+/oc-router-watchdog.json
 /warp-reset-state.json
 /config.no-warp-test.json*
 /config.ipv4-test.json*

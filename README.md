@@ -265,6 +265,9 @@ Do that before moving `webui.listen` off `127.0.0.1`.
   sidecar if needed and rewrites `opencode.jsonc` to `:8083`
   (restart the TUI to apply); `router off` points it back at `:8080` and stops
   the sidecar. `router status` shows per-model health plus the reset counters.
+  If the sidecar dies while `oc-router.pid` still names it, the route
+  supervisor (`warp-failover.ps1`) revives it via `router start` — max 3
+  revives per rolling hour (`oc-router-watchdog.json`).
 
 ## OpenCode wiring
 

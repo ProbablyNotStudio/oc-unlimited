@@ -1,3 +1,20 @@
+## v1.13.10 - 2026-11-16
+
+- Router watchdog: the route supervisor (`warp-failover.ps1`) now keeps the
+  model-router sidecar alive. A dead sidecar leaves `oc-router.pid` behind
+  while `:8083` stops answering; every 60s the supervisor spots that, revives
+  via `router start`, and confirms within 20s. Capped at 3 revives per rolling
+  hour (`oc-router-watchdog.json`); `tools/router-watch.ps1` exits 0/4/2/1 and
+  logs `[watchdog]` lines to `oc-router.log`. Root cause it guards against:
+  the sidecar died silently mid-session while `opencode.jsonc` pointed at
+  `:8083`, so clients latched ECONNREFUSED circuit-breakers.
+- `oc2api.ps1` hardening: the 9 direct `warp-cli status` reads no longer
+  terminate under `ErrorActionPreference=Stop` when the CloudflareWARP daemon
+  is down (usque lane active keeps it stopped by design). The merged
+  NativeCommandError is now caught and treated as "daemon unreachable", which
+  un-breaks `doctor --json` and the Pester `doctor --json` tests whenever the
+  daemon is not running. Side effect: `doctor` no longer exits 1 with 0
+  failures in that posture.
 ## v1.13.9 - 2026-11-16
 
 - Router failover chain gains `hy4-flash-free` (13 models; the gateway exposed

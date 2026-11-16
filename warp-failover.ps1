@@ -27,6 +27,7 @@ $script:RotationLogAt = $null
 $script:UsqueLogAt = $null
 $script:UsqueWasActive = $false
 $script:UsqueAutoAt = $null
+$script:RouterWatchAt = $null
 $UsqueStatePath = Join-Path $Root 'usque-pool.json'
 
 function Write-RouteLog([string]$Message) {
@@ -235,6 +236,46 @@ function Invoke-UsqueMaintainChild {
   }
   Write-RouteLog ("usque maintain failed (exit {0}): {1}" -f $code, ("$tail").Trim())
   return $false
+}
+
+# The model router is a plain node sidecar with no supervisor of its own; when
+# it dies the CLI keeps failing with ECONNREFUSED until someone notices. The
+# child is a single-shot check (tools/router-watch.ps1) that revives it with
+# `router start` when oc-router.pid says it should be running. Bounded like the
+# usque children so a stuck check cannot stall the WARP poll.
+function Invoke-RouterWatchChild {
+  $watch = Join-Path $Root 'tools\router-watch.ps1'
+  if (-not (Test-Path -LiteralPath $watch)) { return }
+  $stem = Join-Path $env:TEMP ('oc-router-watch-' + $PID)
+  $outFile = $stem + '.out'
+  $errFile = $stem + '.err'
+  $code = -1
+  try {
+    $proc = Start-Process -FilePath 'powershell.exe' `
+      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $watch, '-Root', $Root) `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if (-not $proc.WaitForExit(40000)) {
+      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      Write-RouteLog 'router watch: child exceeded the 40s bound'
+      return
+    }
+    $code = [int]$proc.ExitCode
+  } catch {
+    Write-RouteLog ('router watch failed to launch: ' + $_.Exception.Message)
+    return
+  }
+  if ($code -eq 0) { return }
+  $tail = ''
+  foreach ($f in @($outFile, $errFile)) {
+    if ($tail) { break }
+    try { $tail = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue | Where-Object { $_.Trim() }) | Select-Object -Last 1 } catch {}
+  }
+  try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
+  if ($code -eq 4) {
+    Write-RouteLog ('router watch: ' + ("$tail").Trim())
+  } else {
+    Write-RouteLog ('router watch issue (exit {0}): {1}' -f $code, ("$tail").Trim())
+  }
 }
 
 function Get-WgcfAccountState {
@@ -712,6 +753,13 @@ try {
   }
 
   while ($true) {
+    # Lane-independent: keep the model router sidecar alive. Throttled to one
+    # child per minute, so a healthy router costs the supervisor nothing.
+    if (-not $script:RouterWatchAt -or ((Get-Date) - $script:RouterWatchAt).TotalSeconds -ge 60) {
+      $script:RouterWatchAt = Get-Date
+      Invoke-RouterWatchChild
+    }
+
     # Rotation holds the cross-process lock while it swaps accounts. Flipping
     # to WARP during that window is what caused the old thrash.
     if (Test-RotationBusy) {
