@@ -1,3 +1,22 @@
+## v1.13.8 - 2026-11-16
+
+- Router warp-reset hook: when the router's whole model chain walls on the
+  global free-usage bucket, it now fires `oc2api.ps1 warp-reset` itself,
+  clears its quarantine windows, and serves the retried request instead of
+  returning the 429 (response header `x-router-reset: done`). One reset in
+  flight, 60 s minimum gap (`OC_ROUTER_RESET_MIN_GAP_SEC`, 10-600), bounded
+  wait `OC_ROUTER_RESET_TIMEOUT_SEC` (default 120, 30-300; the child is never
+  killed mid-reset), kill switch `OC_ROUTER_RESET=0`. `GET /_router` gained a
+  `reset` row (`enabled/lastAt/lastResult/attempts/refused`). Refusals (the
+  warp-reset outcome cap) and failures fall back to the normal exhausted
+  response. Selftest extended to 52 checks (single-flight, refuse/fail paths,
+  disabled, 403-only chains); `node tools/router-selftest.mjs` 52/52.
+- `oc2api.ps1 router [start|stop|status|on|off]`: sidecar lifecycle beside
+  `queue`. `router on` starts `tools/model-router.mjs` on `:8083` and points
+  `opencode.jsonc` at it; `router off` restores `:8080` and stops the sidecar.
+- README: wall-model paragraph corrected to the global credential bucket
+  (identical Retry-After across exits + home IP), router sidecar documented.
+
 ## v1.13.7 - 2026-11-16
 
 - Panel: antigravity toggle text now renders. The 500px-wide empty

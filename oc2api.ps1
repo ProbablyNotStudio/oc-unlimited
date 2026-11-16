@@ -5964,6 +5964,9 @@ function Show-Doctor {
 $queueUrl     = 'http://127.0.0.1:8082'
 $queuePidFile = Join-Path $root 'oc-queue.pid'
 $queueScript  = Join-Path $root 'queue-proxy.mjs'
+$routerUrl     = 'http://127.0.0.1:8083'
+$routerPidFile = Join-Path $root 'oc-router.pid'
+$routerScript  = Join-Path $root 'tools\model-router.mjs'
 $scheduleName = 'OpenCode Unlimited Self-Test'
 
 function Protect-Text([string]$Text) {
@@ -6214,6 +6217,98 @@ function Set-QueueBaseUrl([int]$Port) {
   if (-not (Test-Path $ocJsonc)) { Write-Err "opencode.jsonc not found at $ocJsonc"; return $false }
   $txt = [IO.File]::ReadAllText($ocJsonc)
   $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82)(/v1)(")')
+  if (-not $m.Success) { Write-Err 'no provider baseURL matching http://127.0.0.1:80xx/v1 in opencode.jsonc'; return $false }
+  if (('80' + $m.Groups[2].Value) -eq [string]$Port) { Write-Info ("baseURL already points at port {0}" -f $Port); return $true }
+  $newVal = $m.Groups[1].Value + 'http://127.0.0.1:' + $Port + '/v1' + $m.Groups[4].Value
+  $txt2 = $txt.Remove($m.Index, $m.Length).Insert($m.Index, $newVal)
+  [IO.File]::WriteAllText($ocJsonc, $txt2, (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("opencode.jsonc baseURL -> http://127.0.0.1:{0}/v1 (restart the TUI to apply)" -f $Port)
+  return $true
+}
+
+# ---- model router (external Node sidecar) --------------------------------
+function Get-RouterPid {
+  if (-not (Test-Path $routerPidFile)) { return $null }
+  [int]$q = 0
+  $raw = ((Get-Content $routerPidFile -Raw -ErrorAction SilentlyContinue) -as [string])
+  if ($raw -and [int]::TryParse($raw.Trim(), [ref]$q)) {
+    # A recycled PID must not be mistaken for the router and killed.
+    $ci = Get-CimInstance Win32_Process -Filter "ProcessId=$q" -ErrorAction SilentlyContinue
+    if ($ci -and $ci.Name -eq 'node.exe' -and $ci.CommandLine -match 'model-router\.mjs') { return $q }
+  }
+  return $null
+}
+
+function Get-RouterStats {
+  try {
+    return (Invoke-RestMethod -Uri "$routerUrl/_router" -TimeoutSec 3 -ErrorAction Stop)
+  } catch { return $null }
+}
+
+function Start-ModelRouter {
+  if (-not (Test-Path $routerScript)) { Write-Err "model-router.mjs missing at $routerScript"; return $false }
+  if (Get-RouterStats) { Write-Ok "model router already running on $routerUrl"; return $true }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) { Write-Err 'node is not on PATH (model router needs Node.js)'; return $false }
+  $routerLog = Join-Path $root 'oc-router.log'
+  try {
+    $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
+  } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }
+  $proc.Id | Set-Content $routerPidFile -Encoding ASCII
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt 10) {
+    $s = Get-RouterStats
+    if ($s) { Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count); return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Err "model router did not answer within 10s (see $routerLog)"
+  return $false
+}
+
+function Stop-ModelRouter {
+  $q = Get-RouterPid
+  if ($q) {
+    Stop-Process -Id $q -Force -ErrorAction SilentlyContinue
+    Remove-Item $routerPidFile -Force -ErrorAction SilentlyContinue
+    Write-Ok ("model router stopped (PID {0})" -f $q)
+    return $true
+  }
+  $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'model-router\.mjs' })
+  if (Test-Path $routerPidFile) { Remove-Item $routerPidFile -Force -ErrorAction SilentlyContinue }
+  if ($procs.Count -eq 0) { Write-Info 'model router is not running'; return $true }
+  foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+  Write-Ok ("model router stopped ({0} process(es))" -f $procs.Count)
+  return $true
+}
+
+function Show-RouterStatus {
+  $s = Get-RouterStats
+  $q = Get-RouterPid
+  $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+  if (-not $s) {
+    Write-Warn ("model router is not responding on {0}" -f $routerUrl)
+    if ($q) { Write-Info ("stale oc-router.pid (PID {0})" -f $q) }
+  } else {
+    $open = @($s.models | Where-Object { $_.state -eq 'open' }).Count
+    Write-Ok ("model router {0} (PID {1}, {2}/{3} open)" -f $routerUrl, $q, $open, @($s.models).Count)
+    if ($s.reset) {
+      $resetState = if ($s.reset.enabled) { 'on' } else { 'off' }
+      Write-Host ("reset={0} last={1} attempts={2} refused={3}" -f $resetState, $s.reset.lastResult, $s.reset.attempts, $s.reset.refused) -ForegroundColor DarkGray
+    }
+  }
+  if (Test-Path $ocJsonc) {
+    $txt = Get-Content $ocJsonc -Raw
+    if ($txt -match '127\.0\.0\.1:8083') { Write-Ok 'opencode.jsonc baseURL -> router (8083)' }
+    else { Write-Info 'opencode.jsonc baseURL -> gateway (8080); run "router on" to route through the router' }
+  }
+  return [bool]$s
+}
+
+function Set-RouterBaseUrl([int]$Port) {
+  $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+  if (-not (Test-Path $ocJsonc)) { Write-Err "opencode.jsonc not found at $ocJsonc"; return $false }
+  $txt = [IO.File]::ReadAllText($ocJsonc)
+  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82|83)(/v1)(")')
   if (-not $m.Success) { Write-Err 'no provider baseURL matching http://127.0.0.1:80xx/v1 in opencode.jsonc'; return $false }
   if (('80' + $m.Groups[2].Value) -eq [string]$Port) { Write-Info ("baseURL already points at port {0}" -f $Port); return $true }
   $newVal = $m.Groups[1].Value + 'http://127.0.0.1:' + $Port + '/v1' + $m.Groups[4].Value
@@ -9017,6 +9112,16 @@ switch ($cmd) {
       default { if (Show-QueueStatus) { exit 0 } else { exit 1 } }
     }
   }
+  'router' {
+    $a = if ($rest.Count -ge 1) { ([string]$rest[0]).ToLower() } else { 'status' }
+    switch ($a) {
+      'start' { if (Start-ModelRouter) { exit 0 } else { exit 1 } }
+      'stop'  { if (Stop-ModelRouter) { exit 0 } else { exit 1 } }
+      'on'    { if (-not (Get-RouterStats)) { if (-not (Start-ModelRouter)) { exit 1 } }; if (Set-RouterBaseUrl -Port 8083) { exit 0 } else { exit 1 } }
+      'off'   { if (Set-RouterBaseUrl -Port 8080) { exit 0 } else { exit 1 } }
+      default { if (Show-RouterStatus) { exit 0 } else { exit 1 } }
+    }
+  }
   'logs'    { Show-Logs; exit 0 }
   'fresh'   {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
@@ -9384,7 +9489,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

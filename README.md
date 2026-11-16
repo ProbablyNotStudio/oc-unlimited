@@ -170,6 +170,7 @@ output and exit codes, call the script directly:
 | `oc2api.cmd usque-stop` | Restore the gateway proxy list and reconnect the WARP client |
 | panel `Usque Lane` toggle | Start/stop the lane with auto mode in one click (Direct-client WARP card) |
 | `oc2api.cmd queue start` / `queue on` | Node queue sidecar on `:8082` (4 concurrent, 32 deep) |
+| `oc2api.cmd router on` / `router off` | Node model-router sidecar on `:8083` (failover + warp-reset hook) |
 | `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 
 `start` waits for `/healthz` to report ready (WARP registration takes a few
@@ -257,6 +258,11 @@ Do that before moving `webui.listen` off `127.0.0.1`.
   (restart the TUI to apply); `queue off` points it back at `:8080`. Override
   with `OC_QUEUE_CONCURRENCY`, `OC_QUEUE_MAX_DEPTH`, `OC_QUEUE_LISTEN`, and
   `OC_QUEUE_UPSTREAM`.
+- `router` runs `tools/model-router.mjs` (Node) on `127.0.0.1:8083` in front of
+  the gateway with free-model failover and the warp-reset hook. `router on`
+  starts the sidecar if needed and rewrites `opencode.jsonc` to `:8083`
+  (restart the TUI to apply); `router off` points it back at `:8080` and stops
+  the sidecar. `router status` shows per-model health plus the reset counters.
 
 ## OpenCode wiring
 
@@ -439,10 +445,13 @@ if you ever want to drop the gateway entirely.
 
 ### When a free model answers 429 (model router)
 
-The upstream free tier throttles **per model family, not per egress block**. A
-blocked model answers 429 on every exit at once (`"attempts":12`, twelve
-identical `anon:429` legs in `oc2api.log`), while other free models on the same
-lane keep answering. More exits cannot fix that; a different model can.
+The upstream free tier throttles through **one global bucket keyed on the
+shared `public` credential** - not per egress block. Identical `Retry-After`
+values ticked in lockstep across three different `/64` exits, public proxies,
+and the home IP, and a walled model answers 429 on every exit at once
+(`"attempts":12`, twelve identical `anon:429` legs in `oc2api.log`). More exits
+cannot fix that; waiting out the refill, or re-minting the credential identity
+(warp-reset, below), can.
 
 `oc-router.cmd start` runs `tools/model-router.mjs` on
 `http://127.0.0.1:8083/v1`. Point clients there instead of `:8080`:
@@ -474,6 +483,19 @@ re-probing a ten-hour block every five minutes. The header is capped at one hour
 by default (`OC_ROUTER_RETRY_AFTER_MAX_SEC`, 60–86400; raise it to 86400 to
 trust the header outright) so a model is re-tested hourly rather than parked for
 the whole window.
+
+When the whole chain walls at once - the global bucket on the shared `public`
+credential emptied - the router can clear the wall itself instead of returning
+the 429: it fires `oc2api.ps1 warp-reset`, which re-mints the system WARP
+registration identity (~15 s), opens the models back up, and serves the retry.
+The hook is on by default and is bounded: one reset in flight at a time, at
+least 60 s between attempts, and the child is never killed mid-reset
+(`OC_ROUTER_RESET=0` to disable; `OC_ROUTER_RESET_TIMEOUT_SEC` default 120,
+30-300, only stops waiting; `OC_ROUTER_RESET_MIN_GAP_SEC` default 60, 10-600).
+A post-reset success adds an `x-router-reset: done` response header, and
+`GET /_router` gains a `reset` row (`enabled/lastAt/lastResult/attempts/refused`).
+Refusals (the warp-reset outcome cap) and failures fall back to the normal
+exhausted 429/502 response.
 
 The chain is `OC_ROUTER_CHAIN` (comma separated) if you want a different order.
 `node tools/router-selftest.mjs` proves the routing against a stub upstream and

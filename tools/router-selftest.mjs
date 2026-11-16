@@ -155,8 +155,102 @@ function startDeadStub(port) {
   })
 }
 
+// A stub where the whole chain is quota-walled until the reset stub touches
+// the unlock file. This is the "one global bucket on the shared credential"
+// shape: no model serves, so failover alone cannot rescue the request.
+function startUnlockStub(port, unlockFile) {
+  const seen = []
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: [...BLOCKED, ...OPEN].map((id) => ({ id })) }))
+      return
+    }
+    const body = await readBody(req)
+    let model = ''
+    try { model = JSON.parse(body.toString('utf8')).model || '' } catch {}
+    seen.push(model)
+    if (!fs.existsSync(unlockFile)) {
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'retry-after': String(RETRY_AFTER_SEC)
+      })
+      res.end(JSON.stringify({
+        error: { message: 'Free usage limit reached. Free models work in OpenCode (https://opencode.ai)', type: 'upstream_error' }
+      }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'stub-1',
+      object: 'chat.completion',
+      model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+    }))
+  })
+  return new Promise((resolve, reject) => {
+    server.on('error', reject)
+    server.listen(port, '127.0.0.1', () => resolve({ server, seen }))
+  })
+}
+
+// A 403-only upstream: every model "blocked", never "quota". The identity
+// reset must not fire for this shape.
+function startForbiddenStub(port) {
+  const seen = []
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: [...BLOCKED, ...OPEN].map((id) => ({ id })) }))
+      return
+    }
+    const body = await readBody(req)
+    let model = ''
+    try { model = JSON.parse(body.toString('utf8')).model || '' } catch {}
+    seen.push(model)
+    res.writeHead(403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      error: { message: 'blocked by policy', type: 'upstream_error' }
+    }))
+  })
+  return new Promise((resolve, reject) => {
+    server.on('error', reject)
+    server.listen(port, '127.0.0.1', () => resolve({ server, seen }))
+  })
+}
+
+// Test double for oc2api.ps1 warp-reset. One invocation appends one line to
+// RESET_LOG. RESET_STUB_MODE picks the outcome: ok = exit 0 + touch argv[2],
+// refuse = exit 3 (the outcome-cap refusal), fail = exit 2 (broken child).
+function writeResetStub(dir) {
+  const stubPath = path.join(dir, 'reset-stub.mjs')
+  const logPath = path.join(dir, 'reset-log.txt')
+  fs.writeFileSync(stubPath, [
+    "import fs from 'node:fs'",
+    "const unlock = process.argv[2] || ''",
+    "fs.appendFileSync(process.env.RESET_LOG, 'invoked ' + process.argv.slice(2).join(' ') + '\\n')",
+    "const mode = process.env.RESET_STUB_MODE || 'ok'",
+    "if (mode === 'ok') {",
+    "  if (unlock) fs.writeFileSync(unlock, 'unlocked')",
+    '  process.exit(0)',
+    '}',
+    "process.exit(mode === 'refuse' ? 3 : 2)",
+    ''
+  ].join('\n'))
+  return { stubPath, logPath }
+}
+
+function countResetInvocations(logPath) {
+  try {
+    return fs.readFileSync(logPath, 'utf8').split('\n').filter((l) => l.startsWith('invoked')).length
+  } catch {
+    return 0
+  }
+}
+
 // ---------------------------------------------------------------- router child
-function startRouter(upstreamPort, routerPort, stateFile) {
+function startRouter(upstreamPort, routerPort, stateFile, extraEnv) {
   const child = spawn(process.execPath, [path.join(import.meta.dirname, 'model-router.mjs')], {
     cwd: import.meta.dirname,
     env: Object.assign({}, process.env, {
@@ -169,7 +263,7 @@ function startRouter(upstreamPort, routerPort, stateFile) {
       OC_ROUTER_COOLDOWN_SEC: '120',
       OC_ROUTER_MAX_TRIES: '6',
       OC_ROUTER_ATTEMPT_TIMEOUT_SEC: '20'
-    }),
+    }, extraEnv || {}),
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let out = ''
@@ -200,7 +294,15 @@ async function main() {
   const stateFile = path.join(tmp, 'state.json')
 
   const stub = await startStub(upstreamPort)
-  const router = startRouter(upstreamPort, routerPort, stateFile)
+  // The main router gets a recording reset double so case (f) can prove the
+  // existing scenarios never trigger an identity reset. Its unlock file is
+  // never touched because the reset must never fire below.
+  const mainReset = writeResetStub(tmp)
+  const router = startRouter(upstreamPort, routerPort, stateFile, {
+    OC_ROUTER_RESET_CMD: `node "${mainReset.stubPath}" "${path.join(tmp, 'main-unlock.txt')}"`,
+    RESET_LOG: mainReset.logPath,
+    RESET_STUB_MODE: 'ok'
+  })
 
   try {
     process.stdout.write('router selftest\n')
@@ -304,7 +406,10 @@ async function main() {
     const deadPort = await freePort()
     const deadStub = await startDeadStub(deadPort)
     const deadRouterPort = await freePort()
-    const deadRouter = startRouter(deadPort, deadRouterPort, path.join(tmp, 'state-dead.json'))
+    // OC_ROUTER_RESET=0: this scenario asserts today's fail-open shape, and the
+    // dead stub would stay walled even after a real reset (case (h) covers
+    // that path explicitly).
+    const deadRouter = startRouter(deadPort, deadRouterPort, path.join(tmp, 'state-dead.json'), { OC_ROUTER_RESET: '0' })
     try {
       await waitFor(() => getJson(deadRouterPort, '/_router').catch(() => null), 20000, 'dead router listen')
       await waitFor(async () => {
@@ -324,6 +429,228 @@ async function main() {
       try { deadRouter.kill() } catch {}
       try { deadStub.server.close() } catch {}
     }
+
+    // ------------------------------------------------ identity reset cases
+    // The real upstream wall is one global bucket on the shared `public`
+    // credential: every free model answers 429 at once and no failover can
+    // rescue the request. `oc2api.ps1 warp-reset` re-mints the WARP device
+    // identity and clears it in ~15s, so when the whole walk exhausts on a
+    // quota failure the router fires it once, wipes its quarantine windows,
+    // and walks the chain a second time. The tests below double the reset
+    // command; the router only sees an exit code and the upstream stub only
+    // sees the unlock file appear.
+
+    // (a) Whole chain walled -> reset fires once -> windows cleared -> 200.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-ok-'))
+      const unlockFile = path.join(dir, 'unlock.txt')
+      const upPort = await freePort()
+      const upStub = await startUnlockStub(upPort, unlockFile)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'ok'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'reset router listen')
+        res = await post(rPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        body = await res.json()
+        check('walled chain recovers after identity reset', res.status === 200, `status=${res.status}`)
+        check('post-reset answer reports x-router-reset: done', res.headers.get('x-router-reset') === 'done',
+          `header=${res.headers.get('x-router-reset')}`)
+        check('post-reset answer names a serving model', body.model === [...BLOCKED][0], `served by ${body.model}`)
+        check('identity reset fired exactly once', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+        const rinfo = (await getJson(rPort, '/_router')).reset
+        check('snapshot exposes reset state', rinfo && rinfo.enabled === true && rinfo.attempts === 1 && rinfo.lastResult === 'done',
+          JSON.stringify(rinfo || {}))
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (b) Two concurrent POSTs share one reset (single flight).
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-flight-'))
+      const unlockFile = path.join(dir, 'unlock.txt')
+      const upPort = await freePort()
+      const upStub = await startUnlockStub(upPort, unlockFile)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'ok'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'flight router listen')
+        const payload = { model: 'beta-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 }
+        const [ra, rb] = await Promise.all([post(rPort, payload), post(rPort, payload)])
+        check('first concurrent walled request recovers', ra.status === 200, `status=${ra.status}`)
+        check('second concurrent walled request recovers or honors the gap', rb.status === 200 || rb.status === 429,
+          `status=${rb.status}`)
+        check('concurrent requests spawn a single reset', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (c) Reset refused (exit 3, the outcome cap) -> clear 429, and the min
+    //     gap keeps the second POST from spawning another one.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-refuse-'))
+      const unlockFile = path.join(dir, 'unlock.txt')
+      const upPort = await freePort()
+      const upStub = await startUnlockStub(upPort, unlockFile)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'refuse'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'refuse router listen')
+        res = await post(rPort, { model: 'gamma-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        const refusedBody = await res.json()
+        check('refused reset still reports exhaustion', res.status === 429, `status=${res.status}`)
+        check('refused reset reports router_exhausted', refusedBody && refusedBody.error && refusedBody.error.type === 'router_exhausted',
+          refusedBody && refusedBody.error ? refusedBody.error.type : 'no error body')
+        check('refused reset fired once', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+        res = await post(rPort, { model: 'gamma-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        check('second ask inside the gap returns exhaustion', res.status === 429, `status=${res.status}`)
+        check('min gap suppresses a second reset', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+        const rinfo = (await getJson(rPort, '/_router')).reset
+        check('refusal is visible in snapshot', rinfo && rinfo.lastResult === 'refused' && rinfo.refused >= 1,
+          JSON.stringify(rinfo || {}))
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (d) OC_ROUTER_RESET=0 disables the whole thing.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-off-'))
+      const unlockFile = path.join(dir, 'unlock.txt')
+      const upPort = await freePort()
+      const upStub = await startUnlockStub(upPort, unlockFile)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET: '0',
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'ok'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'off router listen')
+        res = await post(rPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        check('disabled reset leaves exhaustion in place', res.status === 429, `status=${res.status}`)
+        check('disabled reset never spawns a child', countResetInvocations(logPath) === 0,
+          `invocations=${countResetInvocations(logPath)}`)
+        const rinfo = (await getJson(rPort, '/_router')).reset
+        check('snapshot reports reset disabled', rinfo && rinfo.enabled === false, JSON.stringify(rinfo || {}))
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (e) 403-only chain: blocked, not quota -> no reset, exhaustion as before.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-403-'))
+      const upPort = await freePort()
+      const upStub = await startForbiddenStub(upPort)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${path.join(dir, 'unlock.txt')}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'ok'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, '403 router listen')
+        res = await post(rPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        check('blocked-only chain still exhausts', res.status === 403, `status=${res.status}`)
+        check('blocked-only chain fires no reset', countResetInvocations(logPath) === 0,
+          `invocations=${countResetInvocations(logPath)}`)
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (g) Broken reset child (exit 2): exhaustion stands, lastResult failed.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-fail-'))
+      const unlockFile = path.join(dir, 'unlock.txt')
+      const upPort = await freePort()
+      const upStub = await startUnlockStub(upPort, unlockFile)
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'fail'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'fail router listen')
+        res = await post(rPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        check('failed reset keeps the walled answer', res.status === 429, `status=${res.status}`)
+        check('failed reset fired once', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+        const rinfo = (await getJson(rPort, '/_router')).reset
+        check('failed reset visible in snapshot', rinfo && rinfo.lastResult === 'failed' && rinfo.attempts === 1,
+          JSON.stringify(rinfo || {}))
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (h) Reset claims success but the wall stands: second pass still 429 and
+    //     no x-router-reset header lies about it.
+    {
+      const dir = fs.mkdtempSync(path.join(tmp, 'reset-stubborn-'))
+      const unlockFile = path.join(dir, 'unlock-never-checked.txt')
+      const upPort = await freePort()
+      // The stub watches a different file, so the reset's unlock never helps.
+      const upStub = await startUnlockStub(upPort, path.join(dir, 'not-this-one.txt'))
+      const { stubPath, logPath } = writeResetStub(dir)
+      const rPort = await freePort()
+      const r = startRouter(upPort, rPort, path.join(dir, 'state.json'), {
+        OC_ROUTER_RESET_CMD: `node "${stubPath}" "${unlockFile}"`,
+        RESET_LOG: logPath,
+        RESET_STUB_MODE: 'ok'
+      })
+      try {
+        await waitFor(() => getJson(rPort, '/_router').catch(() => null), 20000, 'stubborn router listen')
+        res = await post(rPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
+        check('successful reset that lifts nothing still exhausts', res.status === 429, `status=${res.status}`)
+        check('no x-router-reset header on a post-reset failure', res.headers.get('x-router-reset') === null,
+          `header=${res.headers.get('x-router-reset')}`)
+        check('stubborn-wall reset fired once', countResetInvocations(logPath) === 1,
+          `invocations=${countResetInvocations(logPath)}`)
+        const rinfo = (await getJson(rPort, '/_router')).reset
+        check('stubborn-wall reset recorded as done', rinfo && rinfo.lastResult === 'done', JSON.stringify(rinfo || {}))
+      } finally {
+        try { r.kill() } catch {}
+        try { upStub.server.close() } catch {}
+      }
+    }
+
+    // (f) None of the scenarios above (which all have open models or a reset
+    //     double in place) may have triggered the main router's identity reset.
+    check('existing scenarios never trigger an identity reset', countResetInvocations(mainReset.logPath) === 0,
+      `invocations=${countResetInvocations(mainReset.logPath)}`)
   } catch (err) {
     bad('selftest run', err && err.message ? err.message : String(err))
   } finally {

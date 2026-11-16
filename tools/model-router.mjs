@@ -1,11 +1,14 @@
 // model-router.mjs - keep working when some free models are quota-blocked.
 //
-// The upstream free quota is scoped per model family, not per egress block, so
-// rotating exits cannot rescue a model that is already exhausted: every exit
-// answers 429 for it while sibling models keep serving on the same lane. This
-// router sits in front of the gateway and, when a model answers 429, re-sends
-// the same request to the next free model that is still open. The client keeps
-// asking for whatever it likes; the answer comes from a model that works.
+// The upstream free wall is one global leaky bucket keyed on the shared
+// `public` credential: when it trips, EVERY free model answers 429 at once, on
+// every egress, so failover alone cannot rescue the request. Within an open
+// window this router re-sends a 429'd request to the next free model that is
+// still serving. When the whole walk exhausts on quota failures, it fires
+// `oc2api.ps1 warp-reset` (re-mints the WARP device identity the bucket keys
+// on), drops its own quarantine windows, and walks the chain a second time
+// before giving up. The client keeps asking for whatever it likes; the answer
+// comes from a model that works.
 //
 // It learns from real traffic (no probing required) and remembers quarantine
 // windows across restarts in oc-router-state.json.
@@ -15,11 +18,13 @@
 //   node tools/model-router.mjs --probe --json  # machine readable
 //
 // Point a client at http://127.0.0.1:8083/v1 instead of :8080/v1. Responses
-// carry x-router-model (who answered) and x-router-tries.
+// carry x-router-model (who answered), x-router-tries, and x-router-reset
+// (set to "done" when the answer came from the post-reset second pass).
 
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const LISTEN = process.env.OC_ROUTER_LISTEN || '127.0.0.1:8083'
@@ -50,6 +55,18 @@ const MAX_BODY = clampInt(process.env.OC_ROUTER_MAX_BODY_BYTES, 32 * 1024 * 1024
 
 const STATE_FILE = process.env.OC_ROUTER_STATE || path.join(process.cwd(), 'oc-router-state.json')
 const LOG_FILE = process.env.OC_ROUTER_LOG || path.join(process.cwd(), 'oc-router.log')
+
+// Identity reset: the escape hatch for the global free wall. OC_ROUTER_RESET=0
+// turns it off. The default command is the repo's own warp-reset; tests and
+// exotic setups override the whole command line and the model id is appended
+// as the last argument when it is shell-safe. The timeout only stops WAITING —
+// the child is never killed, because a registration reset interrupted
+// mid-flight could strand the WARP client; warp-reset bounds itself.
+const RESET_ENABLED = process.env.OC_ROUTER_RESET !== '0'
+const RESET_TIMEOUT_SEC = clampInt(process.env.OC_ROUTER_RESET_TIMEOUT_SEC, 120, 30, 300)
+const RESET_MIN_GAP_SEC = clampInt(process.env.OC_ROUTER_RESET_MIN_GAP_SEC, 60, 10, 600)
+const RESET_CMD_BASE = process.env.OC_ROUTER_RESET_CMD ||
+  `powershell -NoProfile -ExecutionPolicy Bypass -File "${path.join(import.meta.dirname, '..', 'oc2api.ps1')}" warp-reset`
 
 // Preference order: strongest coding models first, cheap/fast ones last. Only
 // used to break ties between models that are equally available.
@@ -229,7 +246,7 @@ function snapshot() {
       lastOkAgoSec: e.lastOk ? Math.round((now - e.lastOk) / 1000) : null
     }
   })
-  return { ok: true, listen: LISTEN, upstream: UPSTREAM, sticky, models }
+  return { ok: true, listen: LISTEN, upstream: UPSTREAM, sticky, models, reset: Object.assign({}, RESET_STATE) }
 }
 
 // ---------------------------------------------------------------- http plumbing
@@ -306,6 +323,59 @@ function parseRetryAfter(value) {
   if (!Number.isFinite(at)) return 0
   const sec = Math.ceil((at - Date.now()) / 1000)
   return sec > 0 ? Math.min(RETRY_AFTER_MAX_SEC, sec) : 0
+}
+
+// ---------------------------------------------------------------- identity reset
+
+const RESET_STATE = { enabled: RESET_ENABLED, lastAt: 0, lastResult: 'never', attempts: 0, refused: 0 }
+let resetInFlight = null
+
+async function doIdentityReset(model) {
+  // The model id reaches a shell command line, so only pass ids that cannot
+  // carry metacharacters; an unsafe or auto ask passes no argument at all,
+  // which warp-reset treats as "reset, skip the probe".
+  const arg = model ? ` ${model}` : ''
+  const child = spawn(RESET_CMD_BASE + arg, { shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout.on('data', (c) => { out += c.toString() })
+  child.stderr.on('data', (c) => { out += c.toString() })
+  let stoppedWaiting = false
+  const outcome = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      stoppedWaiting = true
+      resolve('failed')
+    }, RESET_TIMEOUT_SEC * 1000)
+    if (timer.unref) timer.unref()
+    child.on('error', () => { clearTimeout(timer); resolve('failed') })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (stoppedWaiting) return
+      resolve(code === 0 ? 'done' : code === 3 ? 'refused' : 'failed')
+    })
+  })
+  RESET_STATE.lastResult = outcome
+  const tail = out.trim().split('\n').filter(Boolean).pop() || ''
+  logLine(`identity reset${arg}: ${outcome}` +
+    (stoppedWaiting ? ` (stopped waiting after ${RESET_TIMEOUT_SEC}s; child still running)` : '') +
+    (tail ? ` — ${tail.slice(0, 160)}` : ''))
+  return outcome
+}
+
+// Single flight: concurrent callers join the running reset. Once one reset
+// starts, the min-gap window suppresses further spawns until it elapses.
+function runIdentityReset(model) {
+  if (!RESET_ENABLED) return Promise.resolve('skipped')
+  if (resetInFlight) return resetInFlight
+  if (Date.now() - RESET_STATE.lastAt < RESET_MIN_GAP_SEC * 1000) {
+    RESET_STATE.refused += 1
+    RESET_STATE.lastResult = 'refused'
+    logLine(`identity reset suppressed (min gap ${RESET_MIN_GAP_SEC}s)`)
+    return Promise.resolve('refused')
+  }
+  RESET_STATE.lastAt = Date.now()
+  RESET_STATE.attempts += 1
+  resetInFlight = doIdentityReset(model).finally(() => { resetInFlight = null })
+  return resetInFlight
 }
 
 async function callUpstream(urlPath, method, headers, body) {
@@ -402,80 +472,104 @@ async function routeChat(req, res, body) {
 
   const requested = typeof payload.model === 'string' ? payload.model : ''
   const auto = !requested || requested === 'auto' || requested === 'free' || requested === 'router'
-  const list = candidates(auto ? '' : requested)
-  if (!list.length) {
-    sendJson(res, 503, { error: { message: 'router has no candidate models', type: 'router_error' } })
-    return
-  }
 
   const headers = forwardHeaders(req.headers, null)
   let lastStatus = 0
   let lastText = ''
   let tried = 0
+  let sawQuota = false
+  let didReset = false
 
-  for (const model of list) {
-    tried++
-    const attemptBody = Buffer.from(JSON.stringify(Object.assign({}, payload, { model })))
-    headers['content-length'] = String(attemptBody.length)
-    let upstream
-    try {
-      upstream = await callUpstream(req.url, req.method, headers, attemptBody)
-    } catch (err) {
-      const aborted = err && err.name === 'AbortError'
-      markFail(model, aborted ? 'timeout' : 'network', SHORT_COOLDOWN_SEC)
-      lastStatus = 504
-      lastText = aborted ? `no response within ${ATTEMPT_TIMEOUT_MS / 1000}s` : String(err && err.message ? err.message : err)
-      logLine(`attempt ${tried} ${model}: ${lastText}`)
-      continue
-    }
-
-    if (upstream.status >= 200 && upstream.status < 300) {
-      markOk(model)
-      res.statusCode = upstream.status
-      res.statusMessage = upstream.statusText
-      copyHeaders(upstream, res, {
-        'x-router-model': model,
-        'x-router-tries': String(tried),
-        'x-router-requested': requested || 'auto'
-      })
-      if (tried > 1) logLine(`served by ${model} after ${tried} tries (asked for ${requested || 'auto'})`)
-      await pipeBody(upstream, res)
+  for (let pass = 0; pass < 2; pass++) {
+    const list = candidates(auto ? '' : requested)
+    if (!list.length) {
+      sendJson(res, 503, { error: { message: 'router has no candidate models', type: 'router_error' } })
       return
     }
 
-    const kind = classify(upstream.status)
-    let detail = ''
-    try { detail = (await upstream.text()).slice(0, 400) } catch {}
-    lastStatus = upstream.status
-    lastText = detail
+    for (const model of list) {
+      tried++
+      const attemptBody = Buffer.from(JSON.stringify(Object.assign({}, payload, { model })))
+      headers['content-length'] = String(attemptBody.length)
+      let upstream
+      try {
+        upstream = await callUpstream(req.url, req.method, headers, attemptBody)
+      } catch (err) {
+        const aborted = err && err.name === 'AbortError'
+        markFail(model, aborted ? 'timeout' : 'network', SHORT_COOLDOWN_SEC)
+        lastStatus = 504
+        lastText = aborted ? `no response within ${ATTEMPT_TIMEOUT_MS / 1000}s` : String(err && err.message ? err.message : err)
+        logLine(`attempt ${tried} ${model}: ${lastText}`)
+        continue
+      }
 
-    if (kind === 'request') {
-      // The payload is wrong, not the model. Hand the error back untouched.
-      logLine(`request error ${upstream.status} from ${model}: ${detail.slice(0, 160)}`)
-      res.statusCode = upstream.status
-      res.statusMessage = upstream.statusText
-      copyHeaders(upstream, res, { 'x-router-model': model, 'x-router-tries': String(tried) })
-      res.end(detail)
-      return
+      if (upstream.status >= 200 && upstream.status < 300) {
+        markOk(model)
+        res.statusCode = upstream.status
+        res.statusMessage = upstream.statusText
+        const extra = {
+          'x-router-model': model,
+          'x-router-tries': String(tried),
+          'x-router-requested': requested || 'auto'
+        }
+        if (didReset) extra['x-router-reset'] = 'done'
+        copyHeaders(upstream, res, extra)
+        if (tried > 1) logLine(`served by ${model} after ${tried} tries (asked for ${requested || 'auto'}${didReset ? ', post-reset' : ''})`)
+        await pipeBody(upstream, res)
+        return
+      }
+
+      const kind = classify(upstream.status)
+      let detail = ''
+      try { detail = (await upstream.text()).slice(0, 400) } catch {}
+      lastStatus = upstream.status
+      lastText = detail
+
+      if (kind === 'request') {
+        // The payload is wrong, not the model. Hand the error back untouched.
+        logLine(`request error ${upstream.status} from ${model}: ${detail.slice(0, 160)}`)
+        res.statusCode = upstream.status
+        res.statusMessage = upstream.statusText
+        copyHeaders(upstream, res, { 'x-router-model': model, 'x-router-tries': String(tried) })
+        res.end(detail)
+        return
+      }
+
+      if (kind === 'auth') {
+        logLine(`auth error from ${model}: ${detail.slice(0, 160)}`)
+        res.statusCode = upstream.status
+        copyHeaders(upstream, res, { 'x-router-model': model })
+        res.end(detail)
+        return
+      }
+
+      if (kind === 'quota' || kind === 'blocked') {
+        // Prefer the server's own window over our guess. Without it we would
+        // re-probe a 10-hour block every 5 minutes and burn a leg each time.
+        if (kind === 'quota') sawQuota = true
+        const hinted = parseRetryAfter(upstream.headers.get('retry-after'))
+        if (hinted) markFail(model, kind, hinted)
+        else markFail(model, kind)
+        if (hinted) logLine(`retry-after ${model}: ${hinted}s from upstream`)
+      } else markFail(model, kind || `http${upstream.status}`, SHORT_COOLDOWN_SEC)
+      logLine(`attempt ${tried} ${model}: ${upstream.status} ${kind || ''}`)
     }
 
-    if (kind === 'auth') {
-      logLine(`auth error from ${model}: ${detail.slice(0, 160)}`)
-      res.statusCode = upstream.status
-      copyHeaders(upstream, res, { 'x-router-model': model })
-      res.end(detail)
-      return
+    // The walk exhausted on at least one quota failure. If the whole wall is
+    // the global free bucket, no model can serve: re-mint the identity once,
+    // drop the (now stale) quarantine windows, and walk the chain again. A
+    // refusal or failed reset falls through to the honest error below.
+    if (pass === 0 && sawQuota) {
+      const resetModel = !auto && /^[\w.-]+$/.test(requested) ? requested : ''
+      const result = await runIdentityReset(resetModel)
+      if (result === 'done') {
+        for (const e of health.values()) e.until = 0
+        saveState()
+        didReset = true
+        continue
+      }
     }
-
-    if (kind === 'quota' || kind === 'blocked') {
-      // Prefer the server's own window over our guess. Without it we would
-      // re-probe a 10-hour block every 5 minutes and burn a leg each time.
-      const hinted = parseRetryAfter(upstream.headers.get('retry-after'))
-      if (hinted) markFail(model, kind, hinted)
-      else markFail(model, kind)
-      if (hinted) logLine(`retry-after ${model}: ${hinted}s from upstream`)
-    } else markFail(model, kind || `http${upstream.status}`, SHORT_COOLDOWN_SEC)
-    logLine(`attempt ${tried} ${model}: ${upstream.status} ${kind || ''}`)
+    break
   }
 
   sendJson(res, lastStatus || 502, {
