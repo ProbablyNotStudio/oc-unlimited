@@ -153,7 +153,7 @@ output and exit codes, call the script directly:
 | `oc2api.cmd doctor --json` | Same checks as JSON |
 | `oc2api.cmd doctor --fix` | Repair only pid/key/models drift + temp leftovers |
 | `oc2api.cmd warp-diag` | WARP pool + distinct `/64` exits |
-| `oc2api.cmd warp-reset [model]` | new WARP registration identity; clears the free-usage wall (capped 4/h) |
+| `oc2api.cmd warp-reset [model]` | new WARP registration identity; clears the free-usage wall (failed resets capped 4/h, 12/h ceiling) |
 | `oc2api.cmd logs` | Tail the gateway log |
 | `oc2api.cmd support` | Redacted diagnostics zip in `support\` |
 

@@ -1,3 +1,14 @@
+## v1.13.1 - 2026-11-16
+
+- `warp-reset` cap is now outcome-based: only FAILED resets (probe still 429
+  or errored after the new identity, or no tunnel egress) count toward the
+  4/hour cap; productive resets - the ones that actually cleared the wall -
+  are limited only by an absolute 12/hour ceiling (registration churn is what
+  Cloudflare flags). State file entries are `{ts, ok}` now; legacy bare
+  timestamps are treated as ok so history never trips the failure cap.
+  Rationale: a fresh identity bucket burns in ~10-15 min of heavy use, so a
+  flat 4/hour cap ran dry exactly when the feature was working.
+
 ## v1.13.0 - 2026-11-16
 
 - New `warp-reset [model]` command: deletes and re-registers the system WARP

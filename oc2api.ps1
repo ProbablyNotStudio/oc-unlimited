@@ -8364,9 +8364,10 @@ function Reset-WarpRegistrationIdentity {
   # A registration reset (delete + new) mints a brand-new WARP device identity.
   # When the gateway rides the system WARP client (warp.enabled=false), the
   # upstream free-usage wall keys on that identity, so a reset clears the wall
-  # without waiting out the Retry-After. Bounded waits, a hard hourly cap
-  # (registration churn is what Cloudflare flags), and the wgcf tunnel lock so
-  # the route supervisor and the wgcf machinery never fight us mid-cycle.
+  # without waiting out the Retry-After. Bounded waits, the wgcf tunnel lock so
+  # the route supervisor and the wgcf machinery never fight us mid-cycle, and
+  # a two-tier cap: failed resets (reset did not clear the wall) 4/hour,
+  # all resets 12/hour — registration churn is what Cloudflare flags.
   param([string]$Model = '')
   $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'warp-cli.exe not found'; return $null }
@@ -8377,9 +8378,18 @@ function Reset-WarpRegistrationIdentity {
   try {
     if (Test-Path -LiteralPath $statePath) { $hist = @((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)) }
   } catch { $hist = @() }
-  $hist = @($hist | Where-Object { $_ -gt ($now - 3600) })
-  if ($hist.Count -ge 4) {
-    Write-Warn ('warp-reset: hourly cap reached ({0}/4); refusing further registration churn' -f $hist.Count)
+  # Entries are {ts, ok}; legacy bare timestamps predate outcome tracking and
+  # count as ok so history never trips the failure cap by accident.
+  $hist = @($hist | ForEach-Object {
+    if ($_ -is [pscustomobject]) { $_ } else { [pscustomobject]@{ ts = [int64]$_; ok = $true } }
+  } | Where-Object { $_.ts -gt ($now - 3600) })
+  $failures = @($hist | Where-Object { -not $_.ok })
+  if ($failures.Count -ge 4) {
+    Write-Warn 'warp-reset: 4 failed resets in the last hour; refusing further registration churn'
+    return $null
+  }
+  if ($hist.Count -ge 12) {
+    Write-Warn ('warp-reset: hourly ceiling reached ({0} resets/h); refusing further churn' -f $hist.Count)
     return $null
   }
 
@@ -8408,17 +8418,35 @@ function Reset-WarpRegistrationIdentity {
     }
     if (-not $connected) {
       Write-Err 'warp-reset: WARP did not come back Connected; the route supervisor will retry'
+      # The registration delete+new already happened, so this attempt must
+      # still count as a failure — otherwise a warp-cli that cannot
+      # reconnect churns registrations with no cap accounting.
+      try {
+        $hist = @()
+        if (Test-Path -LiteralPath $statePath) {
+          $raw = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop
+          if ($raw) {
+            # PS 5.1 ConvertFrom-Json can hand back a single nested array
+            # through the pipeline; unroll it before normalizing.
+            $parsed = $raw | ConvertFrom-Json
+            $hist = @($parsed)
+            if ($hist.Count -eq 1 -and $hist[0] -is [System.Array]) { $hist = @($hist[0]) }
+          }
+        }
+        $hist = @($hist | ForEach-Object {
+          if ($_ -is [pscustomobject] -and $_.psobject.Properties.Name -contains 'ok') { $_ }
+          elseif ($_ -is [ValueType]) { [pscustomobject]@{ ts = [int64]$_; ok = $true } }
+        })
+        $hist += [pscustomobject]@{ ts = $now; ok = $false }
+        if ($hist.Count -gt 16) { $hist = @($hist | Select-Object -Last 16) }
+        [IO.File]::WriteAllText($statePath, ($hist | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+      } catch { Write-Err ('warp-reset: could not record the failed reset: ' + $_.Exception.Message) }
       return $null
     }
 
     $post = & curl.exe -sS --noproxy '*' --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>$null
     $postIp = if ("$post" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
     $warpOn = ("$post" -match 'warp=on')
-
-    $hist += $now
-    try {
-      [IO.File]::WriteAllText($statePath, (@($hist | Select-Object -Last 8) | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
-    } catch {}
 
     Write-Ok ('warp-reset: new WARP identity live (egress {0} -> {1}, warp=on: {2})' -f $preIp, $postIp, $warpOn)
 
@@ -8428,6 +8456,16 @@ function Reset-WarpRegistrationIdentity {
       $probe = Test-ChatRaw $Model
       Write-Info ('warp-reset: probe {0} -> {1}' -f $Model, $probe)
     }
+    # Outcome tracking: only FAILED resets (still walled after the new
+    # identity, probe error, or no tunnel egress) count toward the 4/hour
+    # failure cap; productive resets answer demand and are limited by the
+    # absolute 12/hour ceiling alone.
+    $ok = if ($Model) { $probe -eq '200' } else { [bool]$warpOn }
+    $hist += [pscustomobject]@{ ts = $now; ok = $ok }
+    try {
+      [IO.File]::WriteAllText($statePath, (@($hist | Select-Object -Last 16) | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+
     return [pscustomobject]@{ Reset = $true; PreIp = $preIp; PostIp = $postIp; WarpOn = $warpOn; Probe = $probe }
   } finally { Exit-WgcfTunnelLock }
 }
