@@ -840,16 +840,21 @@ $combo.FlatStyle = 'Flat'; $combo.Font = $fontMono
 $models | ForEach-Object { [void]$combo.Items.Add($_) }
 $combo.SelectedIndex = 0
 $form.Controls.Add($combo)
-$bTest = New-Btn 'Test Model' 444 204 140 32
+$bTest = New-Btn 'Test Model' 444 204 110 32
 $bTest.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('test', $m) "test $m"
 })
-$bTestAll = New-Btn 'Test All' 592 204 140 32
+$bDirect = New-Btn 'Direct lane' 562 204 110 32
+$bDirect.Add_Click({
+  $m = Get-SelectedModel
+  Run-Mgr @('direct', $m) "direct lane $m"
+})
+$bTestAll = New-Btn 'Test All' 680 204 110 32
 $bTestAll.Add_Click({
   Run-Mgr @('testall') 'test all models'
 })
-$bSyncModels = New-Btn 'Sync Models' 740 204 160 32
+$bSyncModels = New-Btn 'Sync Models' 798 204 110 32
 $bSyncModels.Add_Click({ Run-Mgr @('models-sync') 'sync models' })
 
 # --- session card

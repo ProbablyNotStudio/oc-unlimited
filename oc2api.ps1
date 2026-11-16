@@ -9077,6 +9077,21 @@ switch ($cmd) {
     $res = Reset-WarpRegistrationIdentity -Model $m
     if ($res) { exit 0 } else { exit 3 }
   }
+  'direct' {
+    # Lane #2 probe: the real opencode CLI straight at opencode.ai, bypassing
+    # the engine. Divergence with the engine lane is real (separate doors at
+    # opencode.ai, independent breaker states), so this answers "is the other
+    # door open?" when the engine lane walls. Exit codes pass through from
+    # tools\direct-lane.ps1: 0 answered, 1 error, 2 model unknown,
+    # 3 reset refused (cap), 4 walled.
+    $lane = Join-Path $root 'tools\direct-lane.ps1'
+    if (-not (Test-Path $lane)) { Write-Err 'tools\direct-lane.ps1 not found'; exit 1 }
+    $fwd = @()
+    if ($rest.Count -ge 1 -and $rest[0]) { $fwd += @('-Model', $rest[0]) }
+    if ($rest.Count -ge 2 -and $rest[1]) { $fwd += @('-Tries', $rest[1]) }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $lane @fwd
+    exit $LASTEXITCODE
+  }
   'testall' {
     if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
     $list = Get-ModelList
