@@ -1,3 +1,18 @@
+## v1.13.14 - 2026-11-16
+
+- tools\direct-lane.ps1: lane #2 probe. Runs the real `opencode` CLI
+  (`--standalone --archived`, throwaway probe DB, real session DB never
+  touched) straight at opencode.ai, bypassing the engine. Classifies
+  answered / walled (`Free usage limit` or opencode.ai's own
+  `bili_throttle_terminal` forward-breaker) / unknown-model / timeout;
+  `-ResetOnWall` chains `warp-reset` (cap-aware), `-FreshDb` drops the
+  throwaway DB for a brand-new client instance. Exit codes: 0 answered,
+  1 error, 2 model unknown, 3 reset refused, 4 walled.
+- Finding: lane divergence is real - the engine lane (inference API) and
+  the direct client lane (client API) are separate doors with independent
+  breaker states; engine 200 while the client lane walls the same minute.
+  bili is opencode.ai's forward-proxy layer, not local software.
+
 ## v1.13.13 - 2026-11-16
 
 - Restore the v1.13.12 panel header (live egress + lanes row) and the gemini-web
