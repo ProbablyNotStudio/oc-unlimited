@@ -1,3 +1,36 @@
+## v1.13.19 - 2026-11-17
+
+- tools\council.ps1: default route moved off the local WARP gateway. Seats
+  and the chairman now call opencode's own inference door
+  (`https://opencode.ai/inference/openai/v1/chat/completions`, `Bearer
+  public`) with the equivalent free-model ids - the same anonymous lane the
+  OpenCode client uses. `baidu/ernie-5.5-flash-preview:free` (an
+  OFM-profile model) is replaced by `hy4-flash-free`; every remaining default
+  id exists on that door.
+- Existing overrides still work: `-BaseUrl`/`-ApiKey` for the gateway,
+  `council-profiles.json` for per-model routes (workbuddy/OFM, Kilo, etc).
+- sift.ps1 (`sift council`): inherits the new defaults and gains
+  `-Models a,b,c` to choose the seats per run.
+
+## v1.13.18 - 2026-11-17
+
+- warp-failover.ps1: three honesty fixes found by live forensics after the
+  supervisor churned a healthy full-tunnel WARP into a structurally-dead wgcf
+  ladder for half an hour:
+  - Test-WgcfHealthy fake-positive closed: with the WARP client parked in
+    Proxy mode, the direct IPv6 egress probe exits via the HOME address
+    (warp=off) and passed as "healthy wgcf". A parked Proxy client now
+    disqualifies wgcf, and the probe must report warp on/plus - a real wgcf
+    tunnel is a WARP registration over WireGuard, so its trace says warp=on.
+  - WARP recovery loop bounded: after 3 verified-failed Restore-WgcfPrimary
+    attempts the recovery clock is cleared and the supervisor parks on WARP
+    instead of churning the route every cycle. Deferred attempts (lane busy)
+    don't count as failures and now push the clock forward instead of
+    deferring every 15s pass.
+  - The route.mode=warp reconnect no longer fires unconditionally: a
+    connected WARP is only re-asserted when the parked mode drifted (e.g. a
+    DNS-only pin); a real drop reconnects as before.
+
 ## v1.13.17 - 2026-11-17
 
 - Fix: warp-cli mode string mismatch. Current client builds report proxy
@@ -38,25 +71,6 @@
   the client is parked in proxy mode (Get-LaneStatus now caches the
   warp-cli mode); new "Unlock Desktop" button in the Direct-client WARP
   card runs `desktop-unlock`.
-
-## v1.13.18 - 2026-11-17
-
-- warp-failover.ps1: three honesty fixes found by live forensics after the
-  supervisor churned a healthy full-tunnel WARP into a structurally-dead wgcf
-  ladder for half an hour:
-  - Test-WgcfHealthy fake-positive closed: with the WARP client parked in
-    Proxy mode, the direct IPv6 egress probe exits via the HOME address
-    (warp=off) and passed as "healthy wgcf". A parked Proxy client now
-    disqualifies wgcf, and the probe must report warp on/plus - a real wgcf
-    tunnel is a WARP registration over WireGuard, so its trace says warp=on.
-  - WARP recovery loop bounded: after 3 verified-failed Restore-WgcfPrimary
-    attempts the recovery clock is cleared and the supervisor parks on WARP
-    instead of churning the route every cycle. Deferred attempts (lane busy)
-    don't count as failures and now push the clock forward instead of
-    deferring every 15s pass.
-  - The route.mode=warp reconnect no longer fires unconditionally: a
-    connected WARP is only re-asserted when the parked mode drifted (e.g. a
-    DNS-only pin); a real drop reconnects as before.
 
 ## v1.13.15 - 2026-11-16
 

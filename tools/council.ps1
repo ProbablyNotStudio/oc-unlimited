@@ -7,8 +7,13 @@
   Stage 3: a chairman synthesizes answers into one answer with an explicit
            consensus report. Synthesis is not a vote: a majority of seats can
            share a blind spot, so the chairman weighs instead of counting.
-  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent;
-  runs against http://127.0.0.1:8080.
+  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent.
+
+  Default route is opencode's own inference door
+  (https://opencode.ai/inference/openai/v1/chat/completions, Bearer public),
+  the same anonymous free lane the OpenCode client uses - NOT the local
+  WARP gateway. Pass -BaseUrl http://127.0.0.1:8080/v1/chat/completions
+  -ApiKey local-test-key to run the seats through the gateway instead.
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +21,7 @@ param(
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
   [string]$PromptFile = '',
-  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'baidu/ernie-5.5-flash-preview:free'),
+  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'hy4-flash-free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
@@ -27,8 +32,8 @@ param(
   [string]$Effort = 'low',
   [int]$MaxPromptChars = 48000,
   [string]$OutDir = '',
-  [string]$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions',
-  [string]$ApiKey = 'local-test-key',
+  [string]$BaseUrl = 'https://opencode.ai/inference/openai/v1/chat/completions',
+  [string]$ApiKey = 'public',
   [string]$ProfileFile = (Join-Path $env:USERPROFILE '.config\oc-unlimited\council-profiles.json')
 )
 
