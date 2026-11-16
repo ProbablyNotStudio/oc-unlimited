@@ -24,6 +24,11 @@ $TunnelLockName = 'Local\OCUnlimitedWgcfTunnel'
 $BurnCooldownSec = 600
 $script:TunnelLock = $null
 $script:RotationLogAt = $null
+# Consecutive Restore-WgcfPrimary attempts that failed to verify (deferred
+# attempts don't count). At 3 the recovery clock is cleared and the supervisor
+# parks on WARP instead of churning the route every cycle on a network where
+# the wgcf tunnel can never come up.
+$script:WgcfRestoreFails = 0
 $script:UsqueLogAt = $null
 $script:UsqueWasActive = $false
 $script:UsqueAutoAt = $null
@@ -469,11 +474,20 @@ function Test-WgcfHealthy {
   # warp-cli in proxy/MASQUE mode can still report Connected while wgcf owns
   # the default route; only a full-tunnel WARP connection disqualifies wgcf.
   if ((Test-WarpConnected) -and ((Get-WarpMode) -match 'WarpWithDnsOverHttps|WarpWithDnsOverTls|TunnelOnly|^warp$')) { return $false }
+  # A parked Proxy-mode client leaves the default route on the host, so the
+  # direct probe below exits via the HOME address and would pass the checks
+  # underneath as a fake "healthy wgcf". A parked client can never prove the
+  # wgcf tunnel carries traffic - disqualify it here too.
+  if ((Test-WarpConnected) -and ((Get-WarpMode) -match 'Proxy')) { return $false }
   $route = @(Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
     Where-Object { $_.InterfaceAlias -eq 'wgcf-active' })
   if ($route.Count -eq 0) { return $false }
   $probe = Invoke-EgressProbe
-  return [bool]($probe.Ok -and $probe.Family -eq '-6')
+  # The wgcf tunnel is a WARP registration over WireGuard: a healthy tunnel's
+  # trace reports warp=on/plus. Home-IP egress reports warp=off and must never
+  # count as wgcf health (that fake-positive parked the route in 'wgcf' for
+  # half an hour on a network where WireGuard UDP is blocked outright).
+  return [bool]($probe.Ok -and $probe.Family -eq '-6' -and $probe.Warp -ne 'off')
 }
 
 # Mirror of the engine's lane gate: the panel publishes the gateway's live
@@ -689,7 +703,12 @@ function Restore-WgcfPrimary {
     # and try again next tick rather than cutting an open request/stream.
     if ((Test-WarpConnected) -and (Test-WarpHealthy) -and -not (Test-LaneIdleSupervisor)) {
       Write-RouteLog 'primary restore deferred: gateway lane is busy (WARP stays up)'
-      return $false
+      # Push the recovery clock forward so the next attempt waits a full cycle
+      # instead of deferring (and logging) every 15s pass. Returns $null (not
+      # $false) so the recovery-clock caller can tell a deferral from a
+      # verified failure and only the latter counts toward the churn streak.
+      Save-RouteState 'warp' 0 ([DateTimeOffset]::Now.ToUnixTimeSeconds())
+      return $null
     }
     Write-RouteLog 'transition: Cloudflare WARP -> WGCF primary'
     if (Test-WarpConnected) {
@@ -710,6 +729,7 @@ function Restore-WgcfPrimary {
         if (Test-WgcfHealthy) {
           Save-RouteState 'wgcf' 0 0
           Write-RouteLog 'primary restored: WGCF egress verified'
+          $script:WgcfRestoreFails = 0
           return $true
         }
       } catch {
@@ -892,12 +912,21 @@ try {
       if (Test-WarpHealthy) {
         $lastRecovery = [int64]$route.last_recovery
         $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-        if ($lastRecovery -le 0) {
+        if ($script:WgcfRestoreFails -ge 3) {
+          # Repeated verified-failed restores: stop churning the route every
+          # cycle. Clear the clock (no more attempts) until WARP itself
+          # degrades or the supervisor restarts.
+          if ($lastRecovery -gt 0) { Save-RouteState 'warp' 0 0 }
+        } elseif ($lastRecovery -le 0) {
           # Start the recovery clock once and persist it; otherwise it resets
           # to "now" every loop and recovery can never fire.
           Save-RouteState 'warp' 0 $nowSec
         } elseif (($nowSec - $lastRecovery) -ge $RecoverySeconds) {
-          [void](Restore-WgcfPrimary)
+          # $null = deferred (lane busy, no attempt made); $false = attempted
+          # and failed to verify. Only real failures feed the churn streak.
+          $restore = Restore-WgcfPrimary
+          if ($restore) { $script:WgcfRestoreFails = 0 }
+          elseif ($null -ne $restore) { $script:WgcfRestoreFails++ }
         }
       } else {
         Write-RouteLog 'WARP fallback is connected but its egress probe failed; retrying'
@@ -912,9 +941,10 @@ try {
         Write-RouteLog 'fresh WGCF tunnel is healthy; adopting it instead of WARP'
         $failures = 0
         Save-RouteState 'wgcf' 0 0
-      } else {
-        # We already committed to WARP. If it dropped, reconnect WARP; do not
-        # read the stopped wgcf service as a new failure and re-run the flip.
+      } elseif (-not (Test-WarpConnected)) {
+        # We already committed to WARP and it actually dropped: reconnect. Do
+        # not read the stopped wgcf service as a new failure and re-run the
+        # flip while WARP is still up and serving.
         Write-RouteLog 'WARP fallback dropped; reconnecting'
         [void](Set-WarpMode 'warp')
         [void](Invoke-WarpCli @('connect'))
@@ -923,6 +953,14 @@ try {
         } else {
           Save-RouteState 'degraded' 0 ([DateTimeOffset]::Now.ToUnixTimeSeconds())
         }
+      } else {
+        # Connected but the parked mode drifted away from full-tunnel (e.g. a
+        # DNS-only pin): re-assert the mode once instead of churning it every
+        # pass.
+        Write-RouteLog 'WARP fallback connected in a drifted mode; re-asserting full-tunnel'
+        [void](Set-WarpMode 'warp')
+        if (Test-WarpHealthy) { Save-RouteState 'warp' 0 ([int64]$route.last_recovery) }
+        else { Save-RouteState 'degraded' 0 ([DateTimeOffset]::Now.ToUnixTimeSeconds()) }
       }
     } else {
       if (Test-WgcfHealthy) {

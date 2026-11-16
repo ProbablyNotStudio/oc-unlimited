@@ -39,6 +39,25 @@
   warp-cli mode); new "Unlock Desktop" button in the Direct-client WARP
   card runs `desktop-unlock`.
 
+## v1.13.18 - 2026-11-17
+
+- warp-failover.ps1: three honesty fixes found by live forensics after the
+  supervisor churned a healthy full-tunnel WARP into a structurally-dead wgcf
+  ladder for half an hour:
+  - Test-WgcfHealthy fake-positive closed: with the WARP client parked in
+    Proxy mode, the direct IPv6 egress probe exits via the HOME address
+    (warp=off) and passed as "healthy wgcf". A parked Proxy client now
+    disqualifies wgcf, and the probe must report warp on/plus - a real wgcf
+    tunnel is a WARP registration over WireGuard, so its trace says warp=on.
+  - WARP recovery loop bounded: after 3 verified-failed Restore-WgcfPrimary
+    attempts the recovery clock is cleared and the supervisor parks on WARP
+    instead of churning the route every cycle. Deferred attempts (lane busy)
+    don't count as failures and now push the clock forward instead of
+    deferring every 15s pass.
+  - The route.mode=warp reconnect no longer fires unconditionally: a
+    connected WARP is only re-asserted when the parked mode drifted (e.g. a
+    DNS-only pin); a real drop reconnects as before.
+
 ## v1.13.15 - 2026-11-16
 
 - Panel: "Direct lane" button next to Test Model - runs the lane #2 probe
