@@ -1660,8 +1660,11 @@ $bBridgeRefresh.Add_Click({
     $content = Get-Content -LiteralPath $bridge -Raw
     $content = $content -replace '(?s)PSID\s*=\s*\(.*?\)', ('PSID = ("' + $psid + '")')
     $content = $content -replace '(?m)^PSIDTS\s*=.*$', ('PSIDTS = "' + $psidts + '"')
+    $email = [string]$j.email
+    $content = $content -replace '(?m)^ACCOUNT_EMAIL\s*=.*$', ('ACCOUNT_EMAIL = "' + $email.Replace('\', '\\').Replace('"', '\"') + '"')
     [IO.File]::WriteAllText($bridge, $content, (New-Object System.Text.UTF8Encoding($false)))
-    Log "cookies refreshed (psid_len=$($j.psid_len), psidts_len=$($j.psidts_len))"
+    $login = if ($email) { $email } else { '(unknown)' }
+    Log "cookies refreshed (psid_len=$($j.psid_len), psidts_len=$($j.psidts_len), account=$login)"
   } catch {
     Log "cookie refresh failed: $($_.Exception.Message)"
   } finally {
@@ -1712,7 +1715,8 @@ $script:BridgeBtn.Add_Click({
     try {
       Start-Sleep -Milliseconds 600
       $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18901/account' -TimeoutSec 2 -ErrorAction Stop
-      $script:BridgeAcctLbl.Text = "PSID: ...$($acct.psid_suffix) ($($acct.psid_len)) | PSIDTS: ...$($acct.psidts_suffix) ($($acct.psidts_len))"
+      $who = if ($acct.email) { $acct.email } else { "PSID ...$($acct.psid_suffix)" }
+      $script:BridgeAcctLbl.Text = "account: $who ($($acct.psid_len) chars)"
     } catch {
       $script:BridgeAcctLbl.Text = 'account: (pending)'
     }
