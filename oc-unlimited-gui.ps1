@@ -1631,159 +1631,9 @@ $bWatchdog.Add_Click({
 $bWarpDiag = New-Btn 'WARP Diag' 750 592 150 32
 $bWarpDiag.Add_Click({ Run-Mgr @('warp-diag') 'WARP exit diagnostics' })
 
-# --- gemini-web bridge card (cookie-backed Gemini, no API key)
-New-Card 'gemini-web bridge (cookie-backed Gemini)' 20 640 900 80 $C.Blue | Out-Null
-$bBridgeRefresh = New-Btn 'Refresh Cookies' 40 670 160 32 $C.Green
-$bBridgeRefresh.Add_Click({
-  Log 'extracting Chrome cookies for gemini-web bridge...'
-  $pyExe = Get-PythonExe
-  if (-not $pyExe) { Log 'python not found - cannot refresh cookies'; return }
-  $extract = Join-Path $script:Root '..\gweb-bridge\extract_cookies.py'
-  if (-not (Test-Path -LiteralPath $extract)) { Log 'extract_cookies.py not found'; return }
-  $cookieDb = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Network\Cookies'
-  if (-not (Test-Path -LiteralPath $cookieDb)) { Log "Chrome cookie DB not found: $cookieDb"; return }
-  $out = [IO.Path]::GetTempFileName()
-  $err = [IO.Path]::GetTempFileName()
-  try {
-    $r = & $pyExe $extract $cookieDb 2>$err
-    if ($LASTEXITCODE -ne 0) {
-      $e = Get-Content $err -Raw -ErrorAction SilentlyContinue
-      Log "cookie extraction failed: $($e.Trim())"
-      return
-    }
-    $j = $r | ConvertFrom-Json -ErrorAction Stop
-    $psid = [string]$j.psid
-    $psidts = [string]$j.psidts
-    if (-not $psid -or -not $psidts) { Log 'cookie extraction returned no PSID/PSIDTS'; return }
-    $bridge = Join-Path $script:Root '..\gweb-bridge\bridge.py'
-    if (-not (Test-Path -LiteralPath $bridge)) { Log 'bridge.py not found'; return }
-    $content = Get-Content -LiteralPath $bridge -Raw
-    $content = $content -replace '(?s)PSID\s*=\s*\(.*?\)', ('PSID = ("' + $psid + '")')
-    $content = $content -replace '(?m)^PSIDTS\s*=.*$', ('PSIDTS = "' + $psidts + '"')
-    $email = [string]$j.email
-    $content = $content -replace '(?m)^ACCOUNT_EMAIL\s*=.*$', ('ACCOUNT_EMAIL = "' + $email.Replace('\', '\\').Replace('"', '\"') + '"')
-    [IO.File]::WriteAllText($bridge, $content, (New-Object System.Text.UTF8Encoding($false)))
-    $login = if ($email) { $email } else { '(unknown)' }
-    Log "cookies refreshed (psid_len=$($j.psid_len), psidts_len=$($j.psidts_len), account=$login)"
-  } catch {
-    Log "cookie refresh failed: $($_.Exception.Message)"
-  } finally {
-    Remove-Item $out -Force -ErrorAction SilentlyContinue
-    Remove-Item $err -Force -ErrorAction SilentlyContinue
-  }
-})
-$script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
-Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
-$script:BridgeAcctLbl = New-Lbl '' 392 678 290 18 $C.Dim
-$script:BridgeOn = $false
-$script:BridgePid = $null
-$script:BridgeBtn.Add_Click({
-  if ($script:BridgeOn) {
-    if ($script:BridgePid) {
-      try { Stop-Process -Id $script:BridgePid -Force -ErrorAction SilentlyContinue } catch {}
-      $script:BridgePid = $null
-    } else {
-      Get-NetTCPConnection -LocalPort 18901 -ErrorAction SilentlyContinue | ForEach-Object {
-        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-      }
-    }
-    $script:BridgeOn = $false
-    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
-    $script:BridgeAcctLbl.Text = ''
-    Log 'gemini-web bridge stopped'
-    return
-  }
-  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
-  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
-  if (-not $pyExe) { Log 'python not found - cannot start bridge'; return }
-  $bridgeDir = Join-Path $script:Root '..\gweb-bridge'
-  if (-not (Test-Path -LiteralPath $bridgeDir)) { Log 'gweb-bridge dir not found'; return }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $pyExe
-  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18901'
-  $psi.WorkingDirectory = $bridgeDir
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.CreateNoWindow = $true
-  try {
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $script:BridgePid = $p.Id
-    $script:BridgeOn = $true
-    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $true
-    Log 'gemini-web bridge started on 127.0.0.1:18901'
-    try {
-      Start-Sleep -Milliseconds 600
-      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18901/account' -TimeoutSec 2 -ErrorAction Stop
-      $who = if ($acct.email) { $acct.email } else { "PSID ...$($acct.psid_suffix)" }
-      $script:BridgeAcctLbl.Text = "account: $who ($($acct.psid_len) chars)"
-    } catch {
-      $script:BridgeAcctLbl.Text = 'account: (pending)'
-    }
-  } catch {
-    Log "bridge start failed: $($_.Exception.Message)"
-  }
-})
-$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32 $C.Blue
-function Set-AgyStyle([bool]$On) {
-  $dot = [char]0x25CF
-  $b = $script:AgyBtn
-  $b.Text = 'antigravity  ' + $dot + ' ' + $(if ($On) { 'On' } else { 'Off' })
-  $b.Font = $fontBtnS
-  $b.UseVisualStyleBackColor = $false
-}
-Set-AgyStyle $false
-$script:AgyOn = $false
-$script:AgyPid = $null
-$script:AgyBtn.Add_Click({
-  if ($script:AgyOn) {
-    if ($script:AgyPid) {
-      try { Stop-Process -Id $script:AgyPid -Force -ErrorAction SilentlyContinue } catch {}
-      $script:AgyPid = $null
-    } else {
-      Get-NetTCPConnection -LocalPort 18902 -ErrorAction SilentlyContinue | ForEach-Object {
-        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-      }
-    }
-    $script:AgyOn = $false
-    Set-AgyStyle $false
-    Log 'antigravity bridge stopped'
-    return
-  }
-  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
-  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
-  if (-not $pyExe) { Log 'python not found - cannot start antigravity bridge'; return }
-  $agyDir = Join-Path $script:Root '..\antigravity-bridge'
-  if (-not (Test-Path -LiteralPath $agyDir)) { Log 'antigravity-bridge dir not found'; return }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $pyExe
-  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18902'
-  $psi.WorkingDirectory = $agyDir
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.CreateNoWindow = $true
-  try {
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $script:AgyPid = $p.Id
-    $script:AgyOn = $true
-    Set-AgyStyle $true
-    Log 'antigravity bridge started on 127.0.0.1:18902'
-    try {
-      Start-Sleep -Milliseconds 900
-      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18902/account' -TimeoutSec 3 -ErrorAction Stop
-      Log "antigravity account: $($acct.email) [$($acct.project)]"
-    } catch {
-      Log 'antigravity account: (pending)'
-    }
-  } catch {
-    Log "antigravity bridge start failed: $($_.Exception.Message)"
-  }
-})
-
 # --- config card
-New-Card 'Config && Sessions' 20 728 900 80 $C.Yellow | Out-Null
-$bConfig = New-Btn 'Config Editor' 40 760 150 32
+New-Card 'Config && Sessions' 20 642 900 80 $C.Yellow | Out-Null
+$bConfig = New-Btn 'Config Editor' 40 674 150 32
 $bConfig.Add_Click({
   $configPath = $script:ConfigPath
   if (-not (Test-Path $configPath)) { Log 'config.json not found'; return }
@@ -1897,7 +1747,7 @@ $bConfig.Add_Click({
   $btnClose.Add_Click({ $dlg.Close() })
   [void]$dlg.ShowDialog($form)
 })
-$bExportSess = New-Btn 'Export Sessions' 198 760 150 32
+$bExportSess = New-Btn 'Export Sessions' 198 674 150 32
 $bExportSess.Add_Click({
   $outFile = Join-Path $env:TEMP ('opencode_sessions_' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
   try {
@@ -1908,7 +1758,7 @@ $bExportSess.Add_Click({
     Log "export failed: $($_.Exception.Message)"
   }
 })
-$bImportSess = New-Btn 'Import Sessions' 356 760 150 32
+$bImportSess = New-Btn 'Import Sessions' 356 674 150 32
 $bImportSess.Add_Click({
   $dlg = New-Object Windows.Forms.OpenFileDialog
   $dlg.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
@@ -1920,33 +1770,33 @@ $bImportSess.Add_Click({
     Log "imported $added sessions"
   }
 })
-$bRepair = New-Btn 'Repair Autostart' 514 760 180 32 $C.Yellow
+$bRepair = New-Btn 'Repair Autostart' 514 674 180 32 $C.Yellow
 $bRepair.Add_Click({
   if (-not (Test-Elevated)) { Log 'autostart repair needs the elevated panel'; return }
   if (Repair-BootTask) { Log 'autostart task re-registered (RunLevel Highest)' }
   else { Log 'autostart repair failed (see oc-unlimited-gui.log)' }
 })
-$bSecrets = New-Btn 'Secrets Off OneDrive' 702 760 198 32 $C.Yellow
+$bSecrets = New-Btn 'Secrets Off OneDrive' 702 674 198 32 $C.Yellow
 $bSecrets.Add_Click({ Run-Mgr @('secrets-move') 'move wgcf secrets off OneDrive' })
 
 # --- output card
-New-Card 'Output' 20 808 900 140 $C.Blue | Out-Null
-$bDoctor = New-Btn 'Doctor' 40 820 110 32 $C.Green
+New-Card 'Output' 20 732 900 220 $C.Blue | Out-Null
+$bDoctor = New-Btn 'Doctor' 40 740 110 32 $C.Green
 $bDoctor.Add_Click({ Run-Mgr @('doctor') 'doctor (read-only checks)' })
-$bSupport = New-Btn 'Support Bundle' 158 820 150 32
+$bSupport = New-Btn 'Support Bundle' 158 740 150 32
 $bSupport.Add_Click({ Run-Mgr @('support') 'support bundle' })
-$bRelaunchApp = New-Btn 'Relaunch App' 316 820 150 32 $C.Yellow
+$bRelaunchApp = New-Btn 'Relaunch App' 316 740 150 32 $C.Yellow
 $bRelaunchApp.Add_Click({ Restart-App })
-$bClear = New-Btn 'Clear Output' 720 820 180 32
+$bClear = New-Btn 'Clear Output' 720 740 180 32
 $bClear.Add_Click({ $box.Clear() })
-$bCopyDiag = New-Btn 'Copy Diag' 592 820 120 32
+$bCopyDiag = New-Btn 'Copy Diag' 592 740 120 32
 $bCopyDiag.Add_Click({ Copy-Diagnostics })
-$bCancel = New-Btn 'Cancel' 474 820 110 32
+$bCancel = New-Btn 'Cancel' 474 740 110 32
 $script:CancelBtn = $bCancel
 $bCancel.Add_Click({ Cancel-Pending })
 $lblBusy = New-Object Windows.Forms.Label
 $lblBusy.Text = ''
-$lblBusy.Location = New-Object Drawing.Point(40, 850)
+$lblBusy.Location = New-Object Drawing.Point(40, 770)
 $lblBusy.Size = New-Object Drawing.Size(700, 18)
 $lblBusy.ForeColor = $C.Yellow
 $lblBusy.BackColor = $C.Card
@@ -1955,8 +1805,8 @@ $form.Controls.Add($lblBusy)
 
 $box = New-Object Windows.Forms.TextBox
 $box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.ReadOnly = $true
-$box.Location = New-Object Drawing.Point(40, 872)
-$box.Size = New-Object Drawing.Size(860, 60)
+$box.Location = New-Object Drawing.Point(40, 792)
+$box.Size = New-Object Drawing.Size(860, 152)
 $box.BackColor = $C.Field; $box.ForeColor = $C.Text
 $box.Font = $fontMono; $box.BorderStyle = 'FixedSingle'
 $form.Controls.Add($box)
@@ -4606,15 +4456,9 @@ function Refresh-StatusCore {
   }
   if ($h.ok -eq $false -and -not $h.warp) {
     $dot.ForeColor = $script:C.Yellow
+    $lblState.Text = 'Gateway: STARTING'
     $lblState.ForeColor = $script:C.Yellow
-    if ($h.proxies -and [int]$h.proxies.total -gt 0) {
-      # 503 with a proxy list: usque lane, not the warp pool
-      $lblState.Text = 'Gateway: DEGRADED - usque lane unhealthy'
-      $lblInfo.Text = ('usque proxies {0}/{1} healthy - exits re-register on their own, or press Restart' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
-    } else {
-      $lblState.Text = 'Gateway: STARTING'
-      $lblInfo.Text = "$($h.raw)"
-    }
+    $lblInfo.Text = "$($h.raw)"
     return
   }
   if ($h.ok -eq $false -and $h.warp) {
@@ -4641,9 +4485,6 @@ function Refresh-StatusCore {
     $warpOk = ($h.warp.status -eq 'ready')
     $warpLine = ("WARP {0}  exits={1} active={2} standby={3} cooling={4}" -f $h.warp.status, $h.warp.size, $h.warp.active, $h.warp.standby, $h.warp.cooling)
     if ($tunnel -eq 'Running') { $warpLine += '  [CONFLICT: wgcf tunnel is also up]' }
-  } elseif ($h.proxies -and [int]$h.proxies.total -gt 1) {
-    # gateway egresses through the usque proxy list (healthz has no warp block)
-    $warpLine = ('egress via usque lane: {0}/{1} proxies healthy' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
   } else {
     $warpLine = if ($tunnel -eq 'Running') { 'WARP off (egress via wgcf tunnel)' } else { 'WARP off (system direct route)' }
   }
@@ -4690,7 +4531,7 @@ function Refresh-Status {
 # Get-RecentSessions returns DB *history* (up to 20). Get-ActiveSessions
 # returns only sessions that currently have an open opencode.exe window
 # (matched by -s <id> on the process command line). The picker shows active
-# sessions first (â˜…), then history. Closed tabs leave rows in the DB; use
+# sessions first (★), then history. Closed tabs leave rows in the DB; use
 # "Clear Sessions" to reset the picker.
 function Get-RecentSessions {
   $db = $script:SessionDb
@@ -5018,7 +4859,7 @@ finally:
 }
 
 # populate the session picker from opencode.db read-only history.
-# sessions with an open opencode.exe window OR manually marked are â˜… active.
+# sessions with an open opencode.exe window OR manually marked are ★ active.
 function Populate-SessionPicker {
   $script:PickerState = 'loading'
   $script:PickerDetail = ''
@@ -5085,7 +4926,7 @@ function Session-Label($s, $isActive = $false) {
     if ($ms -lt 0) { $ms = 0 }
     $age = ' (' + ([TimeSpan]::FromMilliseconds($ms)).ToString('dd\.hh\:mm') + ' ago)'
   }
-  $star = if ($isActive) { 'â˜… ' } else { '  ' }
+  $star = if ($isActive) { '★ ' } else { '  ' }
   $bad = ''
   if (-not (Test-SessionModelOk $s)) { $bad = "  [model '$($s.ModelId)' unavailable]" }
   "$star$($s.Title)$age  [$((Short-Id $s.Id))...]$bad"

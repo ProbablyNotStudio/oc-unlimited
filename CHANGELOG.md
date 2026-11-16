@@ -1,3 +1,15 @@
+## v1.13.12 - 2026-11-16
+
+- Panel header shows the truth about all three lanes. The old line read the
+  engine's `/healthz` warp block only, so with the gateway in direct mode it
+  said "WARP off (system direct route)" even while the system WARP client was
+  Connected and carrying the egress. The header now reports live egress from
+  `warp-cli status` (Connected/Connecting/Disconnected/service-stopped), plus
+  a lanes row: wgcf tunnel + fresh-clean count vs target, usque lane on/off
+  with healthy-exit ratio from `usque-pool.json`, and the failover supervisor's
+  current mode from `warp-failover-state.json`. warp-cli and the clean-count
+  scan are cached for 12s so the 3s tick stays cheap.
+
 ## v1.13.11 - 2026-11-16
 
 - warp-reset: daemon pre-flight. When `warp-cli` cannot reach the CloudflareWARP
