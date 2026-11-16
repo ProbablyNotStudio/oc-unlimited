@@ -1,3 +1,11 @@
+## v1.13.15 - 2026-11-16
+
+- Panel: "Direct lane" button next to Test Model - runs the lane #2 probe
+  against the selected model and streams the verdict into the output box.
+- oc2api.ps1: new `direct <model> [tries]` command wrapping
+  tools\direct-lane.ps1 (exit codes pass through: 0 answered, 4 walled,
+  3 reset refused).
+
 ## v1.13.14 - 2026-11-16
 
 - tools\direct-lane.ps1: lane #2 probe. Runs the real `opencode` CLI
