@@ -1671,6 +1671,46 @@ $bBridgeRefresh.Add_Click({
 })
 $script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
 Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+$script:BridgeOn = $false
+$script:BridgePid = $null
+$script:BridgeBtn.Add_Click({
+  if ($script:BridgeOn) {
+    if ($script:BridgePid) {
+      try { Stop-Process -Id $script:BridgePid -Force -ErrorAction SilentlyContinue } catch {}
+      $script:BridgePid = $null
+    } else {
+      Get-NetTCPConnection -LocalPort 18901 -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $script:BridgeOn = $false
+    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+    Log 'gemini-web bridge stopped'
+    return
+  }
+  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
+  if (-not $pyExe) { Log 'python not found - cannot start bridge'; return }
+  $bridgeDir = Join-Path $script:Root '..\gweb-bridge'
+  if (-not (Test-Path -LiteralPath $bridgeDir)) { Log 'gweb-bridge dir not found'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $pyExe
+  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18901'
+  $psi.WorkingDirectory = $bridgeDir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:BridgePid = $p.Id
+    $script:BridgeOn = $true
+    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $true
+    Log 'gemini-web bridge started on 127.0.0.1:18901'
+  } catch {
+    Log "bridge start failed: $($_.Exception.Message)"
+  }
+})
 
 # --- config card
 New-Card 'Config && Sessions' 20 728 900 80 $C.Yellow | Out-Null
