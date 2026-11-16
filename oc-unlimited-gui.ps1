@@ -1674,7 +1674,7 @@ $bBridgeRefresh.Add_Click({
 })
 $script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
 Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
-$script:BridgeAcctLbl = New-Lbl '' 392 678 500 18 $C.Dim
+$script:BridgeAcctLbl = New-Lbl '' 392 678 290 18 $C.Dim
 $script:BridgeOn = $false
 $script:BridgePid = $null
 $script:BridgeBtn.Add_Click({
@@ -1724,8 +1724,15 @@ $script:BridgeBtn.Add_Click({
     Log "bridge start failed: $($_.Exception.Message)"
   }
 })
-$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32
-Set-ToggleStyle $script:AgyBtn 'antigravity' $false
+$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32 $C.Blue
+function Set-AgyStyle([bool]$On) {
+  $dot = [char]0x25CF
+  $b = $script:AgyBtn
+  $b.Text = 'antigravity  ' + $dot + ' ' + $(if ($On) { 'On' } else { 'Off' })
+  $b.Font = $fontBtnS
+  $b.UseVisualStyleBackColor = $false
+}
+Set-AgyStyle $false
 $script:AgyOn = $false
 $script:AgyPid = $null
 $script:AgyBtn.Add_Click({
@@ -1739,7 +1746,7 @@ $script:AgyBtn.Add_Click({
       }
     }
     $script:AgyOn = $false
-    Set-ToggleStyle $script:AgyBtn 'antigravity' $false
+    Set-AgyStyle $false
     Log 'antigravity bridge stopped'
     return
   }
@@ -1760,7 +1767,7 @@ $script:AgyBtn.Add_Click({
     $p = [System.Diagnostics.Process]::Start($psi)
     $script:AgyPid = $p.Id
     $script:AgyOn = $true
-    Set-ToggleStyle $script:AgyBtn 'antigravity' $true
+    Set-AgyStyle $true
     Log 'antigravity bridge started on 127.0.0.1:18902'
     try {
       Start-Sleep -Milliseconds 900
@@ -4683,7 +4690,7 @@ function Refresh-Status {
 # Get-RecentSessions returns DB *history* (up to 20). Get-ActiveSessions
 # returns only sessions that currently have an open opencode.exe window
 # (matched by -s <id> on the process command line). The picker shows active
-# sessions first (★), then history. Closed tabs leave rows in the DB; use
+# sessions first (â˜…), then history. Closed tabs leave rows in the DB; use
 # "Clear Sessions" to reset the picker.
 function Get-RecentSessions {
   $db = $script:SessionDb
@@ -5011,7 +5018,7 @@ finally:
 }
 
 # populate the session picker from opencode.db read-only history.
-# sessions with an open opencode.exe window OR manually marked are ★ active.
+# sessions with an open opencode.exe window OR manually marked are â˜… active.
 function Populate-SessionPicker {
   $script:PickerState = 'loading'
   $script:PickerDetail = ''
@@ -5078,7 +5085,7 @@ function Session-Label($s, $isActive = $false) {
     if ($ms -lt 0) { $ms = 0 }
     $age = ' (' + ([TimeSpan]::FromMilliseconds($ms)).ToString('dd\.hh\:mm') + ' ago)'
   }
-  $star = if ($isActive) { '★ ' } else { '  ' }
+  $star = if ($isActive) { 'â˜… ' } else { '  ' }
   $bad = ''
   if (-not (Test-SessionModelOk $s)) { $bad = "  [model '$($s.ModelId)' unavailable]" }
   "$star$($s.Title)$age  [$((Short-Id $s.Id))...]$bad"

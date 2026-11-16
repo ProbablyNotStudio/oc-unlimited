@@ -1,3 +1,10 @@
+## v1.13.7 - 2026-11-16
+
+- Panel: antigravity toggle text now renders. The 500px-wide empty
+  gemini-web account label overlapped the button and painted over it
+  (earlier-added controls win the paint order); label narrowed to 290px
+  and the antigravity toggle is a filled accent button.
+
 ## v1.13.6 - 2026-11-16
 
 - Panel: antigravity bridge toggle beside the gemini-web bridge.
