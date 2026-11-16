@@ -8518,7 +8518,8 @@ function Reset-WarpRegistrationIdentity {
     # tunnel itself, not on the system route the tunnel no longer owns.
     $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
     $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
-    if ("$settings" -match '(?im)^\(.*?Mode:\s*Proxy\b') {
+    # "Mode: Proxy" (older clients) or "Mode: WarpProxy on port 40000" (current)
+    if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
       $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
     }
     $pre = & curl.exe @traceArgs https://www.cloudflare.com/cdn-cgi/trace 2>$null

@@ -4699,7 +4699,7 @@ function Refresh-StatusCore {
     $warpLine = ('egress via usque lane: {0}/{1} proxies healthy' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
   } elseif ($tunnel -eq 'Running') {
     $warpLine = 'egress via wgcf tunnel (WireGuard)'
-  } elseif ($lane.WarpMode -eq 'Proxy') {
+  } elseif ($lane.WarpMode -match 'Proxy') {
     # WARP client parked in proxy mode: it tunnels for the local SOCKS5
     # listener (default 127.0.0.1:40000) and owns no default route.
     $warpLine = 'egress: WARP SOCKS5 proxy (127.0.0.1:40000)'

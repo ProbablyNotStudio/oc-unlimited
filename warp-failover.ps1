@@ -525,7 +525,7 @@ function Test-WarpProxyLane {
   # Proxy posture health: client connected, mode Proxy, and the tunnel
   # actually carries :40000 traffic (warp=on via the SOCKS5 listener).
   if (-not (Test-WarpConnected)) { return $false }
-  if ((Get-WarpMode) -ne 'Proxy') { return $false }
+  if ((Get-WarpMode) -notmatch 'Proxy') { return $false }
   $probe = Invoke-WarpProxyProbe
   return [bool]($probe.Ok -and $probe.Warp -eq 'on')
 }
@@ -846,7 +846,9 @@ try {
     $svc = Get-WgcfService
     $route = Read-RouteState
 
-    if ($warpConnected -and $warpMode -eq 'Proxy') {
+    # Mode string is client-version dependent: older builds report "Proxy",
+    # current builds report "WarpProxy on port 40000". Match the substring.
+    if ($warpConnected -and $warpMode -match 'Proxy') {
       # v1.13.16 warp-proxy posture: the client parks in SOCKS5 proxy mode and
       # ONLY traffic aimed at 127.0.0.1:40000 rides the tunnel (the engine's
       # egress entry). The wgcf/full-tunnel ladders below must never fire from

@@ -1,3 +1,13 @@
+## v1.13.17 - 2026-11-17
+
+- Fix: warp-cli mode string mismatch. Current client builds report proxy
+  posture as `Mode: WarpProxy on port 40000`, not `Mode: Proxy` - the
+  supervisor's warp-proxy branch never matched, fell through to the wgcf
+  ladder and churned the tunnel (SOCKS5 listener flap, engine saw
+  "proxy unavailable"). All mode checks now match the `Proxy` substring
+  (warp-failover.ps1 branch + Test-WarpProxyLane, panel egress line,
+  warp-reset traceArgs).
+
 ## v1.13.16 - 2026-11-17
 
 - WARP proxy posture (openhop steal #1): the system WARP client parks in
