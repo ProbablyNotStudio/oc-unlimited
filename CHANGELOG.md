@@ -1,3 +1,13 @@
+## v1.13.11 - 2026-11-16
+
+- warp-reset: daemon pre-flight. When `warp-cli` cannot reach the CloudflareWARP
+  daemon, `warp-reset` now refuses instantly and records nothing - such attempts
+  make zero registration-API calls, so they are not churn and must never consume
+  the 4/hour failure cap. Previously four daemon-down attempts saturated the cap
+  and blocked the productive reset for the rest of the hour (2026-11-16 19:13).
+  The absolute 12/hour ceiling is unchanged and counts only attempts that
+  actually churned; the failed tier keeps guarding real connect-fail loops.
+
 ## v1.13.10 - 2026-11-16
 
 - Router watchdog: the route supervisor (`warp-failover.ps1`) now keeps the

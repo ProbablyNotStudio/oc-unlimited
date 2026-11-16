@@ -8467,6 +8467,18 @@ function Reset-WarpRegistrationIdentity {
   $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'warp-cli.exe not found'; return $null }
 
+  # Pre-flight: the daemon is the only thing that talks to Cloudflare's
+  # registration API. If warp-cli cannot reach it, no churn is possible -
+  # refuse instantly and record nothing, so doomed attempts never consume
+  # the failure cap (a daemon-down streak once saturated it and blocked the
+  # productive reset for the rest of the hour). The tunnel lock is taken
+  # after this check; a dead daemon cannot hold it.
+  $preFlight = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  if ("$preFlight" -notmatch 'Status update:') {
+    Write-Warn 'warp-reset: WARP daemon unreachable; nothing to reset (no attempt recorded)'
+    return $null
+  }
+
   $statePath = Join-Path $root 'warp-reset-state.json'
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   $hist = @()
