@@ -1671,6 +1671,7 @@ $bBridgeRefresh.Add_Click({
 })
 $script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
 Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+$script:BridgeAcctLbl = New-Lbl '' 392 678 500 18 $C.Dim
 $script:BridgeOn = $false
 $script:BridgePid = $null
 $script:BridgeBtn.Add_Click({
@@ -1685,6 +1686,7 @@ $script:BridgeBtn.Add_Click({
     }
     $script:BridgeOn = $false
     Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+    $script:BridgeAcctLbl.Text = ''
     Log 'gemini-web bridge stopped'
     return
   }
@@ -1707,6 +1709,13 @@ $script:BridgeBtn.Add_Click({
     $script:BridgeOn = $true
     Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $true
     Log 'gemini-web bridge started on 127.0.0.1:18901'
+    try {
+      Start-Sleep -Milliseconds 600
+      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18901/account' -TimeoutSec 2 -ErrorAction Stop
+      $script:BridgeAcctLbl.Text = "PSID: ...$($acct.psid_suffix) ($($acct.psid_len)) | PSIDTS: ...$($acct.psidts_suffix) ($($acct.psidts_len))"
+    } catch {
+      $script:BridgeAcctLbl.Text = 'account: (pending)'
+    }
   } catch {
     Log "bridge start failed: $($_.Exception.Message)"
   }
