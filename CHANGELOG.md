@@ -1,3 +1,32 @@
+## v1.13.20 - 2026-11-17
+
+- openhop `NoRealIpError` refusals closed without patching openhop: its
+  `zen_proxy` refuses OpenCode traffic the instant the App-Only WARP SOCKS5
+  listener (`127.0.0.1:40000`) does not answer, and that listener is unbound
+  for a beat while WARP rebinds it around a hop - so requests landing in that
+  beat were dropped even though the tunnel was seconds from working.
+- `tools\openhop-wait\zen_proxy_wait.py` wraps `zen_proxy._open_warp_direct`
+  with a bounded retry (default 20 s, `OUC_WARP_PROXY_WAIT_SEC`, clamped
+  2-60 s; 0.25 s backoff capped at 1 s). A refusal that reports a real leak
+  (`leaking the real IP`) is never retried, and when the budget runs out the
+  original `NoRealIpError` propagates, so fail-closed behaviour is unchanged.
+- `tools\openhop-wait\sitecustomize.py` installs one `sys.meta_path` finder
+  that only claims the name `zen_proxy` and patches the module after its own
+  code has run. It lives in the user's site-packages, not in openhop's tree,
+  because `openhop_app._deploy_scripts_and_shims()` re-copies every worker
+  script out of the PyInstaller bundle on each launch/repair and would
+  overwrite an edited `scripts\zen_proxy.py`.
+- `tools\openhop-patch.ps1 -Status|-Install|-Uninstall|-Test [-Deep]` manages
+  it: status shows installed/active/keeper-pid/worker version, install backs
+  up a third-party `sitecustomize.py` if one exists, and `-Test` runs the
+  wrapper in an isolated temp dir with a fake `zen_proxy` (patched on import,
+  waited ~2.75 s for a 2 s budget, 5 attempts, leak refusal immediate,
+  re-wrap idempotent). `-Deep` also imports the real `zen_proxy` and asserts
+  the wrapper landed.
+- The running keeper holds the old module in memory; the wrapper loads on its
+  next start (openhop restart or reboot). Nothing in openhop was modified and
+  nothing restarted to install it.
+
 ## v1.13.19 - 2026-11-17
 
 - tools\council.ps1: default route moved off the local WARP gateway. Seats
