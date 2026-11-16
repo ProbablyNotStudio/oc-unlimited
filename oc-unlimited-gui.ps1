@@ -1724,6 +1724,55 @@ $script:BridgeBtn.Add_Click({
     Log "bridge start failed: $($_.Exception.Message)"
   }
 })
+$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32
+Set-ToggleStyle $script:AgyBtn 'antigravity' $false
+$script:AgyOn = $false
+$script:AgyPid = $null
+$script:AgyBtn.Add_Click({
+  if ($script:AgyOn) {
+    if ($script:AgyPid) {
+      try { Stop-Process -Id $script:AgyPid -Force -ErrorAction SilentlyContinue } catch {}
+      $script:AgyPid = $null
+    } else {
+      Get-NetTCPConnection -LocalPort 18902 -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $script:AgyOn = $false
+    Set-ToggleStyle $script:AgyBtn 'antigravity' $false
+    Log 'antigravity bridge stopped'
+    return
+  }
+  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
+  if (-not $pyExe) { Log 'python not found - cannot start antigravity bridge'; return }
+  $agyDir = Join-Path $script:Root '..\antigravity-bridge'
+  if (-not (Test-Path -LiteralPath $agyDir)) { Log 'antigravity-bridge dir not found'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $pyExe
+  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18902'
+  $psi.WorkingDirectory = $agyDir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:AgyPid = $p.Id
+    $script:AgyOn = $true
+    Set-ToggleStyle $script:AgyBtn 'antigravity' $true
+    Log 'antigravity bridge started on 127.0.0.1:18902'
+    try {
+      Start-Sleep -Milliseconds 900
+      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18902/account' -TimeoutSec 3 -ErrorAction Stop
+      Log "antigravity account: $($acct.email) [$($acct.project)]"
+    } catch {
+      Log 'antigravity account: (pending)'
+    }
+  } catch {
+    Log "antigravity bridge start failed: $($_.Exception.Message)"
+  }
+})
 
 # --- config card
 New-Card 'Config && Sessions' 20 728 900 80 $C.Yellow | Out-Null
@@ -4550,9 +4599,15 @@ function Refresh-StatusCore {
   }
   if ($h.ok -eq $false -and -not $h.warp) {
     $dot.ForeColor = $script:C.Yellow
-    $lblState.Text = 'Gateway: STARTING'
     $lblState.ForeColor = $script:C.Yellow
-    $lblInfo.Text = "$($h.raw)"
+    if ($h.proxies -and [int]$h.proxies.total -gt 0) {
+      # 503 with a proxy list: usque lane, not the warp pool
+      $lblState.Text = 'Gateway: DEGRADED - usque lane unhealthy'
+      $lblInfo.Text = ('usque proxies {0}/{1} healthy - exits re-register on their own, or press Restart' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
+    } else {
+      $lblState.Text = 'Gateway: STARTING'
+      $lblInfo.Text = "$($h.raw)"
+    }
     return
   }
   if ($h.ok -eq $false -and $h.warp) {
@@ -4579,6 +4634,9 @@ function Refresh-StatusCore {
     $warpOk = ($h.warp.status -eq 'ready')
     $warpLine = ("WARP {0}  exits={1} active={2} standby={3} cooling={4}" -f $h.warp.status, $h.warp.size, $h.warp.active, $h.warp.standby, $h.warp.cooling)
     if ($tunnel -eq 'Running') { $warpLine += '  [CONFLICT: wgcf tunnel is also up]' }
+  } elseif ($h.proxies -and [int]$h.proxies.total -gt 1) {
+    # gateway egresses through the usque proxy list (healthz has no warp block)
+    $warpLine = ('egress via usque lane: {0}/{1} proxies healthy' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
   } else {
     $warpLine = if ($tunnel -eq 'Running') { 'WARP off (egress via wgcf tunnel)' } else { 'WARP off (system direct route)' }
   }
