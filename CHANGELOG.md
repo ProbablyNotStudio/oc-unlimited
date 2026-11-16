@@ -1,3 +1,22 @@
+## v1.13.6 - 2026-11-16
+
+- Panel: antigravity bridge toggle beside the gemini-web bridge.
+- Panel header is now lane-aware in real time: when the gateway egresses
+  through the usque proxy list (healthz has no `warp` block but
+  `proxies.total > 1`) the status line reads "egress via usque lane: N/M
+  proxies healthy" instead of the wrong "WARP off (system direct route)".
+- A 503 with a proxy list now shows "Gateway: DEGRADED - usque lane
+  unhealthy" with the healthy/total counts (previously mislabeled
+  "Gateway: STARTING" forever, since that branch assumed the warp pool).
+
+## v1.13.5 - 2026-11-16
+
+- Panel: show gemini-web account email (profile identity) beside bridge.
+
+## v1.13.4 - 2026-11-16
+
+- Panel: show gemini-web bridge account suffix beside toggle.
+
 ## v1.13.3 - 2026-11-16
 
 - `warp-reset` cap is now outcome-based: only FAILED resets (probe still 429
