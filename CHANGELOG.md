@@ -1,3 +1,16 @@
+## v1.13.13 - 2026-11-16
+
+- Restore the v1.13.12 panel header (live egress + lanes row) and the gemini-web
+  bridge card, both lost when a `safe-patch apply` ran with the default `stage`
+  directory left stale: the gate promoted a pre-bridge `stage\oc-unlimited-gui.ps1`
+  over the edited live file and the result was committed as v1.13.12. Recovered
+  from the promote-time backup; nothing else in that commit survives review.
+- tools\safe-patch.ps1: stale-stage guard. In apply mode the wrapper now refuses
+  (exit 1) when a stage copy is older than the live file it would overwrite -
+  that combination can only revert newer work. `-Force` overrides deliberately;
+  the edit-the-stage-copy workflow is unaffected because editing makes the stage
+  copy newer than live.
+
 ## v1.13.12 - 2026-11-16
 
 - Panel header shows the truth about all three lanes. The old line read the
