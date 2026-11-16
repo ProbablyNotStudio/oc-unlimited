@@ -1,4 +1,4 @@
-## v1.13.1 - 2026-11-16
+## v1.13.3 - 2026-11-16
 
 - `warp-reset` cap is now outcome-based: only FAILED resets (probe still 429
   or errored after the new identity, or no tunnel egress) count toward the
@@ -6,8 +6,21 @@
   are limited only by an absolute 12/hour ceiling (registration churn is what
   Cloudflare flags). State file entries are `{ts, ok}` now; legacy bare
   timestamps are treated as ok so history never trips the failure cap.
+  The not-connected failure path now records `{ts, ok=false}` too — the
+  registration delete+new has already happened by then, so an unrecoverable
+  warp-cli can no longer churn registrations with zero cap accounting.
   Rationale: a fresh identity bucket burns in ~10-15 min of heavy use, so a
   flat 4/hour cap ran dry exactly when the feature was working.
+- `warp-reset-state.json` added to `.gitignore` (runtime state).
+
+## v1.13.2 - 2026-11-16
+
+- Panel: the gemini-web bridge toggle now actually starts/stops uvicorn
+  instead of flipping state only.
+
+## v1.13.1 - 2026-11-16
+
+- Panel: gemini-web bridge refresh button.
 
 ## v1.13.0 - 2026-11-16
 
