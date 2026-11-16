@@ -987,6 +987,13 @@ foreach ($pair in @(
   $x += ($pair.W + 8)
 }
 
+# Desktop unlock: clears the OpenCode Desktop LOCAL free-limit lock from
+# drafts.sqlite (state rows). That lock outlives the real upstream wall and
+# keeps the app blocked even when the upstream serves again - UI state
+# repair, never quota bypass.
+$bUnlock = New-Btn 'Unlock Desktop' 590 554 130 32
+$bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
+
 # Usque lane toggle: swaps the gateway between its internal WARP pool and the
 # usque MASQUE/TCP-443 exits, the only egress that works on networks dropping
 # WireGuard UDP 2408. Start sets auto=true (supervisor keeps it up); stop sets
@@ -4545,7 +4552,7 @@ function Copy-Diagnostics {
 # (process spawn) and the wgcf clean inventory (directory scan) are too heavy
 # for every 3 s tick, so they refresh at most every 12 s and are cached; the
 # service check rides the same slow cadence.
-$script:LaneStatus = @{ At = [DateTime]::MinValue; WarpCli = '?'; WarpSvc = '?'; Clean = $null }
+$script:LaneStatus = @{ At = [DateTime]::MinValue; WarpCli = '?'; WarpSvc = '?'; Clean = $null; WarpMode = '?' }
 function Get-LaneStatus {
   $now = [DateTime]::Now
   if (($now - $script:LaneStatus.At).TotalMilliseconds -ge 12000) {
@@ -4557,6 +4564,12 @@ function Get-LaneStatus {
       elseif ($ws -match 'Status update:\s*Connecting') { $script:LaneStatus.WarpCli = 'Connecting' }
       elseif ($ws -match 'Status update:') { $script:LaneStatus.WarpCli = 'Disconnected' }
       else { $script:LaneStatus.WarpCli = 'unreachable' }
+      # Tunnel mode (Warp/Proxy/...) decides what the egress line should say:
+      # Proxy means the client tunnels into a local SOCKS5 listener, not the
+      # default route, so "system WARP client (Connected)" would be a lie.
+      $wsm = try { (& $warpExe --accept-tos settings 2>&1 | Out-String) } catch { '' }
+      if ($wsm -match '(?im)^\(.*?\)\s*Mode:\s*([^\r\n]+)') { $script:LaneStatus.WarpMode = $Matches[1].Trim() }
+      else { $script:LaneStatus.WarpMode = '?' }
     } else { $script:LaneStatus.WarpCli = 'n/a' }
     $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
     $script:LaneStatus.WarpSvc = if ($svc) { $svc.Status.ToString() } else { 'Missing' }
@@ -4686,6 +4699,10 @@ function Refresh-StatusCore {
     $warpLine = ('egress via usque lane: {0}/{1} proxies healthy' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
   } elseif ($tunnel -eq 'Running') {
     $warpLine = 'egress via wgcf tunnel (WireGuard)'
+  } elseif ($lane.WarpMode -eq 'Proxy') {
+    # WARP client parked in proxy mode: it tunnels for the local SOCKS5
+    # listener (default 127.0.0.1:40000) and owns no default route.
+    $warpLine = 'egress: WARP SOCKS5 proxy (127.0.0.1:40000)'
   } else {
     # No engine pool, no usque list, no wgcf tunnel: the gateway egresses
     # "direct", which rides the system WARP client when it is Connected.

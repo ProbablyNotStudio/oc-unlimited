@@ -6363,7 +6363,7 @@ function Invoke-SessionResume {
 $script:StateMachines = @(
   [pscustomobject]@{ Name = 'gateway';         Scope = 'engine';     States = @('stopped', 'starting', 'ready', 'draining', 'degraded');                 Summary = 'gateway process and /healthz readiness' }
   [pscustomobject]@{ Name = 'wgcfTunnel';      Scope = 'engine';     States = @('active', 'stale', 'none');                                                Summary = 'WireGuard account tunnel vs warp-cli' }
-  [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'degraded', 'unknown');                                    Summary = 'warp-failover route ownership' }
+  [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'warp-proxy', 'warp-proxy-degraded', 'degraded', 'unknown'); Summary = 'warp-failover route ownership' }
   [pscustomobject]@{ Name = 'inventory';       Scope = 'engine';     States = @('healthy', 'refill-due', 'sweeping');                                      Summary = 'clean wgcf account pool' }
   [pscustomobject]@{ Name = 'queue';           Scope = 'engine';     States = @('off', 'listening', 'busy', 'overflow');                                   Summary = 'node queue proxy' }
   [pscustomobject]@{ Name = 'scheduler';       Scope = 'panel';      States = @('off', 'idle', 'due', 'rotating');                                         Summary = 'direct-lane wgcf rotation scheduler' }
@@ -6467,13 +6467,20 @@ function Get-StateSnapshot {
   $routeMode = [string](& $sig 'RouteMode' 'unknown')
   $routeFail = [int](& $sig 'RouteFailures' 0)
   $routeState = switch ($routeMode) {
-    'wgcf'          { 'wgcf' }
-    'warp'          { 'warp' }
-    'degraded'      { 'degraded' }
-    'wgcf-degraded' { 'degraded' }
-    default         { 'unknown' }
+    'wgcf'                { 'wgcf' }
+    'warp'                { 'warp' }
+    'warp-proxy'          { 'warp-proxy' }
+    'warp-proxy-degraded' { 'warp-proxy-degraded' }
+    'degraded'            { 'degraded' }
+    'wgcf-degraded'       { 'degraded' }
+    default               { 'unknown' }
   }
-  $routeNext = if ($routeState -eq 'degraded') { 'oc2api.ps1 warp-diag' } elseif ($routeState -eq 'unknown') { 'run warp-failover.ps1 once' } else { '' }
+  $routeNext = switch ($routeState) {
+    'degraded'            { 'oc2api.ps1 warp-diag' }
+    'warp-proxy-degraded' { 'check warp-cli status; probe socks5h://127.0.0.1:40000' }
+    'unknown'             { 'run warp-failover.ps1 once' }
+    default               { '' }
+  }
   [void]$machines.Add((New-MachineState 'route' $routeState ("mode {0}, failures {1}" -f $routeMode, $routeFail) $routeNext))
 
   $clean = [int](& $sig 'Clean' 0)
@@ -8505,7 +8512,16 @@ function Reset-WarpRegistrationIdentity {
     return $null
   }
   try {
-    $pre = & curl.exe -sS --noproxy '*' --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    # Proxy posture (v1.13.16): with the client parked in SOCKS5 proxy mode a
+    # direct trace leaves from the HOME ip with warp=off - by design. Verify
+    # through the local listener instead so the outcome is judged on the
+    # tunnel itself, not on the system route the tunnel no longer owns.
+    $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    if ("$settings" -match '(?im)^\(.*?Mode:\s*Proxy\b') {
+      $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
+    }
+    $pre = & curl.exe @traceArgs https://www.cloudflare.com/cdn-cgi/trace 2>$null
     $preIp = if ("$pre" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
 
     Write-Info 'warp-reset: deleting the WARP registration...'
@@ -8551,7 +8567,7 @@ function Reset-WarpRegistrationIdentity {
       return $null
     }
 
-    $post = & curl.exe -sS --noproxy '*' --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    $post = & curl.exe @traceArgs https://www.cloudflare.com/cdn-cgi/trace 2>$null
     $postIp = if ("$post" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
     $warpOn = ("$post" -match 'warp=on')
 
@@ -9067,6 +9083,17 @@ switch ($cmd) {
     exit 0
   }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'desktop-unlock' {
+    # Clear the OpenCode Desktop LOCAL free-limit lock (drafts.sqlite state
+    # rows). That lock outlives the real upstream wall; this is UI state
+    # repair, never quota bypass. Exit 0 = cleared / nothing to do, 2 = error.
+    $unlock = Join-Path $root 'tools\desktop-unlock.mjs'
+    if (-not (Test-Path -LiteralPath $unlock)) { Write-Err "desktop-unlock: tools\desktop-unlock.mjs missing"; exit 2 }
+    $unlockArgs = @($unlock)
+    if ($rest -contains '--dry-run') { $unlockArgs += '--dry-run' }
+    & node @unlockArgs
+    exit $LASTEXITCODE
+  }
   'warp-reset' {
     # Registration reset: a brand-new WARP device identity clears the upstream
     # free-usage wall when the gateway rides the system WARP client. Capped
@@ -9516,7 +9543,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

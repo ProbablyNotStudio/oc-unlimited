@@ -499,6 +499,37 @@ function Test-WarpHealthy {
   return [bool]($probe.Ok -and $probe.Warp -eq 'on')
 }
 
+function Invoke-WarpProxyProbe {
+  # Proxy-mode egress check: traffic only rides the tunnel when it is aimed at
+  # the local SOCKS5 listener (default 127.0.0.1:40000). A direct trace from
+  # this posture reports the HOME ip with warp=off - that is the design, not a
+  # leak - so the lane can only be judged through the listener itself.
+  $port = if ($env:OC_WARP_PROXY_PORT) { $env:OC_WARP_PROXY_PORT } else { '40000' }
+  try {
+    $lines = & curl.exe -sS -x ("socks5h://127.0.0.1:" + $port) --connect-timeout 5 --max-time 9 $ProbeUrl 2>&1
+    $exitCode = $LASTEXITCODE
+  } catch {
+    return [pscustomobject]@{ Ok = $false; Ip = ''; Warp = '' }
+  }
+  if ($exitCode -ne 0) { return [pscustomobject]@{ Ok = $false; Ip = ''; Warp = '' } }
+  $body = (($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String))
+  $ip = ''
+  $warp = ''
+  if ($body -match '(?m)^ip=(.+)$') { $ip = $Matches[1].Trim() }
+  if ($body -match '(?m)^warp=(.+)$') { $warp = $Matches[1].Trim() }
+  if ($ip) { return [pscustomobject]@{ Ok = $true; Ip = $ip; Warp = $warp } }
+  return [pscustomobject]@{ Ok = $false; Ip = ''; Warp = '' }
+}
+
+function Test-WarpProxyLane {
+  # Proxy posture health: client connected, mode Proxy, and the tunnel
+  # actually carries :40000 traffic (warp=on via the SOCKS5 listener).
+  if (-not (Test-WarpConnected)) { return $false }
+  if ((Get-WarpMode) -ne 'Proxy') { return $false }
+  $probe = Invoke-WarpProxyProbe
+  return [bool]($probe.Ok -and $probe.Warp -eq 'on')
+}
+
 function Save-RouteState([string]$Mode, [int]$Failures = 0, [int64]$LastRecovery = 0) {
   $state = [ordered]@{
     mode = $Mode
@@ -736,6 +767,7 @@ try {
   $state = Read-RouteState
   $failures = [int]$state.failures
   $lastRecovery = [int64]$state.last_recovery
+  $script:ProxyFixups = 0
 
   if ($ForceFallbackTest) {
     Remove-Item -LiteralPath (Join-Path $Root 'warp-failover-test.request') -Force -ErrorAction SilentlyContinue
@@ -814,7 +846,47 @@ try {
     $svc = Get-WgcfService
     $route = Read-RouteState
 
-    if ($warpConnected -and $warpMode -match 'WarpWithDnsOverHttps|WarpWithDnsOverTls|TunnelOnly|^warp$') {
+    if ($warpConnected -and $warpMode -eq 'Proxy') {
+      # v1.13.16 warp-proxy posture: the client parks in SOCKS5 proxy mode and
+      # ONLY traffic aimed at 127.0.0.1:40000 rides the tunnel (the engine's
+      # egress entry). The wgcf/full-tunnel ladders below must never fire from
+      # here: WireGuard UDP is structurally dead on this network, and
+      # Restore-WgcfPrimary parks in exactly this mode, so "restoring" would
+      # fight the posture instead of fixing it.
+      if (Test-WarpProxyLane) {
+        if ($script:ProxyFixups) {
+          Write-RouteLog 'WARP proxy lane recovered'
+          $script:ProxyFixups = 0
+        }
+        Save-RouteState 'warp-proxy' 0 0
+      } else {
+        $script:ProxyFixups = ([int]$script:ProxyFixups) + 1
+        Write-RouteLog ("WARP proxy lane unhealthy via 127.0.0.1:40000 (strike {0})" -f $script:ProxyFixups)
+        switch ($script:ProxyFixups) {
+          1 { [void](Invoke-WarpCli @('connect')) }
+          2 {
+            [void](Invoke-WarpCli @('disconnect'))
+            Start-Sleep -Seconds 2
+            [void](Invoke-WarpCli @('connect'))
+          }
+          default {
+            # Escalate once per streak: re-roll the tunnel key-pair (fresh /64)
+            # while keeping the registration - registration churn is
+            # warp-reset's job and stays capped there.
+            [void](Invoke-WarpCli @('tunnel', 'rotate-keys'))
+            Start-Sleep -Seconds 2
+            [void](Invoke-WarpCli @('connect'))
+            $script:ProxyFixups = 0
+          }
+        }
+        if ((Wait-WarpState $true 30) -and (Test-WarpProxyLane)) {
+          $script:ProxyFixups = 0
+          Save-RouteState 'warp-proxy' 0 0
+        } else {
+          Save-RouteState 'warp-proxy-degraded' $script:ProxyFixups 0
+        }
+      }
+    } elseif ($warpConnected -and $warpMode -match 'WarpWithDnsOverHttps|WarpWithDnsOverTls|TunnelOnly|^warp$') {
       if (Test-WarpHealthy) {
         $lastRecovery = [int64]$route.last_recovery
         $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()

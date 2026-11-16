@@ -1,3 +1,34 @@
+## v1.13.16 - 2026-11-17
+
+- WARP proxy posture (openhop steal #1): the system WARP client parks in
+  `warp-cli mode proxy` and tunnels for its local SOCKS5 listener
+  (127.0.0.1:40000); the gateway egresses through
+  `proxies: ["socks5://127.0.0.1:40000"]` instead of full-tunnel default
+  routing. Scoped egress - only the engine rides WARP, the rest of the PC
+  keeps the home IP.
+- warp-failover.ps1: proxy-aware supervisor. New first branch keeps the
+  lane alive (connect / disconnect+connect / `tunnel rotate-keys`
+  escalation ladder - fresh key-pair, same registration), parks in
+  `warp-proxy` / `warp-proxy-degraded` and never fires the wgcf or
+  full-tunnel fallback ladders from proxy posture. New
+  Invoke-WarpProxyProbe / Test-WarpProxyLane verify egress through
+  socks5h://127.0.0.1:40000, not the system route.
+- oc2api.ps1: warp-reset trace verification is proxy-aware (in Proxy mode
+  the cdn-cgi/trace probe runs through the SOCKS5 listener, so warp=on is
+  read honestly instead of failing on the direct route); `state` knows
+  the warp-proxy / warp-proxy-degraded route states.
+- oc2api.ps1: new `desktop-unlock [--dry-run]` command - clears the
+  OpenCode Desktop LOCAL free-limit lock (drafts.sqlite state rows
+  free-limit / go-upsell / %free%limit%). That lock outlives the real
+  upstream wall and keeps the app blocked even when upstream serves
+  again; UI-state repair, never quota bypass.
+- tools\desktop-unlock.mjs: node:sqlite implementation (WAL-safe while
+  the Desktop app runs; never touches history or the session DB).
+- Panel: egress line reports "WARP SOCKS5 proxy (127.0.0.1:40000)" when
+  the client is parked in proxy mode (Get-LaneStatus now caches the
+  warp-cli mode); new "Unlock Desktop" button in the Direct-client WARP
+  card runs `desktop-unlock`.
+
 ## v1.13.15 - 2026-11-16
 
 - Panel: "Direct lane" button next to Test Model - runs the lane #2 probe
