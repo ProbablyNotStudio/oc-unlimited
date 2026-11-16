@@ -2861,7 +2861,7 @@ function Run-Mgr {
       # An account pick is the interactive path: it must not sit behind a long
       # rotation/refill in FIFO order. The engine now makes the running sweep
       # yield as soon as it sees the pick, so run these first once it exits.
-      $prio = ($CmdArgs.Count -gt 0 -and (@('wgcf-use', 'wgcf-next', 'wgcf-resume') -contains ([string]$CmdArgs[0]).ToLower()))
+      $prio = ($CmdArgs.Count -gt 0 -and (@('wgcf-use', 'wgcf-next', 'wgcf-resume', 'warp-reset') -contains ([string]$CmdArgs[0]).ToLower()))
       $entry = [pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig; Priority = $prio; Background = [bool]$Background; Owner = $Owner }
       if ($prio) {
         $at = 0
@@ -4248,8 +4248,12 @@ function Maybe-FreeUsageResume {
         }
         [void](Enter-EgressRecovery -Owner 'free-usage' -ErrorTsMs $blockSig.ErrorTsMs -Preempt)
         $m = Get-SelectedModel
-        Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0}, retry backoff {1}s)' -f $m, $script:FreeUsageRotateGapCur)
-        Run-Mgr @('wgcf-next', $m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage'
+        # wgcf accounts are the preferred rotation (own tunnel, no churn);
+        # with none clean, a WARP registration reset re-mints the identity the
+        # upstream wall keys on - the only lever left that actually clears it.
+        $rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }
+        Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0} via {1}, retry backoff {2}s)' -f $m, $rotCmd, $script:FreeUsageRotateGapCur)
+        Run-Mgr @($rotCmd, $m) ("free-usage: rotate for clean block ({0} via {1})" -f $m, $rotCmd) -Background -Owner 'free-usage'
       }
       return
       }

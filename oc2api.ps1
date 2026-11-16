@@ -8360,6 +8360,78 @@ function Invoke-WarpCliBounded {
   finally { try { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue } catch {} }
 }
 
+function Reset-WarpRegistrationIdentity {
+  # A registration reset (delete + new) mints a brand-new WARP device identity.
+  # When the gateway rides the system WARP client (warp.enabled=false), the
+  # upstream free-usage wall keys on that identity, so a reset clears the wall
+  # without waiting out the Retry-After. Bounded waits, a hard hourly cap
+  # (registration churn is what Cloudflare flags), and the wgcf tunnel lock so
+  # the route supervisor and the wgcf machinery never fight us mid-cycle.
+  param([string]$Model = '')
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'warp-cli.exe not found'; return $null }
+
+  $statePath = Join-Path $root 'warp-reset-state.json'
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $hist = @()
+  try {
+    if (Test-Path -LiteralPath $statePath) { $hist = @((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)) }
+  } catch { $hist = @() }
+  $hist = @($hist | Where-Object { $_ -gt ($now - 3600) })
+  if ($hist.Count -ge 4) {
+    Write-Warn ('warp-reset: hourly cap reached ({0}/4); refusing further registration churn' -f $hist.Count)
+    return $null
+  }
+
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-reset')) {
+    Write-Err 'wgcf tunnel is busy; not resetting the WARP registration'
+    return $null
+  }
+  try {
+    $pre = & curl.exe -sS --noproxy '*' --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    $preIp = if ("$pre" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
+
+    Write-Info 'warp-reset: deleting the WARP registration...'
+    [void](Invoke-WarpCliBounded -CliArgs @('registration', 'delete') -TimeoutSec 15)
+    Start-Sleep -Seconds 1
+    Write-Info 'warp-reset: registering a new WARP identity...'
+    [void](Invoke-WarpCliBounded -CliArgs @('registration', 'new') -TimeoutSec 30)
+    Start-Sleep -Seconds 1
+
+    $connected = $false
+    $deadline = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $deadline) {
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 8)
+      Start-Sleep -Seconds 2
+      $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+      if ($st -match 'Status update:\s*Connected') { $connected = $true; break }
+    }
+    if (-not $connected) {
+      Write-Err 'warp-reset: WARP did not come back Connected; the route supervisor will retry'
+      return $null
+    }
+
+    $post = & curl.exe -sS --noproxy '*' --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    $postIp = if ("$post" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
+    $warpOn = ("$post" -match 'warp=on')
+
+    $hist += $now
+    try {
+      [IO.File]::WriteAllText($statePath, (@($hist | Select-Object -Last 8) | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+
+    Write-Ok ('warp-reset: new WARP identity live (egress {0} -> {1}, warp=on: {2})' -f $preIp, $postIp, $warpOn)
+
+    $probe = ''
+    if ($Model) {
+      Write-Info ('warp-reset: probing {0}...' -f $Model)
+      $probe = Test-ChatRaw $Model
+      Write-Info ('warp-reset: probe {0} -> {1}' -f $Model, $probe)
+    }
+    return [pscustomobject]@{ Reset = $true; PreIp = $preIp; PostIp = $postIp; WarpOn = $warpOn; Probe = $probe }
+  } finally { Exit-WgcfTunnelLock }
+}
+
 function Stop-UsquePool {
   $state = Read-UsqueState
   if (-not $state) { Write-Info 'usque lane is not configured'; return $true }
@@ -8850,6 +8922,16 @@ switch ($cmd) {
     exit 0
   }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'warp-reset' {
+    # Registration reset: a brand-new WARP device identity clears the upstream
+    # free-usage wall when the gateway rides the system WARP client. Capped
+    # 4/hour, tunnel-locked, never leaves the tunnel down. Optional model
+    # argument reports open/walled after the reset. Exit 3 = nothing done
+    # (cap reached, lock busy, or WARP did not come back).
+    $m = $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { '' })
+    $res = Reset-WarpRegistrationIdentity -Model $m
+    if ($res) { exit 0 } else { exit 3 }
+  }
   'testall' {
     if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
     $list = Get-ModelList

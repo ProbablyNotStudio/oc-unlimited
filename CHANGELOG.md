@@ -1,3 +1,16 @@
+## v1.13.0 - 2026-11-16
+
+- New `warp-reset [model]` command: deletes and re-registers the system WARP
+  client identity, then reconnects and (optionally) probes a model. The
+  upstream free-usage wall keys on the WARP registration identity when the
+  gateway rides the system client (`warp.enabled=false`), so a reset re-mints
+  the one thing the wall counts - the panel's free-usage ladder now falls back
+  to it whenever the wgcf clean pool is empty (prefers `wgcf-next` first).
+  Guardrails: hourly cap of 4 resets (state in `warp-reset-state.json`), the
+  wgcf tunnel lock so the route supervisor never fights a reset mid-cycle,
+  bounded waits, and a pre/post egress trace so the log shows the exact
+  identity change. Never needs elevation; never touches the wgcf tunnel.
+
 ## v1.12.9 - 2026-11-16
 
 - The route supervisor no longer overrides a user-pinned WARP mode.

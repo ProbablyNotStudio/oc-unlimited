@@ -2171,6 +2171,7 @@ Describe 'panel free-usage rotation backoff' {
     return [bool]$script:CleanEgress
   }
   function Get-WgcfRotationEpoch { return [int64]$script:RotEpoch }
+  function Get-WgcfCleanCount { return [int]$script:WgcfCleanCount }
   function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
   function Test-EgressRecoveryActive { return $false }
   function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0, [switch]$Preempt) return $true }
@@ -2178,7 +2179,7 @@ Describe 'panel free-usage rotation backoff' {
   function Clear-FreeUsageYield {}
   function Run-Mgr {
     param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
-    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -eq 'wgcf-next') { [void]$script:RotateRequests.Add($Label) }
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
   }
   function Start-FreeUsageResume { param([string]$Dir, [string]$SessionId, [string]$Prompt) return $true }
   . ([scriptblock]::Create($fdefs))
@@ -2207,6 +2208,7 @@ Describe 'panel free-usage rotation backoff' {
     $script:CleanBasics = $true
     $script:CleanEgress = $false
     $script:RotEpoch = [int64]1000
+    $script:WgcfCleanCount = 1
     $script:RotateRequests = New-Object System.Collections.ArrayList
     $script:FULog = New-Object System.Collections.ArrayList
     $script:Signal = [pscustomobject]@{
@@ -2275,6 +2277,7 @@ Describe 'panel free-usage priority preemption' {
     return [bool]$script:CleanEgress
   }
   function Get-WgcfRotationEpoch { return [int64]$script:RotEpoch }
+  function Get-WgcfCleanCount { return [int]$script:WgcfCleanCount }
   function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
   function Test-EgressRecoveryActive { return [bool]$script:GateActive }
   function Enter-EgressRecovery {
@@ -2286,7 +2289,7 @@ Describe 'panel free-usage priority preemption' {
   function Clear-FreeUsageYield {}
   function Run-Mgr {
     param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
-    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -eq 'wgcf-next') { [void]$script:RotateRequests.Add($Label) }
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
   }
   function Start-FreeUsageResume {
     param([string]$Dir, [string]$SessionId, [string]$Prompt)
@@ -2319,6 +2322,7 @@ Describe 'panel free-usage priority preemption' {
     $script:CleanBasics = $true
     $script:CleanEgress = $false
     $script:RotEpoch = [int64]1000
+    $script:WgcfCleanCount = 1
     $script:GateActive = $false
     $script:RotateRequests = New-Object System.Collections.ArrayList
     $script:YieldMarks = New-Object System.Collections.ArrayList
@@ -2386,6 +2390,16 @@ Describe 'panel free-usage priority preemption' {
     Maybe-FreeUsageResume
     $script:RotateRequests.Count | Should Be 1
     $script:ResumeCalls.Count | Should Be 0
+  }
+  It 'falls back to warp-reset when no wgcf account is clean' {
+    # The wall keys on the WARP registration identity, so with an empty wgcf
+    # clean pool the ladder re-mints that identity instead of firing wgcf-next
+    # into the void (which only fed the backoff).
+    $script:WgcfCleanCount = 0
+    $script:Pending = @{ Cmd = 'autoscale'; Background = $true; Owner = 'sched'; Label = 'autoscale' }
+    Maybe-FreeUsageResume
+    $script:RotateRequests.Count | Should Be 1
+    $script:RotateRequests[0] | Should Match 'warp-reset'
   }
   It 'does not resume a still-streaming error even when egress looks clean' {
     $script:CleanEgress = $true
@@ -2746,7 +2760,8 @@ Describe 'egress recovery gate' {
     $gui.Contains("wgcf-audit', [string]`$batch) (`"audit wgcf pool ({0} clean, target {1})`" -f `$clean, `$script:WgcfCleanTarget) -Background -Owner 'sched'") | Should Be $true
     $gui.Contains("Run-Mgr @('autoscale') 'autoscale wgcf pool' -Background -Owner 'sched'") | Should Be $true
     $gui.Contains("wgcf-next', `$m) ('scheduler: wgcf-next ({0})' -f `$why) -Background -Owner 'sched'") | Should Be $true
-    $gui.Contains("wgcf-next', `$m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage'") | Should Be $true
+    $gui.Contains("`$rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }") | Should Be $true
+    $gui.Contains("Run-Mgr @(`$rotCmd, `$m) (`"free-usage: rotate for clean block ({0} via {1})`" -f `$m, `$rotCmd) -Background -Owner 'free-usage'") | Should Be $true
     $gui | Should Match '(?s)\$statusTimer\.Add_Tick\(\{.*?Advance-EgressRecovery'
     $gui | Should Match '(?s)function Run-Mgr \{.*?Test-EgressRecoveryAllows.*?if \(\$script:Pending\)'
   }
