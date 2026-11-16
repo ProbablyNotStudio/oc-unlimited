@@ -647,6 +647,42 @@ async function main() {
       }
     }
 
+    // Default chain: with no OC_ROUTER_CHAIN override the router must use its
+    // built-in list. hy4-flash-free was added to the gateway but the router's
+    // chain and try budget had drifted to a hard-coded 12, silently dropping
+    // the 13th model from failover. Drive MAX_TRIES from the chain so adding a
+    // model can never under-budget the walk again.
+    {
+      const defDir = fs.mkdtempSync(path.join(tmp, 'default-chain-'))
+      const defUp = await startStub(await freePort())
+      const defPort = await freePort()
+      // OC_ROUTER_CHAIN='' falls back to DEFAULT_CHAIN; an empty
+      // OC_ROUTER_MAX_TRIES proves the fallback equals the chain length.
+      const defRouter = startRouter(defUp.server.address().port, defPort, path.join(defDir, 'state.json'), {
+        OC_ROUTER_CHAIN: '',
+        OC_ROUTER_MAX_TRIES: '',
+        OC_ROUTER_RESET: '0'
+      })
+      try {
+        await waitFor(() => getJson(defPort, '/_router').catch(() => null), 20000, 'default-chain router listen')
+        const defSnap = await getJson(defPort, '/_router')
+        const ids = defSnap.models.map((m) => m.id)
+        check('default chain includes hy4-flash-free', ids.includes('hy4-flash-free'),
+          `count=${ids.length}`)
+        check('default chain has no duplicate ids', new Set(ids).size === ids.length,
+          `${ids.length} ids, ${new Set(ids).size} unique`)
+        const out = defRouter.getOutput()
+        const mm = out.match(/models=(\d+)/)
+        const tm = out.match(/tries=(\d+)/)
+        check('try budget is derived from the whole default chain',
+          mm && tm && mm[1] === tm[1] && Number(mm[1]) === ids.length && Number(mm[1]) >= 13,
+          `models=${mm ? mm[1] : '?'} tries=${tm ? tm[1] : '?'} snapshot=${ids.length}`)
+      } finally {
+        try { defRouter.kill() } catch {}
+        try { defUp.server.close() } catch {}
+      }
+    }
+
     // (f) None of the scenarios above (which all have open models or a reset
     //     double in place) may have triggered the main router's identity reset.
     check('existing scenarios never trigger an identity reset', countResetInvocations(mainReset.logPath) === 0,

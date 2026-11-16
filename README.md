@@ -259,8 +259,10 @@ Do that before moving `webui.listen` off `127.0.0.1`.
   with `OC_QUEUE_CONCURRENCY`, `OC_QUEUE_MAX_DEPTH`, `OC_QUEUE_LISTEN`, and
   `OC_QUEUE_UPSTREAM`.
 - `router` runs `tools/model-router.mjs` (Node) on `127.0.0.1:8083` in front of
-  the gateway with free-model failover and the warp-reset hook. `router on`
-  starts the sidecar if needed and rewrites `opencode.jsonc` to `:8083`
+  the gateway with free-model failover and the warp-reset hook. The chain
+  defaults to the gateway's free-model list (currently 13 models, hy4-flash-free
+  included) and the try budget follows it automatically. `router on` starts the
+  sidecar if needed and rewrites `opencode.jsonc` to `:8083`
   (restart the TUI to apply); `router off` points it back at `:8080` and stops
   the sidecar. `router status` shows per-model health plus the reset counters.
 

@@ -1,3 +1,13 @@
+## v1.13.9 - 2026-11-16
+
+- Router failover chain gains `hy4-flash-free` (13 models; the gateway exposed
+  it but the chain's hard-coded try budget of 12 would have dropped it from the
+  walk). `OC_ROUTER_MAX_TRIES` now derives its default and ceiling from the
+  chain length, so adding a model can never silently under-budget failover
+  again; an explicit override is still honoured but clamped to the chain.
+- Selftest: 3 new checks (default chain carries hy4-flash-free, no duplicate
+  ids, boot-log try budget equals the whole chain) — 55 total.
+
 ## v1.13.8 - 2026-11-16
 
 - Router warp-reset hook: when the router's whole model chain walls on the

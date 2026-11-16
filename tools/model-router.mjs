@@ -47,9 +47,6 @@ const SHORT_COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_SHORT_COOLDOWN_SEC, 45
 // cheap 429 per blocked model per hour buys back the good models sooner. Set
 // OC_ROUTER_RETRY_AFTER_MAX_SEC up to 86400 to trust the header outright.
 const RETRY_AFTER_MAX_SEC = clampInt(process.env.OC_ROUTER_RETRY_AFTER_MAX_SEC, 3600, 60, 86400)
-// A cold start may have to walk past every exhausted model in the chain before
-// it finds an open one, so the default budget covers the whole list.
-const MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, 12, 1, 12)
 const ATTEMPT_TIMEOUT_MS = clampInt(process.env.OC_ROUTER_ATTEMPT_TIMEOUT_SEC, 120, 5, 900) * 1000
 const MAX_BODY = clampInt(process.env.OC_ROUTER_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024, 256 * 1024 * 1024)
 
@@ -82,13 +79,20 @@ const DEFAULT_CHAIN = [
   'inkling-2-small-free',
   'iceman-free',
   'flint-40b-free',
-  'nemotron-3.5-lightning-free'
+  'nemotron-3.5-lightning-free',
+  'hy4-flash-free'
 ]
 const CHAIN = (process.env.OC_ROUTER_CHAIN || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean)
 const ORDER = CHAIN.length ? CHAIN : DEFAULT_CHAIN
+
+// A cold start may have to walk past every exhausted model in the chain before
+// it finds an open one, so the default budget covers the whole list. Derive it
+// from the chain so adding a model can never silently drop one from failover;
+// an explicit OC_ROUTER_MAX_TRIES may still cap it below the chain length.
+const MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, ORDER.length, 1, ORDER.length)
 
 const HOP = new Set([
   'host', 'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
