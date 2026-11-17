@@ -1,3 +1,31 @@
+## v1.13.26 - 2026-11-17
+
+- `lane-connect wgcf` is now find-until-valid. The old behaviour refused with
+  "no wgcf account recorded; run wgcf-register first" and fell straight to the
+  WARP lane when a resume failed. It now:
+  1. resumes the recorded account and verifies **both** real egress *and* a
+     free-model probe (`Test-ChatRaw` on deepseek) - a Cloudflare trace alone
+     proved only that the tunnel carries traffic, not that the identity still
+     has free messages today;
+  2. when there is no record, the resume fails, or the probe answers 429/ERR,
+     runs `Reset-WarpBlockWgcf -Model <model> -MaxCycles 10 -Force`: known-clean
+     pre-pass, userspace wireproxy pre-scan, serial on-wire activation with
+     reaping, and at the end of the stash `Auto-ScaleWarpPool -Force` registers
+     toward the 1:1 target and tests the fresh identity - it keeps going until
+     a block actually answers 200 on the model;
+  3. falls back to the system WARP client only after the hunt lands nothing,
+     so the host is never left dark.
+  Bounded by `MaxCycles` 10, the registration backoff and Cloudflare's
+  throttle gate - a second click retries rather than churning without end.
+- Verified live end to end (exit 0): resumed account_301, egress fine but the
+  model probe answered 429, so the hunt rejected it, saw account_301 burn and
+  cool, then landed account_335 with a clean `2a09:bac5:4fab:2e1e::/64` and a
+  200 probe; `test` now PONGs on that block and clean inventory reads 1/1.
+- `stage-lane\run-isolated-test.ps1` 15/15 (new cases: no-account hunts,
+  empty hunt falls back to WARP, walled-but-connected block triggers the hunt,
+  resume still short-circuits on a 200 probe), Pester 395/0, doc-drift 26/0,
+  gate PASS.
+
 ## v1.13.25 - 2026-11-17
 
 - **wgcf inventory is 1:1** at the operator's request: one block on the wire,

@@ -8515,13 +8515,36 @@ function Connect-DirectLane {
       Write-Err ("lane-connect: wgcf needs WireGuard activation (current mode: {0})" -f $mode)
       return $false
     }
-    if (-not $state.active) {
-      Write-Err 'lane-connect: no wgcf account recorded yet; run wgcf-register first'
-      return $false
+    # Fast path: whatever rotation last proved clean goes back on the wire and
+    # is verified with a real egress trace. No record, or a record that cannot
+    # carry traffic, falls through to the hunt below.
+    $connectModel = Resolve-Model 'deepseek-v4.1-flash-free'
+    if ($state.active) {
+      Write-Info ("lane-connect: putting wgcf account {0} on the wire (warp-cli is disconnected first)" -f $state.active)
+      if (Wgcf-Resume) {
+        # A Cloudflare trace only proves the tunnel carries traffic. A WARP
+        # identity can carry traffic and still be out of free messages today,
+        # so the lane is not "working" until the free model actually answers.
+        $probe = Test-ChatRaw $connectModel
+        if ($probe -eq '200') { return $true }
+        Write-Warn ("lane-connect: wgcf account {0} carries traffic but the free lane answered {1} - hunting for a working account" -f $state.active, $probe)
+      } else {
+        Write-Warn 'lane-connect: wgcf resume failed - hunting for a working account'
+      }
+    } else {
+      Write-Info 'lane-connect: no wgcf account recorded yet - hunting for a working one'
     }
-    Write-Info ("lane-connect: putting wgcf account {0} on the wire (warp-cli is disconnected first)" -f $state.active)
-    if (Wgcf-Resume) { return $true }
-    Write-Warn 'lane-connect: wgcf resume failed; falling back to the system WARP client'
+    # Find-until-valid: the rotation tests the stash on the wire (known-clean
+    # inventory pre-pass, userspace pre-scan, then serial activation), reaps
+    # proven-dead accounts as it goes, and when the stash runs out it GROWS -
+    # Auto-ScaleWarpPool registers toward the 1:1 target and the next pass
+    # tests the fresh identity. Bounded by MaxCycles and the registration
+    # backoff, so "until it works" never means unbounded churn. -Force because
+    # a resume that just failed proved the recorded block is spent.
+    if (Reset-WarpBlockWgcf -Model $connectModel -MaxCycles 10 -Force) {
+      return $true
+    }
+    Write-Warn 'lane-connect: the wgcf hunt landed nothing valid; falling back to the system WARP client'
   }
 
   if (-not (Test-Path -LiteralPath $warpCli)) {
