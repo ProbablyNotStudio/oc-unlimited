@@ -1,3 +1,28 @@
+## v1.13.29 - 2026-11-18
+
+- **Lane scope is app-only by default.** `lane-connect warp|wgcf` (both panel
+  buttons) now changes only opencode's egress: gateway `config.json` proxies +
+  a gateway restart. WARP uses its App-Only proxy at
+  `socks5h://127.0.0.1:40000`; wgcf starts a userspace `wireproxy` bound to a
+  loopback port for a verified account. No `wireguard.exe /installtunnelservice`,
+  no default-route change, no `warp-cli` mode change and no `CloudflareWARP`
+  service stop. Both paths fire a real model probe and restore the original
+  proxies if the lane does not answer.
+- `lane-app-stop` restores the saved proxy list and kills the loopback
+  wireproxy (state in `wgcf-accounts\app-lane.json`).
+- `-SystemImpact` (or `OC_LANE_SCOPE=system`) is the explicit opt-in for the
+  original on-wire behaviour when a real system test is needed. `usque-pool`
+  requires it because it stops CloudflareWARP: app-only scope refuses with
+  exit 3 instead of touching the service.
+- Scope boundary: rotation and free-usage recovery still use the system path -
+  gating them would stop quota recovery. Existing system tunnels are not torn
+  down by an app-only connect; use `wgcf-cleanup` or
+  `lane-connect warp -SystemImpact` to return the host to the WARP client.
+- Tests: Pester 406/0 (new 6-case `app-only lane scope` suite), lane harness
+  17/17 (new app-only branch cases), layout 12/12, free-usage harness 23/23,
+  doc-drift 26/0, gate PASS. Verified live that `usque-pool` refuses with the
+  CloudflareWARP service still Running.
+
 ## v1.13.28 - 2026-11-18
 
 - Durable **message meter**, because the free wall is per message/day, not per

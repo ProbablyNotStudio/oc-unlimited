@@ -2620,6 +2620,48 @@ Describe 'panel free-usage reset-aware hold' {
   }
 }
 
+Describe 'app-only lane scope' {
+  $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+  $etok = $null; $eerr = $null
+  $east = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'oc2api.ps1'), [ref]$etok, [ref]$eerr)
+  $edefs = ($east.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { $_.Name -eq 'Test-AppOnlyLane' } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($edefs))
+
+  BeforeEach { $script:AppOnlyLanes = $true; Remove-Item Env:OC_LANE_SCOPE -ErrorAction SilentlyContinue }
+  AfterEach { Remove-Item Env:OC_LANE_SCOPE -ErrorAction SilentlyContinue }
+
+  It 'defaults to app-only scope' {
+    (Test-AppOnlyLane) | Should Be $true
+  }
+  It 'honours the explicit system and app overrides' {
+    $env:OC_LANE_SCOPE = 'system'
+    (Test-AppOnlyLane) | Should Be $false
+    $env:OC_LANE_SCOPE = 'app'
+    (Test-AppOnlyLane) | Should Be $true
+  }
+  It 'wires the -SystemImpact opt-in into lane-connect and usque-pool' {
+    $oc | Should Match 'Connect-DirectLane -Lane \$lane -SystemImpact:\$sys'
+    $oc | Should Match 'usque-pool needs the CloudflareWARP service stopped'
+    $oc | Should Match 'Test-AppOnlyLane.*-not \$sys'
+  }
+  It 'app-only wgcf uses loopback wireproxy and never installs a system tunnel' {
+    $oc | Should Match 'Start-WgcfAppLane -Account \$acct -Model \$connectModel'
+    $oc | Should Match "\`$proxy = 'http://127\.0\.0\.1:' \+ \`$port"
+    $oc | Should Match 'Set-GatewayUsqueProxies -ProxyLines @\(\$proxy\)'
+    $oc | Should Match 'Restore-GatewayProxies -Snapshot \$snap'
+    $oc | Should Match 'Stop-Process -Id \$proc\.Id -Force'
+  }
+  It 'app-only warp binds the gateway to the WARP client proxy' {
+    $oc | Should Match 'socks5h://127\.0\.0\.1:40000'
+    $oc | Should Match 'warp-cli set-mode warp-proxy'
+  }
+  It 'exposes lane-app-stop to restore the original proxy list' {
+    $oc | Should Match "'lane-app-stop' \{"
+    $oc | Should Match 'Stop-WgcfAppLane'
+  }
+}
+
 Describe 'panel message ledger' {
   # The free wall counts messages per day. The gateway's rolling monitor only
   # keeps an hour and its log rotates on restart, so the panel folds the

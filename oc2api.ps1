@@ -8499,13 +8499,204 @@ function Invoke-CurlTraceBounded {
   }
 }
 
+# ---- lane scope ------------------------------------------------------------
+# Default: a lane is an opencode-only egress. WARP means its app proxy on
+# :40000, wgcf means a userspace wireproxy bound to loopback; in both cases
+# only config.json's proxy list changes and only the gateway restarts. The
+# system route, the WireGuard tunnel service and the CloudflareWARP service
+# are left alone. -SystemImpact (or OC_LANE_SCOPE=system) keeps the original
+# behaviour for diagnosis and when a real on-wire test is needed.
+$script:AppOnlyLanes = $true
+function Test-AppOnlyLane {
+  $scope = [string]$env:OC_LANE_SCOPE
+  if ($scope -ieq 'system') { return $false }
+  if ($scope -ieq 'app') { return $true }
+  return [bool]$script:AppOnlyLanes
+}
+
+function Get-AppLanePort {
+  for ($i = 0; $i -lt 40; $i++) {
+    try {
+      $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+      $l.Start(); $port = [int]$l.LocalEndpoint.Port; $l.Stop()
+      if ($port -gt 1024) { return $port }
+    } catch {}
+  }
+  return 0
+}
+
+function Get-AppLaneStatePath { return (Join-Path $wgcfDir 'app-lane.json') }
+
+function Read-AppLaneState {
+  $p = Get-AppLaneStatePath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Stop-WgcfAppLane {
+  # Restore the gateway's original proxies and kill the loopback wireproxy.
+  $st = Read-AppLaneState
+  if (-not $st) { Write-Info 'app lane: nothing recorded to stop'; return $true }
+  $ok = $true
+  if ($st.pid) {
+    try {
+      $proc = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
+      if ($proc) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
+    } catch {}
+  }
+  if ($st.snapshot) {
+    $snap = [pscustomobject]@{
+      proxies = @($st.snapshot.proxies)
+      proxyfile = [string]$st.snapshot.proxyfile
+    }
+    if (-not (Restore-GatewayProxies -Snapshot $snap)) { $ok = $false }
+    else { [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count) }
+  }
+  Remove-Item -LiteralPath (Get-AppLaneStatePath) -Force -ErrorAction SilentlyContinue
+  if ($st.conf) { Remove-Item -LiteralPath $st.conf -Force -ErrorAction SilentlyContinue }
+  if ($ok) { Write-Ok 'app lane: wgcf proxy stopped and gateway proxies restored' }
+  return $ok
+}
+
+function Start-WgcfAppLane {
+  param([string]$Account, [string]$Model = 'deepseek-v4.1-flash-free')
+  $wireproxy = Get-WireproxyExe
+  if (-not $wireproxy) {
+    Write-Err 'app lane: wireproxy is missing (run wgcf-download); no userspace wgcf proxy without it'
+    return $null
+  }
+  if (-not $Account) { $Account = (Read-WgcfState).active }
+  $prof = Join-Path (Join-Path $wgcfDir $Account) 'wgcf-profile.conf'
+  if (-not (Test-Path -LiteralPath $prof)) { Write-Err ("app lane: no profile for {0}" -f $Account); return $null }
+  $port = Get-AppLanePort
+  if ($port -le 0) { Write-Err 'app lane: no loopback port available'; return $null }
+  $dir = Join-Path $env:TEMP ('oc-applane-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $proc = $null; $conf = ''
+  foreach ($ep in @(Get-WgcfProbePortOrder)) {
+    $conf = New-WgcfWireproxyConf -Profile $prof -Port $port -EndpointPort $ep -Dir $dir
+    try {
+      $proc = Start-Process -FilePath $wireproxy -ArgumentList @('-s', '-c', ('"' + $conf + '"')) -WindowStyle Hidden -PassThru
+    } catch { $proc = $null; continue }
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline) {
+      if ($proc.HasExited) { break }
+      try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $port); $c.Close(); break } catch {}
+      Start-Sleep -Milliseconds 200
+    }
+    if (-not $proc.HasExited) {
+      $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', ('http://127.0.0.1:' + $port), '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      if ("$trace" -match 'warp=on') { break }
+    }
+    try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force } } catch {}
+    $proc = $null
+  }
+  if (-not $proc -or $proc.HasExited) {
+    Write-Err ("app lane: account {0} could not be carried by a userspace wireproxy" -f $Account)
+    return $null
+  }
+  $proxy = 'http://127.0.0.1:' + $port
+  $snap = Set-GatewayUsqueProxies -ProxyLines @($proxy)
+  if (-not $snap) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return $null }
+  if (-not (Restart-GatewayForProxies -Wanted 1)) {
+    [void](Restore-GatewayProxies -Snapshot $snap)
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Write-Err 'app lane: gateway did not adopt the loopback proxy'
+    return $null
+  }
+  $probe = Test-ChatRaw $Model
+  if ($probe -ne '200') {
+    [void](Restore-GatewayProxies -Snapshot $snap)
+    [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count)
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Write-Err ("app lane: account {0} carries traffic but the free lane answered {1}" -f $Account, $probe)
+    return $null
+  }
+  $state = [pscustomobject]@{
+    account = $Account; port = $port; pid = $proc.Id; conf = $conf
+    proxy = $proxy
+    snapshot = @{ proxies = @($snap.proxies); proxyfile = [string]$snap.proxyfile }
+    started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("app lane: wgcf {0} on loopback {1}, gateway only, model probe 200" -f $Account, $proxy)
+  return $state
+}
+
+function Connect-WarpAppLane {
+  param([string]$Model = 'deepseek-v4.1-flash-free')
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'app lane: warp-cli.exe not found'; return $null }
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+    Write-Err 'app lane: WARP is not in proxy mode - run "warp-cli set-mode warp-proxy" first, or use -SystemImpact'
+    return $null
+  }
+  $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  if ("$st" -notmatch 'Status update:\s*Connected') {
+    [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+    Start-Sleep -Seconds 2
+    $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  }
+  if ("$st" -notmatch 'Status update:\s*Connected') { Write-Err 'app lane: WARP proxy client is not Connected'; return $null }
+  $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+  if ("$trace" -notmatch 'warp=on') { Write-Err 'app lane: WARP proxy listener did not answer'; return $null }
+  $proxy = 'socks5h://127.0.0.1:40000'
+  $snap = Set-GatewayUsqueProxies -ProxyLines @($proxy)
+  if (-not $snap) { return $null }
+  if (-not (Restart-GatewayForProxies -Wanted 1)) {
+    [void](Restore-GatewayProxies -Snapshot $snap)
+    Write-Err 'app lane: gateway did not adopt the WARP proxy'
+    return $null
+  }
+  $probe = Test-ChatRaw $Model
+  if ($probe -ne '200') {
+    [void](Restore-GatewayProxies -Snapshot $snap)
+    [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count)
+    Write-Err ("app lane: WARP proxy carries traffic but the free lane answered {0}" -f $probe)
+    return $null
+  }
+  $state = [pscustomobject]@{
+    account = 'warp-proxy'; port = 40000; pid = 0; conf = ''
+    proxy = $proxy
+    snapshot = @{ proxies = @($snap.proxies); proxyfile = [string]$snap.proxyfile }
+    started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("app lane: WARP proxy {0}, gateway only, model probe 200" -f $proxy)
+  return $state
+}
+
 function Connect-DirectLane {
   # Bring the direct-client egress lane up on demand (panel: Connect WARP / Connect wgcf).
   # The lane is chosen explicitly, never silently: putting a wgcf account on the wire
   # disconnects warp-cli, and openhop's App-Only lane needs the client Connected to have
   # a proxy at :40000 at all. Both paths verify real egress instead of trusting
   # "Connected"/"Running", because a connected client with a dead proxy carries nothing.
-  param([ValidateSet('warp', 'wgcf')][string]$Lane = 'warp')
+  param([ValidateSet('warp', 'wgcf')][string]$Lane = 'warp', [switch]$SystemImpact)
+  if ((Test-AppOnlyLane) -and -not $SystemImpact) {
+    # App-only lanes change config.json's proxy list and restart the gateway;
+    # the system route, WireGuard tunnel service and CloudflareWARP service are
+    # never touched. Both paths prove the lane with a real model probe before
+    # claiming success, and restore the old proxies if it does not answer.
+    $connectModel = Resolve-Model 'deepseek-v4.1-flash-free'
+    $appState = if ($Lane -eq 'warp') { Connect-WarpAppLane -Model $connectModel } else {
+      $clean = @(Get-WgcfCleanInventory | Select-Object -First 1)
+      $acct = if ($clean.Count -gt 0) { [string]$clean[0].Name } else { [string](Read-WgcfState).active }
+      if (-not $acct) {
+        Write-Warn 'app lane: no verified wgcf account in the stash - hunting one via userspace probes'
+        $pool = @(Get-ChildItem (Join-Path $wgcfDir 'account_*') -Directory -ErrorAction SilentlyContinue |
+          Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-profile.conf') } |
+          Select-Object -First 12 | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Dir = $_.FullName } })
+        $wave = @(Invoke-WgcfParallelWave -Accounts $pool -Model $connectModel)
+        $good = @($wave | Where-Object { $_.Code -eq '200' } | Select-Object -First 1)
+        if ($good.Count -gt 0) { $acct = [string]$good[0].Name }
+      }
+      if (-not $acct) { Write-Err 'app lane: no working wgcf account found (no system tunnel was installed)'; return $false }
+      Start-WgcfAppLane -Account $acct -Model $connectModel
+    }
+    return [bool]$appState
+  }
   $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   $mode = Get-WgcfActivationMode
   $state = Read-WgcfState
@@ -9308,8 +9499,15 @@ switch ($cmd) {
   'warp-diag' { Show-WarpDiag; exit 0 }
   'lane-connect' {
     # Optional first arg picks the lane; default is the system WARP client.
+    # -SystemImpact is the explicit opt-in for touching the whole system
+    # (WireGuard route, warp-cli mode, CloudflareWARP service).
     $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
-    if (Connect-DirectLane -Lane $lane) { exit 0 } else { exit 1 }
+    $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
+    if (Connect-DirectLane -Lane $lane -SystemImpact:$sys) { exit 0 } else { exit 1 }
+  }
+  'lane-app-stop' {
+    # Stop the opencode-only lane and put the gateway's original proxy list back.
+    if (Stop-WgcfAppLane) { exit 0 } else { exit 1 }
   }
   'doctor'  {
     $dj = @($rest | Where-Object { $_ -eq '--json' }).Count -gt 0
@@ -9620,8 +9818,15 @@ switch ($cmd) {
     exit 0
   }
   'usque-pool' {
-    # MASQUE/TCP-443 lane for networks that drop WireGuard UDP. Needs the WARP
-    # service stopped, so it self-documents the elevation requirement.
+    # MASQUE/TCP-443 lane for networks that drop WireGuard UDP. Its WFP filter
+    # blocks the usque sockets while CloudflareWARP is running, so taking the
+    # lane down changes a *system* service. App-only scope refuses it unless
+    # the operator explicitly opts in with -SystemImpact.
+    $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
+    if ((Test-AppOnlyLane) -and -not $sys) {
+      Write-Err 'usque-pool needs the CloudflareWARP service stopped - a system-wide change. Use -SystemImpact to allow it, or use the wgcf app lane.'
+      exit 3
+    }
     $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { $script:UsqueDefaultExits }
     $fresh = @($rest | Where-Object { $_ -match '(?i)^-?-?fresh$' }).Count -gt 0
     $mode = ''
@@ -9718,7 +9923,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|lane-connect [warp|wgcf] [-SystemImpact]|lane-app-stop|usque-pool [count] [l4|http2] [-Fresh] [-SystemImpact]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
