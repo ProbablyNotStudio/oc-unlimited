@@ -89,6 +89,10 @@ $script:GuiLog     = Join-Path $script:Root 'oc-unlimited-gui.log'
 $script:MessageLedgerFile = Join-Path $script:Root 'wgcf-accounts\message-ledger.jsonl'
 $script:MessageLedgerToday = $null
 $script:MessageLedgerLastAt = [int64]0
+# Learned quota per identity: the message count observed at the first wall and
+# the upstream reset time from retryAfterMs. Feeds the pre-warm threshold.
+$script:QuotaLearnFile = Join-Path $script:Root 'wgcf-accounts\quota-learn.json'
+$script:QuotaLearnWindowSec = 86400
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request'
 # Prefer the official local install (~/.opencode/bin, the layout the updater
 # recognizes) and fall back to the older hand-placed copy.
@@ -3642,6 +3646,98 @@ function Update-MessageLedgerFromMonitor {
   return $script:MessageLedgerToday
 }
 
+# ---- learned quota ---------------------------------------------------------
+# The upstream never publishes the per-identity message cap, but every wall
+# carries retryAfterMs. Correlating it with the message ledger gives an
+# observed cap and a reset time, so the pre-warm can fire before the wall.
+function Read-QuotaLearn {
+  param([string]$Path = $script:QuotaLearnFile)
+  $rows = @{}
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $rows }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    foreach ($p in @($j.PSObject.Properties)) {
+      $e = $p.Value
+      $rows[$p.Name] = @{
+        cap = [int]$e.cap; resetAtMs = [int64]$e.resetAtMs
+        samples = [int]$e.samples; observedAt = [int64]$e.observedAt
+        lastErrMs = [int64]$e.lastErrMs
+      }
+    }
+  } catch {}
+  return $rows
+}
+
+function Save-QuotaLearn {
+  param([hashtable]$Rows, [string]$Path = $script:QuotaLearnFile, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $obj = @{}
+  $keep = @($Rows.Keys | Where-Object { $Rows[$_].cap -gt 0 } |
+    Sort-Object { [int64]$Rows[$_].observedAt } -Descending | Select-Object -First 32)
+  foreach ($k in $keep) { $obj[$k] = $Rows[$k] }
+  try {
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+  } catch {}
+}
+
+function Get-LedgerSuccess {
+  param([int64]$FromMs, [int64]$ToMs, [hashtable]$Rows)
+  $sum = [int]0
+  foreach ($k in @($Rows.Keys)) {
+    try { $stamp = [DateTimeOffset]::Parse([string]$Rows[$k].minute).ToUnixTimeMilliseconds() } catch { continue }
+    if ($stamp -lt $FromMs -or $stamp -gt $ToMs) { continue }
+    $sum += [int]$Rows[$k].success
+  }
+  return $sum
+}
+
+function Record-QuotaWall {
+  param([string]$Identity, [int64]$ErrorTsMs, [int64]$RetryAfterMs, [int64]$Now = 0,
+        [string]$LedgerPath = $script:MessageLedgerFile, [string]$Path = $script:QuotaLearnFile)
+  if (-not $Identity -or $ErrorTsMs -le 0 -or $RetryAfterMs -le 0) { return $false }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $rows = Read-QuotaLearn $Path
+  $e = if ($rows.ContainsKey($Identity)) { $rows[$Identity] } else { @{ cap = 0; resetAtMs = 0; samples = 0; observedAt = 0; lastErrMs = 0 } }
+  if ([int64]$e.lastErrMs -eq $ErrorTsMs) { return $false }
+  $resetAtMs = $ErrorTsMs + $RetryAfterMs
+  $windowStartMs = $resetAtMs - ([int64]$script:QuotaLearnWindowSec * 1000)
+  $used = Get-LedgerSuccess -FromMs $windowStartMs -ToMs $ErrorTsMs -Rows (Read-MessageLedger $LedgerPath)
+  if ($used -le 0) { return $false }
+  $e.lastErrMs = $ErrorTsMs
+  # Keep the highest observed cap: an earlier low count can be a different
+  # bucket (short cooldown), while the daily wall is the ceiling we care about.
+  if ([int]$used -gt [int]$e.cap) { $e.cap = [int]$used }
+  $e.resetAtMs = $resetAtMs
+  $e.samples = [int]$e.samples + 1
+  $e.observedAt = $Now
+  $rows[$Identity] = $e
+  Save-QuotaLearn -Rows $rows -Path $Path -Now $Now
+  return $true
+}
+
+function Get-QuotaForecast {
+  param([string]$Identity, [int64]$Now = 0,
+        [string]$LedgerPath = $script:MessageLedgerFile, [string]$Path = $script:QuotaLearnFile)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $all = Read-QuotaLearn $Path
+  $nowMs = $Now * 1000
+  $empty = @{ used = 0; cap = 0; pct = 0; resetAtMs = [int64]0; learned = $false }
+  if (-not $Identity -or -not $all.ContainsKey($Identity)) { return $empty }
+  $e = $all[$Identity]
+  if ([int]$e.cap -le 0) { return $empty }
+  $resetMs = [int64]$e.resetAtMs
+  # Advance the learned 24h window until the next reset is in the future.
+  while ($resetMs -le $nowMs) { $resetMs += ([int64]$script:QuotaLearnWindowSec * 1000) }
+  $startMs = $resetMs - ([int64]$script:QuotaLearnWindowSec * 1000)
+  $used = Get-LedgerSuccess -FromMs $startMs -ToMs $nowMs -Rows (Read-MessageLedger $LedgerPath)
+  $pct = [int][Math]::Floor(($used / [Math]::Max(1, [int]$e.cap)) * 100)
+  return @{ used = $used; cap = [int]$e.cap; pct = $pct; resetAtMs = $resetMs; learned = $true }
+}
+
 # Tri-state idleness: $true/$false when the monitor answers, $null when it is
 # unreachable (the caller falls back to a log-quiet heuristic).
 function Get-WgcfMonitorIdle {
@@ -3780,12 +3876,21 @@ function Maybe-WgcfSched {
   if (-not $due -and -not $reactive -and $epoch -gt 0) {
     $tok70 = [int64][Math]::Floor($script:WgcfTokThreshold * 0.70)
     $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
-    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70) -and
+    # Learned daily budget: when the observed message count passes 80% of the
+    # cap the identity actually walled at, pre-warm before that happens again.
+    $fc = $null
+    try { $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active) -Now $now } catch {}
+    $quotaWarm = $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
+    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70 -or $quotaWarm) -and
         (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
       if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
         $script:WgcfPreWarmLastAt = $now
-        $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
-        Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
+        if ($quotaWarm) {
+          Log ('scheduler: pre-warm at {0}% of the learned message budget ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
+        } else {
+          $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
+          Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
+        }
         Run-Mgr @('autoscale') 'pre-warm: verify one clean spare' -Background -Owner 'sched'
       }
     }
@@ -4714,6 +4819,16 @@ function Maybe-FreeUsageResume {
     $blockSig = $s
     break
   }
+  if ($blockSig -and [int64]$blockSig.RetryAfterMs -gt 0) {
+    # Learn the observed daily cap from this wall before any rotation changes
+    # the identity. Deduped per error timestamp, so 10s scans do not inflate
+    # the sample count.
+    try {
+      $ident = [string](Read-WgcfState).active
+      if (-not $ident) { $ident = 'warp' }
+      [void](Record-QuotaWall -Identity $ident -ErrorTsMs $blockSig.ErrorTsMs -RetryAfterMs $blockSig.RetryAfterMs)
+    } catch {}
+  }
 
   # A live block-burned error outranks any proactive work. Rotate as soon as the
   # error is terminal and old enough; Test-CleanAgentEgress (never a later
@@ -5171,6 +5286,12 @@ function Refresh-StatusCore {
   } else {
     'messages today: -- (monitor warming up)'
   }
+  try {
+    $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active)
+    if ($fc -and $fc.learned) {
+      $msgLine += ('  learned budget: {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
+    }
+  } catch {}
   $lblInfo.Text = ("{0}`r`n{1}`r`n{2}`r`nModels exposed: {3}   Anonymous: {4}   API: http://127.0.0.1:8080/v1" -f $warpLine, $laneLine, $msgLine, $h.models.exposed, $h.keys.anonymous)
 }
 

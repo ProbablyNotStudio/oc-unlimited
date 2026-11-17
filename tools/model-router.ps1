@@ -71,6 +71,10 @@ function Start-Router {
     $env:OC_ROUTER_LISTEN = "127.0.0.1:$Port"
     $env:OC_ROUTER_STATE = $stateFile
     $env:OC_ROUTER_LOG = $logFile
+    # App-only scope: on total exhaustion the router must NOT fall back to the
+    # system WARP registration reset (that churns the whole host). Rotation and
+    # identity recovery stay with the agent-owned app-only path.
+    $env:OC_ROUTER_RESET = '0'
     if ($Chain) { $env:OC_ROUTER_CHAIN = $Chain }
 
     # UseShellExecute detaches the child: Start-Process -RedirectStandardOutput

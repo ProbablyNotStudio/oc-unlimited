@@ -1,3 +1,31 @@
+## v1.13.31 - 2026-11-18
+
+- **Learned quota budget.** Every free-model wall carries `retryAfterMs`;
+  correlating it with the durable message ledger yields the actual message cap
+  an identity walled at and the reset time. `quota-learn.json` stores the
+  observed cap per identity (deduped per error, highest sample wins, 32-entry
+  bound). The status line shows `learned budget: used/cap (pct%)` and the 70%
+  pre-warm now also fires at 80% of the learned message budget - leaving before
+  the wall instead of after it. Requires a day of ledger data to be predictive;
+  until then it stays silent.
+- **Router wired into the client.** `opencode.jsonc` now points the active
+  provider at the free-model router (8083) instead of the raw gateway (8080).
+  `tools\model-router.ps1` sets `OC_ROUTER_RESET=0` so the router never falls
+  back to the system WARP registration reset - identity recovery stays with
+  the app-only path. Verified live through 8083: `/v1/models` returned 12
+  models and a chat completion returned 200 with `x-router-tries: 2` (the
+  first model was walled, the second answered).
+- **Message-budget discipline** added to AGENTS.md: on the free lane the wall
+  counts messages, so batch related work into one shell call instead of one
+  tool call per step. The only lever that lowers total consumption.
+- Local models deliberately skipped (low-end laptop). Session-affinity hopping
+  and cross-model diversification were investigated and rejected: README §Sessions
+  says the hash only chooses among configured keys/proxies (there is one proxy),
+  and `oc-router-state.json` shows all 13 free models walling within ~6s on the
+  shared public credential.
+- Tests: Pester 413/0 (new 4-case `panel learned quota` suite), lane 17/17,
+  free-usage harness 23/23, layout 12/12, doc-drift 26/0, gate PASS.
+
 ## v1.13.30 - 2026-11-18
 
 - **Rotations no longer cut the TUI connection.** Proxy changes are now

@@ -2620,6 +2620,78 @@ Describe 'panel free-usage reset-aware hold' {
   }
 }
 
+Describe 'panel learned quota' {
+  # The upstream never publishes the daily message cap. A wall carries
+  # retryAfterMs; correlating it with the message ledger yields an observed
+  # cap and reset time. Extract the real functions; all paths are temp files.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $qtok = $null; $qerr = $null
+  $qast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$qtok, [ref]$qerr)
+  $qdefs = ($qast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-QuotaLearn', 'Save-QuotaLearn', 'Get-LedgerSuccess', 'Record-QuotaWall', 'Get-QuotaForecast', 'Read-MessageLedger') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($qdefs))
+
+  BeforeEach {
+    $script:QDir = Join-Path $TestDrive ('quota-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:QDir -Force | Out-Null
+    $script:QLedger = Join-Path $script:QDir 'ledger.jsonl'
+    $script:QLearn = Join-Path $script:QDir 'learn.json'
+    $script:QNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:QErrMs = $script:QNow * 1000 - (3600 * 1000)
+    $script:QRetry = 20 * 3600 * 1000
+    $rows = @(
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 7200).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 6; success = 3; errors = 3 }),
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 3600).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 4; success = 2; errors = 2 }),
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 25 * 3600).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 9; success = 9; errors = 0 })
+    )
+    [IO.File]::WriteAllText($script:QLedger, (($rows | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $script:QuotaLearnWindowSec = 86400
+  }
+
+  It 'learns the cap from ledger success inside the observed window' {
+    (Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn) | Should Be $true
+    $e = (Read-QuotaLearn $script:QLearn)['account_1']
+    $e.cap | Should Be 5
+    $e.samples | Should Be 1
+    $e.resetAtMs | Should Be ($script:QErrMs + $script:QRetry)
+    # Same error row on the next 10s scan must not inflate the sample.
+    (Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now ($script:QNow + 10) -LedgerPath $script:QLedger -Path $script:QLearn) | Should Be $false
+    (Read-QuotaLearn $script:QLearn)['account_1'].samples | Should Be 1
+  }
+
+  It 'forecasts used/cap in the live window and advances past an old reset' {
+    [void](Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn)
+    $f = Get-QuotaForecast -Identity 'account_1' -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn
+    $f.learned | Should Be $true
+    $f.cap | Should Be 5
+    $f.used | Should Be 5
+    $f.pct | Should Be 100
+    # A day later the learned window has rolled over: nothing spent yet.
+    $f2 = Get-QuotaForecast -Identity 'account_1' -Now ($script:QNow + 86400) -LedgerPath $script:QLedger -Path $script:QLearn
+    $f2.used | Should Be 0
+    $f2.resetAtMs | Should BeGreaterThan (($script:QNow + 86400) * 1000)
+  }
+
+  It 'bounds the learned table and ignores unknowns' {
+    $f = Get-QuotaForecast -Identity 'nobody' -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn
+    $f.learned | Should Be $false
+    $rows = @{}
+    for ($i = 0; $i -lt 40; $i++) {
+      $rows[('account_' + $i)] = @{ cap = 10; resetAtMs = 0; samples = 1; observedAt = $i; lastErrMs = 0 }
+    }
+    Save-QuotaLearn -Rows $rows -Path $script:QLearn -Now $script:QNow
+    (Read-QuotaLearn $script:QLearn).Count | Should Be 32
+  }
+
+  It 'is wired into wall detection, pre-warm and the status readout' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Match 'Record-QuotaWall -Identity \$ident -ErrorTsMs \$blockSig\.ErrorTsMs'
+    $gui | Should Match '\$quotaWarm = \$fc -and \$fc\.learned'
+    $gui | Should Match 'learned budget: \{0\}/\{1\}'
+  }
+}
+
 Describe 'app-only lane scope' {
   $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
   $etok = $null; $eerr = $null
