@@ -351,7 +351,21 @@ $script:FreeUsageCooldownSec = 60
 $script:FreeUsageGraceSec = 20
 $script:FreeUsageChainResetSec = 300
 $script:FreeUsageRotateGapSec = 30
+# How many egress rotations one walled message may buy. A fresh WARP identity
+# or wgcf /64 clears the daily allocation, so a few tries are worth it; past
+# that the wall is a time window, not a block, and hammering registration churn
+# only burns Cloudflare's hourly cap. The signal carries retryAfterMs, so the
+# loop then waits for that reset and resumes by itself.
+$script:FreeUsageRotateAttemptCap = 3
+# Resume this long after the upstream reset time so a clock skew does not land
+# the retry a second before the window opens.
+$script:FreeUsageResetSlackSec = 60
+# A resume child that never exits must not wedge detection forever.
+$script:FreeUsageResumeStartCapSec = 1800
 $script:FreeUsageScanSec = 10
+# One clock for the free-usage machine: every decision reads this seam, so a
+# harness can freeze or step time without the real wall clock leaking in.
+function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
 $script:FreeUsageLastScan = [int64]0
 $script:FreeUsageLedgerMaxAgeSec = 86400
 $script:FreeUsageResumePrompt = 'Continue the task from where it stopped. If it is not finished, keep working without asking questions. When it is done, give the final results of the task, then finish with exactly this line: TASK DONE'
@@ -378,6 +392,7 @@ $script:EgressRecoveryMaxSec = 300
 $script:EgressRecoveryProbeGapSec = 15
 $script:EgressRecoveryLogGapSec = 60
 $script:EgressRecovery = $null
+$script:FreeUsageResumeStartedAt = [int64]0
 $script:FreeUsageResumeProc = $null
 $script:FreeUsageResumeTask = $null
 $script:FreeUsageResumeWrapper = $null
@@ -3138,7 +3153,7 @@ function Cancel-Pending {
   Remove-PendingTask
   $script:Pending = $null
   $script:PendingTimer.Stop()
-  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = '' }
+  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = ''; $script:FreeUsageResumeStartedAt = [int64]0 }
   Enable-Buttons
   Log 'cancelled current command'
   # taskkill /F gives rotation no chance to run its own teardown; restore the
@@ -3164,7 +3179,7 @@ function Complete-Pending {
   }
   Remove-PendingTask
   $script:Pending = $null
-  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = '' }
+  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = ''; $script:FreeUsageResumeStartedAt = [int64]0 }
   Enable-Buttons
   Refresh-Status
   Update-WgcfStatus
@@ -3688,7 +3703,7 @@ function Maybe-WgcfSched {
 
 function Read-FreeUsageLedger {
   param([string]$Path = $script:FreeUsageLedgerFile)
-  $empty = @{ version = 1; sessions = @{}; observed = @{} }
+  $empty = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
   if (-not (Test-Path -LiteralPath $Path)) { return $empty }
   try {
     $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
@@ -3702,6 +3717,23 @@ function Read-FreeUsageLedger {
           errorCountSeen = [int]$s.errorCountSeen
           lastOutcome    = [string]$s.lastOutcome
           resolved       = [bool]$s.resolved
+          holdUntil      = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdUntil') { $s.holdUntil } else { 0 })
+          holdLoggedAt   = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdLoggedAt') { $s.holdLoggedAt } else { 0 })
+          holdErrSec     = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdErrSec') { $s.holdErrSec } else { 0 })
+        }
+      }
+    }
+    # Rotation budget per walled message: count/lastAt/holdUntil. Keeping it
+    # keyed by message id means a new wall is a new budget, and the reset time
+    # of the wall that was actually retried is what the wait is measured from.
+    $rotations = @{}
+    if ($j -and ($j.PSObject.Properties.Name -contains 'rotations') -and $j.rotations) {
+      foreach ($p in $j.rotations.PSObject.Properties) {
+        $rr = $p.Value
+        $rotations[$p.Name] = @{
+          count = [int]$rr.count
+          lastAt = [int64]$rr.lastAt
+          at = [int64]$(if ($rr.PSObject.Properties.Name -contains 'at') { $rr.at } else { 0 })
         }
       }
     }
@@ -3719,19 +3751,33 @@ function Read-FreeUsageLedger {
         }
       }
     }
-    return @{ version = 1; sessions = $sessions; observed = $observed }
+    return @{ version = 1; sessions = $sessions; observed = $observed; rotations = $rotations }
   } catch { return $empty }
 }
 
 function Save-FreeUsageLedger {
   param([hashtable]$Ledger, [string]$Path = $script:FreeUsageLedgerFile)
   try {
-    $obj = @{ version = 1; sessions = @{}; observed = @{} }
+    $obj = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     foreach ($k in @($Ledger.sessions.Keys)) {
       $e = $Ledger.sessions[$k]
       if ([int64]$e.lastAttemptAt -gt 0 -and ($now - [int64]$e.lastAttemptAt) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
       $obj.sessions[$k] = $e
+    }
+    # Rotation budgets are bounded twice: by age and by count, so the file
+    # cannot grow with every walled message.
+    if ($Ledger.ContainsKey('rotations') -and $Ledger.rotations) {
+      $rotKeep = New-Object System.Collections.Generic.List[object]
+      foreach ($rk in @($Ledger.rotations.Keys)) {
+        $re = $Ledger.rotations[$rk]
+        if (-not $re) { continue }
+        if (($now - [int64]$re.at) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
+        $rotKeep.Add([pscustomobject]@{ key = $rk; entry = $re })
+      }
+      foreach ($it in @($rotKeep | Sort-Object { [int64]$_.entry.at } -Descending | Select-Object -First 32)) {
+        $obj.rotations[$it.key] = $it.entry
+      }
     }
     # Observations are evidence of a block the client healed on its own. Keep
     # them bounded the same way, newest first, so the ledger cannot grow.
@@ -3836,6 +3882,7 @@ try:
               WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_type,
            (SELECT z.seq FROM session_message z
               WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_seq,
+           CAST(json_extract(sm.data,'$.error.retryAfterMs') AS INTEGER) AS retry_after_ms,
            (CASE WHEN json_extract(sm.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END) AS has_retry,
            (SELECT CASE WHEN json_extract(a.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END FROM session_message a
               WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq
@@ -3859,7 +3906,8 @@ try:
             'userAfter': r[11], 'errorCount': r[12], 'assistantAfter': r[13],
             'lastAssistantErrorType': r[14], 'lastAssistantBlock': r[15],
             'newestType': r[16], 'newestSeq': r[17],
-            'hasRetry': r[18], 'lastAssistantRetry': r[19],
+            'retryAfterMs': r[18],
+            'hasRetry': r[19], 'lastAssistantRetry': r[20],
         })
     print(json.dumps(out))
     conn.close()
@@ -3883,6 +3931,12 @@ except Exception as e:
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($r in @($arr)) {
       if ($r.PSObject.Properties.Name -contains 'error') { Log-FreeUsage ('free-usage: db read: ' + $r.error); return @() }
+      # The free-model wall is a daily window: retryAfterMs is when the
+      # allocation refills. 0 when the tier did not report one. PS 5.1 has no
+      # if-expression, so the reset stamp is computed here, not in the literal.
+      $retryMs = [int64]$r.retryAfterMs
+      $resetAtMs = [int64]0
+      if ($retryMs -gt 0) { $resetAtMs = [int64]$r.timeCreated + $retryMs }
       [void]$list.Add([pscustomobject]@{
         MessageId              = [string]$r.messageID
         SessionId              = [string]$r.sessionID
@@ -3902,6 +3956,8 @@ except Exception as e:
         LastAssistantBlock     = [bool]($r.lastAssistantBlock -eq 1)
         NewestType             = [string]$r.newestType
         NewestSeq              = [int64]$r.newestSeq
+        RetryAfterMs           = $retryMs
+        ResetAtMs              = $resetAtMs
         HasRetry               = [bool]($r.hasRetry -eq 1)
         LastAssistantRetry     = [bool]($r.lastAssistantRetry -eq 1)
       })
@@ -3911,6 +3967,37 @@ except Exception as e:
     Remove-Item $pyFile -Force -ErrorAction SilentlyContinue
     Remove-Item "$pyFile.err" -Force -ErrorAction SilentlyContinue
   }
+}
+
+# Is the system WARP client carrying traffic? One helper so the gate, the
+# planner and the harness read the same seam instead of shelling warp-cli
+# three different ways.
+function Test-SystemWarpConnected {
+  $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path $warpExe)) { return $false }
+  try { return (((& $warpExe --accept-tos status 2>&1) | Out-String) -match 'Status update:\s*Connected') } catch { return $false }
+}
+
+# System WARP lane proof: warp-reset records one {ts, ok} row per registration
+# reset, and ok is only true when the reset's own probe answered 200. A row
+# newer than the failure is therefore the same evidence a wgcf epoch is on the
+# tunnel lane: the identity the wall keyed on is gone.
+function Test-WarpResetSince([int64]$SinceMs) {
+  try {
+    $p = Join-Path $script:Root 'warp-reset-state.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    $since = [int64][Math]::Floor($SinceMs / 1000)
+    # PS 5.1 ConvertFrom-Json can hand back a single nested array through the
+    # pipeline; unroll it before normalizing (same shape oc2api.ps1 guards).
+    $hist = @((Get-Content -LiteralPath $p -Raw | ConvertFrom-Json))
+    if ($hist.Count -eq 1 -and $hist[0] -is [System.Array]) { $hist = @($hist[0]) }
+    foreach ($e in $hist) {
+      if ($null -eq $e) { continue }
+      if (-not ($e.PSObject.Properties.Name -contains 'ok')) { continue }
+      if ([int64]$e.ts -gt $since -and [bool]$e.ok) { return $true }
+    }
+  } catch {}
+  return $false
 }
 
 # Gate: the wgcf tunnel is the live agent egress and its block was activated
@@ -3952,6 +4039,30 @@ function Test-CleanAgentEgress {
       if (-not $idle) { return $false }
     }
     return $true
+  }
+  # System WARP lane: the gateway rides the host route (warp.enabled=false) and
+  # warp-cli is the egress, with no wgcf account yet - the normal state right
+  # after the WARP lane was connected. The tunnel checks below cannot describe
+  # it, so this used to report "not clean" forever: the free-usage loop rotated
+  # warp-reset every gap until its hourly cap and never resumed, even after a
+  # reset whose own probe answered 200. Proof here is that recorded reset.
+  $wgcfActive = $false
+  if ($Override -and $Override.ContainsKey('State')) {
+    $wgcfActive = [bool]([string]$Override['State'].active)
+  } else {
+    try {
+      if (Test-Path -LiteralPath $script:WgcfStateFile) {
+        $s0 = Get-Content -LiteralPath $script:WgcfStateFile -Raw | ConvertFrom-Json
+        $wgcfActive = [bool]([string]$s0.active)
+      }
+    } catch {}
+  }
+  if (-not $wgcfActive) {
+    $warpUp = O 'WarpConnected' { Test-SystemWarpConnected }
+    if (-not $warpUp) { return $false }
+    if ($SkipFreshness) { return $true }
+    if ($ErrorTsMs -le 0) { return $false }
+    return (Test-WarpResetSince $ErrorTsMs)
   }
   $active = ''; $method = ''; $updated = [int64]0
   if ($Override -and $Override.ContainsKey('State')) {
@@ -4149,6 +4260,13 @@ function Advance-EgressRecovery {
   $advanced = if ([int64]$g.badEpoch -gt 0) { [int64]$st.updated -gt [int64]$g.badEpoch } else { [int64]$st.updated -gt 0 }
   $moved = ([bool]$g.badAccount -and [bool]$st.active -and ([string]$st.active -ne [string]$g.badAccount))
   if (-not (Test-CleanAgentEgress -SkipFreshness)) { return }
+  # System WARP lane: a successful registration reset after the gate armed is
+  # the whole proof - there is no wgcf epoch or /64 to compare, and without
+  # this the gate sat on its 300s timeout holding background work.
+  if ([int64]$g.errorTsMs -gt 0 -and (Test-WarpResetSince $g.errorTsMs)) {
+    Exit-EgressRecovery 'released (warp reset)'
+    return
+  }
   $prefix = ''
   $prefixOk = $false
   if ($advanced -or $moved) {
@@ -4220,9 +4338,29 @@ function Test-FreeUsageResumeDone {
 }
 
 function Complete-FreeUsageResume {
+  param([switch]$Force)
   if (-not $script:FreeUsageBusy) { return }
-  if (-not $script:FreeUsageResumeTask -and -not $script:FreeUsageResumeProc) { return }
-  if (-not (Test-FreeUsageResumeDone)) { return }
+  if (-not $script:FreeUsageResumeTask -and -not $script:FreeUsageResumeProc) {
+    # Nothing tracked: a start that half-failed leaves Busy true with no child.
+    # Only -Force may clear that, so a missing handle is never silent success.
+    if ($Force) {
+      $script:FreeUsageBusy = $false
+      $script:FreeUsageBusySession = ''
+      $script:FreeUsageResumeStartedAt = [int64]0
+    }
+    return
+  }
+  if (-not $Force -and -not (Test-FreeUsageResumeDone)) { return }
+  if ($Force) {
+    # A hung resume must not keep running behind the panel and fight the next
+    # one for the same session; stop it before releasing the flag.
+    try {
+      if ($script:FreeUsageResumeTask) { Stop-ScheduledTask -TaskName $script:FreeUsageResumeTask -ErrorAction SilentlyContinue }
+      elseif ($script:FreeUsageResumeProc -and -not $script:FreeUsageResumeProc.HasExited) {
+        & taskkill.exe /T /F /PID $script:FreeUsageResumeProc.Id 2>$null | Out-Null
+      }
+    } catch {}
+  }
   $summary = 'finished'
   try {
     if ($script:FreeUsageResumeOut -and (Test-Path -LiteralPath $script:FreeUsageResumeOut)) {
@@ -4251,6 +4389,7 @@ function Complete-FreeUsageResume {
   $script:FreeUsageResumeErr = ''
   $script:FreeUsageBusy = $false
   $script:FreeUsageBusySession = ''
+  $script:FreeUsageResumeStartedAt = [int64]0
 }
 
 # Free-usage has priority over proactive WARP work. Classify whatever command
@@ -4317,7 +4456,19 @@ function Invoke-ForceRotate {
 
 function Maybe-FreeUsageResume {
   if (-not $script:FreeUsageResumeOn) { return }
-  if ($script:FreeUsageBusy) { return }
+  $now = Get-FreeUsageNow
+  if ($script:FreeUsageBusy) {
+    # A resume child that hangs (dead upstream, a prompt the agent never
+    # answers) used to leave FreeUsageBusy true forever, so detection stopped
+    # for the rest of the panel's life. Abandon it after the cap and let the
+    # next tick decide again.
+    if ([int64]$script:FreeUsageResumeStartedAt -gt 0 -and
+        ($now - [int64]$script:FreeUsageResumeStartedAt) -ge $script:FreeUsageResumeStartCapSec) {
+      Log-FreeUsage ('free-usage: resume {0} exceeded {1}s - abandoning it' -f $script:FreeUsageBusySession, $script:FreeUsageResumeStartCapSec)
+      Complete-FreeUsageResume -Force
+    }
+    return
+  }
   # A resume must not run while the gateway is leaving/restarting or a startup
   # restore is in flight: those would fight the route transition.
   if ($script:RcState -or $script:ResumeWgcfPending -or $script:BootRetryUntil) { return }
@@ -4326,12 +4477,48 @@ function Maybe-FreeUsageResume {
   # rotation (already handling it), or unrelated background work stops the scan.
   $pendClass = Get-FreeUsagePendingClass
   if ($pendClass -eq 'user' -or $pendClass -eq 'own' -or $pendClass -eq 'otherbg') { return }
-  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if (($now - $script:FreeUsageLastScan) -lt $script:FreeUsageScanSec) { return }
   $script:FreeUsageLastScan = $now
   $signals = @(Get-FreeUsageSignals)
-  if ($signals.Count -eq 0) { return }
   $ledger = Read-FreeUsageLedger
+  # A session held for the reported quota window becomes due long after the
+  # error has aged out of the normal 30-minute scan window, so the held session
+  # gets one widened read when its window opens. Two misses 30s apart (a bad
+  # sqlite read looks the same as a deleted session) release the hold.
+  $heldId = ''; $heldUntil = [int64]0; $heldErrSec = [int64]0
+  foreach ($hk in @($ledger.sessions.Keys)) {
+    $he = $ledger.sessions[$hk]
+    if ([int64]$he.holdUntil -gt 0 -and $now -ge ([int64]$he.holdUntil - 60)) {
+      $heldId = $hk; $heldUntil = [int64]$he.holdUntil; $heldErrSec = [int64]$he.holdErrSec
+      break
+    }
+  }
+  if ($heldId) {
+    $inWindow = $false
+    foreach ($s in $signals) { if ($s.SessionId -eq $heldId) { $inWindow = $true; break } }
+    if (-not $inWindow) {
+      $wide = @()
+      if ($heldErrSec -gt 0 -and $script:SessionDb -and (Test-Path -LiteralPath $script:SessionDb)) {
+        $wide = @(Get-FreeUsageSignals -SinceMs ((([int64]$heldErrSec - 60) * 1000)))
+      }
+      if ($wide.Count -gt 0) {
+        $signals = $wide
+      } else {
+        $heMiss = $ledger.sessions[$heldId]
+        if ([int64]$heMiss.holdLoggedAt -gt 0 -and ($now - [int64]$heMiss.holdLoggedAt) -ge 30) {
+          $heMiss.holdUntil = [int64]0
+          $ledger.sessions[$heldId] = $heMiss
+          Save-FreeUsageLedger $ledger
+          Log-FreeUsage ('free-usage: {0} is gone from the session db - releasing the quota-window hold' -f $heldId)
+        } elseif ([int64]$heMiss.holdLoggedAt -le 0) {
+          $heMiss.holdLoggedAt = $now
+          $ledger.sessions[$heldId] = $heMiss
+          Save-FreeUsageLedger $ledger
+        }
+      }
+    }
+  }
+  if ($signals.Count -eq 0) { return }
   # Drop entries whose session has since produced an assistant turn with no error.
   # A healed block that was never resumed is evidence, not an attempt: record it
   # once so the next incident is provable from the ledger, not just the DB.
@@ -4366,7 +4553,9 @@ function Maybe-FreeUsageResume {
     if ($s.LastAssistantRetry) { continue }
     if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
     $ageB = $now - [int64][Math]::Floor($s.ErrorTsMs / 1000)
-    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    # A held session is read on a widened window once its quota window opens;
+    # its error is deliberately old and must not be dropped for it.
+    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec -and $s.SessionId -ne $heldId) { continue }
     if ($ageB -lt $script:FreeUsageGraceSec) { continue }
     $blockSig = $s
     break
@@ -4376,13 +4565,65 @@ function Maybe-FreeUsageResume {
   # error is terminal and old enough; Test-CleanAgentEgress (never a later
   # assistant row) is the only proof the block moved past it. Return after this
   # so a fresh 429 is never mistaken for a session that is ready to resume.
+  #
+  # The free-model wall reports retryAfterMs (~20 h, the daily window). A fresh
+  # identity clears it, so a few rotations are worth trying - but once the
+  # budget is spent the wall is a clock, not a block: holding for the reported
+  # reset beats churning registrations into Cloudflare's hourly cap.
+  $forceResume = $false
   if ($blockSig) {
+    $errSecB = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+    $rot = if ($ledger.ContainsKey('rotations') -and $ledger.rotations.ContainsKey($blockSig.MessageId)) {
+      $ledger.rotations[$blockSig.MessageId]
+    } else {
+      @{ count = 0; lastAt = [int64]0; at = $now }
+    }
+    $holdUntil = [int64]0
+    if ([int64]$blockSig.ResetAtMs -gt 0) {
+      $holdUntil = [int64][Math]::Floor([int64]$blockSig.ResetAtMs / 1000) + [int64]$script:FreeUsageResetSlackSec
+    }
+    if ($holdUntil -gt 0 -and $now -ge $holdUntil) {
+      $forceResume = $true
+      if ($ledger.ContainsKey('rotations')) { [void]$ledger.rotations.Remove($blockSig.MessageId) }
+      $when = [DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')
+      Log-FreeUsage ('free-usage: quota window for {0} reopened at {1} - resuming without rotating' -f $blockSig.SessionId, $when)
+    }
+  }
+  if ($blockSig -and -not $forceResume) {
     if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs)) {
       # A busy lane is not by itself a reason to rotate. If the active block
       # already moved past this error, resume now on the clean block instead of
       # waiting for an idle window: a resume starts a new run, it does not flip
       # the wire, so there is no in-flight request to cut.
       if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs -IgnoreIdle)) {
+      # Rotation budget: a fresh identity/64 is worth a few tries, then the
+      # wall is the daily clock the tier reported. Hold for its reset instead
+      # of spending Cloudflare's hourly registration cap for nothing.
+      if ([int]$rot.count -ge [int]$script:FreeUsageRotateAttemptCap) {
+        if ($holdUntil -gt 0) {
+          # Record the hold on the session so the window opening is acted on
+          # even after the error has aged out of the 30-minute scan window.
+          $hEntry = if ($ledger.sessions.ContainsKey($blockSig.SessionId)) { $ledger.sessions[$blockSig.SessionId] } else {
+            @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false; holdUntil = [int64]0; holdLoggedAt = [int64]0; holdErrSec = [int64]0 }
+          }
+          if ([int64]$hEntry.holdUntil -ne $holdUntil) {
+            $hEntry.holdUntil = $holdUntil
+            $hEntry.holdErrSec = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+            $hEntry.holdLoggedAt = [int64]0
+            $ledger.sessions[$blockSig.SessionId] = $hEntry
+          }
+          if (($now - [int64]$rot.at) -ge 300) {
+            $rot.at = $now
+            $ledger.rotations[$blockSig.MessageId] = $rot
+            Save-FreeUsageLedger $ledger
+            $when = [DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')
+            Log-FreeUsage ('free-usage: {0} rotation budget spent ({1}) - holding for the quota window at {2}' -f $blockSig.SessionId, $rot.count, $when)
+          } elseif ($ledger.sessions.ContainsKey($blockSig.SessionId) -and [int64]$ledger.sessions[$blockSig.SessionId].holdUntil -eq $holdUntil) {
+            Save-FreeUsageLedger $ledger
+          }
+        }
+        return
+      }
       # Need a rotation that lands after the failure. Only ask while the rest of
       # the egress path is healthy, and rate-limit the request.
       $basics = Test-CleanAgentEgress -SkipFreshness
@@ -4421,6 +4662,13 @@ function Maybe-FreeUsageResume {
         $rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }
         Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0} via {1}, retry backoff {2}s)' -f $m, $rotCmd, $script:FreeUsageRotateGapCur)
         Run-Mgr @($rotCmd, $m) ("free-usage: rotate for clean block ({0} via {1})" -f $m, $rotCmd) -Background -Owner 'free-usage'
+        if ($ledger.ContainsKey('rotations')) {
+          $rot.count = [int]$rot.count + 1
+          $rot.lastAt = $now
+          if ([int64]$rot.at -le 0) { $rot.at = $now }
+          $ledger.rotations[$blockSig.MessageId] = $rot
+          Save-FreeUsageLedger $ledger
+        }
       }
       return
       }
@@ -4428,6 +4676,27 @@ function Maybe-FreeUsageResume {
   }
 
   $chosen = $null
+  # The reported window opened: resume the session that hit the wall. This
+  # deliberately skips the clean-egress test - a refilled quota is the proof,
+  # and the block may still look dirty to every heuristic here.
+  if ($forceResume -and $blockSig) {
+    $errSecF = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+    $entry = if ($ledger.sessions.ContainsKey($blockSig.SessionId)) { $ledger.sessions[$blockSig.SessionId] } else {
+      @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false; holdUntil = [int64]0; holdLoggedAt = [int64]0 }
+    }
+    if ([int64]$entry.lastAttemptAt -gt 0 -and ($errSecF - [int64]$entry.lastAttemptAt) -gt $script:FreeUsageChainResetSec) {
+      $entry.attempts = 0; $entry.resolved = $false; $entry.lastOutcome = ''
+    }
+    $settled = ($blockSig.UserAfter -eq 0) -and (-not $blockSig.LastAssistantBlock) -and
+      (($blockSig.NewestSeq -eq $blockSig.Seq) -or ($blockSig.NewestType -eq 'idle'))
+    if ($settled -and -not $entry.resolved -and ([int]$entry.attempts -lt $script:FreeUsageAttemptCap)) {
+      $chosen = @{ Signal = $blockSig; Entry = $entry }
+    } elseif ($settled -and [int]$entry.attempts -ge $script:FreeUsageAttemptCap) {
+      $entry.lastOutcome = 'exhausted'
+      $ledger.sessions[$blockSig.SessionId] = $entry
+    }
+  }
+  if ($null -eq $chosen) {
   foreach ($s in $signals) {
     if (-not $s.SessionId -or -not $s.MessageId) { continue }
     if ($s.Archived) { continue }
@@ -4439,7 +4708,7 @@ function Maybe-FreeUsageResume {
     if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
     $errSec = [int64][Math]::Floor($s.ErrorTsMs / 1000)
     $age = $now - $errSec
-    if ($age -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    if ($age -gt $script:FreeUsageSignalMaxAgeSec -and $s.SessionId -ne $heldId) { continue }
     if ($age -lt $script:FreeUsageGraceSec) { continue }
     # Already recovered on a later assistant turn.
     if ($s.AssistantAfter -gt 0 -and -not $s.LastAssistantErrorType) { continue }
@@ -4470,6 +4739,7 @@ function Maybe-FreeUsageResume {
     $chosen = @{ Signal = $s; Entry = $entry }
     break
   }
+  }
   Save-FreeUsageLedger $ledger
   if ($null -eq $chosen) { return }
   $sig = $chosen.Signal
@@ -4496,14 +4766,17 @@ function Maybe-FreeUsageResume {
   $entry.errorCountSeen = [int]$sig.ErrorCount
   $entry.lastOutcome = 'resuming'
   $entry.resolved = $false
+  $entry.holdUntil = [int64]0
   $ledger.sessions[$sig.SessionId] = $entry
   Save-FreeUsageLedger $ledger
   $script:FreeUsageBusy = $true
   $script:FreeUsageBusySession = $sig.SessionId
+  $script:FreeUsageResumeStartedAt = $now
   Log-FreeUsage ('free-usage: resuming {0} attempt {1}/{2}' -f $sig.SessionId, $entry.attempts, $script:FreeUsageAttemptCap)
   if (-not (Start-FreeUsageResume $sig.Directory $sig.SessionId $script:FreeUsageResumePrompt)) {
     $script:FreeUsageBusy = $false
     $script:FreeUsageBusySession = ''
+    $script:FreeUsageResumeStartedAt = [int64]0
   }
 }
 

@@ -2165,6 +2165,8 @@ Describe 'panel free-usage rotation backoff' {
   function Save-FreeUsageLedger($l) {}
   function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
   function Log-FreeUsage([string]$s) { if ($script:FULog) { [void]$script:FULog.Add($s) } }
+  # The machine reads one clock seam; keep the wall clock in these tests.
+  function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   function Test-CleanAgentEgress {
     param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness)
     if ($SkipFreshness) { return [bool]$script:CleanBasics }
@@ -2202,6 +2204,9 @@ Describe 'panel free-usage rotation backoff' {
     $script:FreeUsageRotateGapSec = 30
     $script:FreeUsageRotateGapCur = 30
     $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
     $script:FreeUsageRotateLastAt = [int64]0
     $script:FreeUsageRotateEpoch = [int64]-1
     $script:FreeUsageResumePrompt = 'x'
@@ -2271,6 +2276,8 @@ Describe 'panel free-usage priority preemption' {
   function Save-FreeUsageLedger($l) {}
   function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
   function Log-FreeUsage([string]$s) {}
+  # The machine reads one clock seam; keep the wall clock in these tests.
+  function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   function Test-CleanAgentEgress {
     param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness)
     if ($SkipFreshness) { return [bool]$script:CleanBasics }
@@ -2316,6 +2323,9 @@ Describe 'panel free-usage priority preemption' {
     $script:FreeUsageRotateGapSec = 30
     $script:FreeUsageRotateGapCur = 30
     $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
     $script:FreeUsageRotateLastAt = [int64]0
     $script:FreeUsageRotateEpoch = [int64]-1
     $script:FreeUsageResumePrompt = 'x'
@@ -2416,6 +2426,192 @@ Describe 'panel free-usage priority preemption' {
     Maybe-FreeUsageResume
     $script:RotateRequests.Count | Should Be 0
     $script:EnterCalls.Count | Should Be 0
+  }
+}
+
+Describe 'panel free-usage reset-aware hold' {
+  # The free-model wall reports retryAfterMs (~20 h, the daily window). A fresh
+  # identity/64 clears it, so a few rotations are worth trying; past the budget
+  # the wall is a clock, and the machine must wait for the reported reset and
+  # resume by itself instead of churning registration resets into the hourly cap.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $htok = $null; $herr = $null
+  $hast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$htok, [ref]$herr)
+  $hdefs = ($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Maybe-FreeUsageResume', 'Get-FreeUsagePendingClass', 'Test-WarpResetSince') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+
+  function Get-FreeUsageSignals {
+    param([string]$DbPath, [int64]$SinceMs = 0)
+    return @($script:Signal)
+  }
+  function Read-FreeUsageLedger { return $script:FULedger }
+  function Save-FreeUsageLedger($l) { $script:SavedLedger = $l }
+  function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
+  function Log-FreeUsage([string]$s) { if ($null -ne $script:FULog) { [void]$script:FULog.Add($s) } }
+  function Get-FreeUsageNow { return [int64]$script:FUClock }
+  function Test-CleanAgentEgress {
+    param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle)
+    if ($SkipFreshness) { return $true }
+    return $false
+  }
+  function Get-WgcfRotationEpoch { return [int64]0 }
+  function Get-WgcfCleanCount { return 0 }
+  function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
+  function Test-EgressRecoveryActive { return $false }
+  function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0, [switch]$Preempt) return $true }
+  function Set-FreeUsageYield {}
+  function Clear-FreeUsageYield {}
+  function Run-Mgr {
+    param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
+  }
+  function Start-FreeUsageResume {
+    param([string]$Dir, [string]$SessionId, [string]$Prompt)
+    [void]$script:ResumeCalls.Add($SessionId)
+    return $true
+  }
+  . ([scriptblock]::Create($hdefs))
+
+  BeforeEach {
+    $script:RealTestRoot = $root
+    $script:FUClock = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:FreeUsageResumeOn = $true
+    $script:FreeUsageBusy = $false
+    $script:Pending = $null
+    $script:RcState = $null
+    $script:ResumeWgcfPending = $false
+    $script:BootRetryUntil = 0
+    $script:FreeUsageLastScan = 0
+    $script:MgrQueue = New-Object System.Collections.ArrayList
+    $script:FreeUsageScanSec = 10
+    $script:FreeUsageSignalMaxAgeSec = 1800
+    $script:FreeUsageGraceSec = 20
+    $script:FreeUsageAttemptCap = 3
+    $script:FreeUsageCooldownSec = 60
+    $script:FreeUsageChainResetSec = 300
+    $script:FreeUsageRotateGapSec = 30
+    $script:FreeUsageRotateGapCur = 30
+    $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
+    $script:FreeUsageRotateLastAt = [int64]0
+    $script:FreeUsageRotateEpoch = [int64]-1
+    $script:FreeUsageResumePrompt = 'x'
+    $script:RotateRequests = New-Object System.Collections.ArrayList
+    $script:ResumeCalls = New-Object System.Collections.ArrayList
+    $script:FULog = New-Object System.Collections.ArrayList
+    $script:FULedger = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
+    $script:SavedLedger = $null
+    $script:Root = $TestDrive
+    $errMs = ([int64]$script:FUClock * 1000) - 60000
+    $script:Signal = [pscustomobject]@{
+      SessionId = 'ses_x'; MessageId = 'm1'; Archived = $false; ParentId = ''
+      ErrorStatus = 429; HasRetry = $false; LastAssistantRetry = $false
+      Directory = $TestDrive
+      ErrorTsMs = $errMs
+      RetryAfterMs = [int64]70000000
+      ResetAtMs = ($errMs + [int64]70000000)
+      AssistantAfter = 0; LastAssistantErrorType = ''; LastAssistantBlock = $false
+      NewestSeq = 2; Seq = 2; NewestType = 'idle'; UserAfter = 0; ErrorCount = 1
+    }
+  }
+
+  AfterEach {
+    # The hold tests point $script:Root at $TestDrive; give the repo root back
+    # so later Describes keep reading the real panel source.
+    $script:Root = $script:RealTestRoot
+    $root = $script:RealTestRoot
+  }
+
+  It 'spends at most three rotations, then holds for the reported window' {
+    for ($i = 0; $i -lt 5; $i++) {
+      $script:FreeUsageLastScan = 0
+      # 300s steps: past every backoff gap, inside the signal age window
+      $script:FUClock = [int64]$script:FUClock + 300
+      Maybe-FreeUsageResume
+    }
+    $script:RotateRequests.Count | Should Be 3
+    (@($script:FULog) | Where-Object { $_ -match 'rotation budget spent' }).Count | Should BeGreaterThan 0
+    $script:ResumeCalls.Count | Should Be 0
+    # The hold is recorded on the session so the window opening is acted on
+    # after the error has aged out of the 30-minute scan window.
+    $script:SavedLedger.sessions['ses_x'].holdUntil | Should BeGreaterThan 0
+    $script:SavedLedger.sessions['ses_x'].holdErrSec | Should BeGreaterThan 0
+  }
+
+  It 'resumes by itself once the reported window opens' {
+    # The error is ~20 h old here - far outside the normal scan window - so
+    # only the recorded hold can bring this session back. ResetAtMs puts the
+    # reported window just past (holdUntil = resetSec + 60s slack).
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal.ErrorTsMs = ([int64]$errSec * 1000)
+    $script:Signal.ResetAtMs = ([int64]($script:FUClock - 70) * 1000)
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 1; lastAttemptAt = [int64]$errSec; errorCountSeen = 1
+      lastOutcome = 'resuming'; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    $script:RotateRequests.Count | Should Be 0
+    $script:ResumeCalls.Count | Should Be 1
+    $script:ResumeCalls[0] | Should Be 'ses_x'
+  }
+
+  It 'a fresh window never overrides a newer user turn' {
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal.ErrorTsMs = ([int64]$errSec * 1000)
+    $script:Signal.ResetAtMs = ([int64]($script:FUClock - 70) * 1000)
+    $script:Signal.UserAfter = 1
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 1
+      lastOutcome = ''; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    $script:ResumeCalls.Count | Should Be 0
+  }
+
+  It 'releases a hold whose session has left the db after two misses' {
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal = @()  # nothing in the db at all
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 1; lastAttemptAt = [int64]$errSec; errorCountSeen = 1
+      lastOutcome = 'resuming'; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    # First miss only stamps it.
+    $script:FULedger.sessions['ses_x'].holdUntil | Should BeGreaterThan 0
+    $script:FULedger.sessions['ses_x'].holdLoggedAt | Should Be ([int64]$script:FUClock)
+    # A second miss 30s later releases the hold.
+    $script:FUClock = [int64]$script:FUClock + 40
+    $script:FreeUsageLastScan = 0
+    Maybe-FreeUsageResume
+    $script:FULedger.sessions['ses_x'].holdUntil | Should Be 0
+  }
+
+  It 'the warp reset ledger proves the lane moved past the failure' {
+    $errSec = [int64]$script:FUClock - 60
+    $resetFile = Join-Path $TestDrive 'warp-reset-state.json'
+    # Only a successful reset AFTER the failure counts.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @(
+        [pscustomobject]@{ ts = $errSec - 30; ok = $false },
+        [pscustomobject]@{ ts = $errSec + 30; ok = $true }
+      )), (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $true
+    # A failed reset proves nothing.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @([pscustomobject]@{ ts = $errSec + 30; ok = $false })),
+      (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $false
+    # Nor does one that predates the failure.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @([pscustomobject]@{ ts = $errSec - 30; ok = $true })),
+      (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $false
   }
 }
 
@@ -2584,6 +2780,9 @@ Describe 'egress recovery gate' {
   }
   function Get-WgcfCleanCount { return [int]$script:CleanCount }
   function Get-GuiEgressPrefix { return [string]$script:Prefix }
+  # System WARP lane proof: these tests exercise the wgcf path, so the reset
+  # ledger never proves anything unless a test turns it on.
+  function Test-WarpResetSince { param([int64]$SinceMs) return [bool]$script:WarpResetOk }
   function Test-EgressRecoveryActive { return $false }
   function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0) return $true }
   function Test-Elevated { return $false }
@@ -2622,6 +2821,7 @@ Describe 'egress recovery gate' {
     $script:CleanCount = 5
     $script:Prefix = 'bad::/64'
     $script:Root = $TestDrive
+    $script:WarpResetOk = $false
     $script:WgcfStateFile = Join-Path $TestDrive 'state.json'
     Set-Content -LiteralPath $script:WgcfStateFile -Encoding ASCII -Value '{"active":"account_388","method":"wireguard","updated":100}'
   }

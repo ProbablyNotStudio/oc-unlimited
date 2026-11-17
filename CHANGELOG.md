@@ -1,3 +1,39 @@
+## v1.13.24 - 2026-11-17
+
+- Free-usage resume actually resumes on the WARP lane. The egress gate
+  (`Test-CleanAgentEgress`) only understood the wgcf tunnel and the usque pool,
+  so with `warp.enabled=false` and no wgcf account it reported "not clean"
+  forever: the panel rotated `warp-reset` every gap until the hourly cap and
+  never resumed the session - even after a reset whose own probe answered 200.
+  The gate now recognises the system WARP lane, with a successful
+  registration reset recorded after the failure (`warp-reset-state.json`)
+  as the proof, and `Advance-EgressRecovery` releases the recovery gate on the
+  same evidence instead of sitting out its 300 s timeout.
+- The wall is a daily window, and the error carries the refill time. Signals
+  now read `$.error.retryAfterMs` (`ResetAtMs = error + retryAfter`), the loop
+  buys at most 3 rotations per walled message (`FreeUsageRotateAttemptCap`),
+  and once the budget is spent it records a hold on the session
+  (`holdUntil`/`holdErrSec` in `free-usage-resume.json`) and waits for the
+  reported window instead of churning registration resets.
+- When the window opens the session resumes by itself, even though the error
+  has long left the 30-minute scan window: the held session triggers one
+  widened DB read (`holdErrSec`-anchored), its age filters are relaxed for that
+  session only, and a fresh user turn or a gone session releases the hold
+  (two misses 30 s apart).
+- A hung resume child can no longer wedge detection forever: the run is
+  abandoned after 30 minutes (`FreeUsageResumeStartCapSec`), the child is
+  stopped, and `Complete-FreeUsageResume -Force` can clear a half-failed start.
+- `Test-WarpResetSince` unrolls the nested-array shape PS 5.1 `ConvertFrom-Json`
+  hands back through the pipeline (same guard oc2api.ps1 already carries) -
+  without it the warp-lane proof never fired.
+- One clock seam for the machine (`Get-FreeUsageNow`) so the harness can step
+  time; `stage-freesig\run-isolated-test.ps1` drives 19 cases (warp-lane gate,
+  gate release, rotation budget, window-open resume, hang cap, ledger
+  round-trip) against stubs; Pester gains the `panel free-usage reset-aware
+  hold` suite (5 tests) and the free-usage/egress-gate harnesses stub the new
+  seams. Full suite 395 tests, 0 failures; gate PASS; panel restarted and
+  verified live (one instance, 956x1007 at 482,12).
+
 ## v1.13.23 - 2026-11-17
 
 - Panel `Direct-client WARP` card cleaned up. Four shortcuts removed at the
