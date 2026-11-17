@@ -956,12 +956,11 @@ $bFresh.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('fresh', $m) "fresh WARP block (verify with $m)"
 })
-$lblHint = New-Lbl 'direct lane only' 402 518 220 16 $C.Dim
+$lblHint = New-Lbl 'direct lane only' 702 518 190 16 $C.Dim
 $x = 40
 foreach ($pair in @(
   @{Text='wgcf Download';  Cmd='wgcf-download'; Color=$C.Yellow; W=130},
   @{Text='wgcf Register';  Cmd='wgcf-register'; Color=$C.Yellow; W=130},
-  @{Text='wgcf List';      Cmd='wgcf-list';     Color=$null;    W=120},
   @{Text='wgcf Fresh';     Cmd='wgcf-fresh';    Color=$C.Green; W=130}
 )) {
   $b = New-Btn $pair.Text $x 554 $pair.W 32 $pair.Color
@@ -970,8 +969,6 @@ foreach ($pair in @(
       Log 'registering wgcf WARP accounts (10)...'
       Run-Mgr @('wgcf-register', '10') 'register wgcf accounts'
     })
-  } elseif ($pair.Cmd -eq 'wgcf-list') {
-    $b.Add_Click({ Run-Mgr @('wgcf-list') 'list wgcf accounts' })
   } elseif ($pair.Cmd -eq 'wgcf-fresh') {
     $b.Add_Click({
       $m = Get-SelectedModel
@@ -991,7 +988,7 @@ foreach ($pair in @(
 # drafts.sqlite (state rows). That lock outlives the real upstream wall and
 # keeps the app blocked even when the upstream serves again - UI state
 # repair, never quota bypass.
-$bUnlock = New-Btn 'Unlock Desktop' 590 554 130 32
+$bUnlock = New-Btn 'Unlock Desktop' 454 554 130 32
 $bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
 
 # Lane connect: the direct-client egress lane in one click, the counterpart of
@@ -1000,9 +997,9 @@ $bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
 # puts the recorded WireGuard account on the wire - which disconnects warp-cli,
 # so openhop's App-Only proxy goes away until WARP is connected again. Both
 # verify warp=on instead of trusting "Connected".
-$bLaneWarp = New-Btn 'Connect WARP' 40 598 150 32 $C.Green
+$bLaneWarp = New-Btn 'Connect WARP' 40 592 150 32 $C.Green
 $bLaneWarp.Add_Click({ Run-Mgr @('lane-connect', 'warp') 'connect WARP lane' })
-$bLaneWgcf = New-Btn 'Connect wgcf' 198 598 150 32
+$bLaneWgcf = New-Btn 'Connect wgcf' 198 592 150 32
 $bLaneWgcf.Add_Click({ Run-Mgr @('lane-connect', 'wgcf') 'connect wgcf lane' })
 
 # Usque lane toggle: swaps the gateway between its internal WARP pool and the
@@ -1031,7 +1028,7 @@ function Update-UsqueToggle {
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
 $script:UsqueOn = Get-UsqueLaneOn
-$script:UsqueBtn = New-Btn 'Usque Lane' 728 554 160 32
+$script:UsqueBtn = New-Btn 'Usque Lane' 750 554 150 32
 Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $script:UsqueOn
 $script:UsqueBtn.Add_Click({
   # The lane stops/starts the CloudflareWARP service, so a filtered panel
@@ -1068,7 +1065,7 @@ function Update-OfmToggle {
   Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
 }
 $script:OfmOn = Get-OfmOn
-$script:OfmBtn = New-Btn 'Our Free Model' 224 510 170 32
+$script:OfmBtn = New-Btn 'Our Free Model' 218 510 170 32
 Set-ToggleStyle $script:OfmBtn 'Our Free Model' $script:OfmOn
 $script:OfmBtn.Add_Click({
   if ($script:OfmOn) {
@@ -1088,7 +1085,7 @@ $script:OfmBtn.Add_Click({
 # Rotation controls: Auto-Rotate is the single master switch over the wgcf
 # scheduler (Auto-Scale/refill stays separate); Force Rotate preempts any
 # in-flight command and rotates the direct lane now.
-$bAutoRotate = New-Btn 'Auto-Rotate' 630 510 140 32
+$bAutoRotate = New-Btn 'Auto-Rotate' 396 510 150 32
 Set-ToggleStyle $bAutoRotate 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
 $bAutoRotate.Add_Click({
   $script:WgcfSchedOn = -not $script:WgcfSchedOn
@@ -1100,7 +1097,7 @@ $bAutoRotate.Add_Click({
     Log 'auto-rotate started (rotate at 170k tokens / 25 min, idle-only)'
   } else { Log 'auto-rotate stopped' }
 })
-$bForceRotate = New-Btn 'Force Rotate' 778 510 140 32 $C.Green
+$bForceRotate = New-Btn 'Force Rotate' 554 510 140 32 $C.Green
 $bForceRotate.Add_Click({ Invoke-ForceRotate })
 # Build the account picker rows: name + last known status. Mirrors the scoring
 # in oc2api.ps1 Wgcf-List (burn cool-down 10m, quarantine 3 consecutive ACT/ERR
@@ -1245,7 +1242,7 @@ function Get-WgcfNonCleanTargets {
   [pscustomobject]@{ Targets = @($targets); KeptClean = $kept }
 }
 
-$bWgcfUse = New-Btn 'wgcf Use' 740 554 160 32
+$bWgcfUse = New-Btn 'wgcf Use' 592 554 150 32
 $bWgcfUse.Add_Click({
   $rows = @(Get-WgcfAccountRows)
   if ($rows.Count -eq 0) { Log 'no wgcf accounts with profiles'; return }
@@ -1626,16 +1623,15 @@ $bWgcfUse.Add_Click({
   [void]$dlg.ShowDialog()
   $dlg.Dispose()
 })
-# second row: diagnostics + toggles
-$bProxyTest = New-Btn 'Test Proxies' 40 592 120 32
+# second row: diagnostics + toggles. The Rotation / Blocks / WARP Diag
+# shortcuts were removed: `wgcf-list` (the row above) and `oc2api.ps1
+# usque-blocks` / `warp-diag` still exist in the CLI, and the dashboard carries
+# the rotation view. They crowded this row into the lane buttons.
+$bProxyTest = New-Btn 'Test Proxies' 356 592 120 32
 $bProxyTest.Add_Click({ Run-Mgr @('proxies-test') 'test proxies' })
-$bProxyFallback = New-Btn 'Proxy Fallback' 168 592 140 32
+$bProxyFallback = New-Btn 'Proxy Fallback' 484 592 140 32
 $bProxyFallback.Add_Click({ Run-Mgr @('proxies-fallback') 'proxy fallback' })
-$bRotateDash = New-Btn 'Rotation' 316 592 76 32
-$bRotateDash.Add_Click({ Start-Process 'http://127.0.0.1:8081/#rotation'; Log 'opened rotation dashboard' })
-$bBlocks = New-Btn 'Blocks' 400 592 76 32
-$bBlocks.Add_Click({ Run-Mgr @('usque-blocks') 'egress blocks' })
-$bAutoScale = New-Btn 'Auto-Scale' 484 592 122 32
+$bAutoScale = New-Btn 'Auto-Scale' 632 592 122 32
 Set-ToggleStyle $bAutoScale 'Auto-Scale' ([bool]$script:AutoScaleOn)
 $bAutoScale.Add_Click({
   $script:AutoScaleOn = -not $script:AutoScaleOn
@@ -1643,7 +1639,7 @@ $bAutoScale.Add_Click({
   Save-FolderState
   Log ('auto-scale ' + $(if ($script:AutoScaleOn) { 'enabled' } else { 'disabled' }))
 })
-$bWatchdog = New-Btn 'Watchdog' 614 592 128 32
+$bWatchdog = New-Btn 'Watchdog' 762 592 128 32
 Set-ToggleStyle $bWatchdog 'Watchdog' ([bool]$script:WatchdogOn)
 $bWatchdog.Add_Click({
   $script:WatchdogOn = -not $script:WatchdogOn
@@ -1651,8 +1647,6 @@ $bWatchdog.Add_Click({
   Save-FolderState
   Log ('watchdog ' + $(if ($script:WatchdogOn) { 'enabled' } else { 'disabled' }))
 })
-$bWarpDiag = New-Btn 'WARP Diag' 750 592 150 32
-$bWarpDiag.Add_Click({ Run-Mgr @('warp-diag') 'WARP exit diagnostics' })
 
 # --- gemini-web bridge card (cookie-backed Gemini, no API key)
 New-Card 'gemini-web bridge (cookie-backed Gemini)' 20 640 900 80 $C.Blue | Out-Null

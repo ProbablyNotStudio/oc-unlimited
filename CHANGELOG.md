@@ -1,3 +1,29 @@
+## v1.13.23 - 2026-11-17
+
+- Panel `Direct-client WARP` card cleaned up. Four shortcuts removed at the
+  request of the layout: `Rotation` (dashboard shortcut), `Blocks`
+  (`usque-blocks`), `WARP Diag` (`warp-diag`) and `wgcf List`. All four remain
+  available in the CLI (`wgcf-list`, `usque-blocks`, `warp-diag`) and the
+  dashboard still carries the rotation view - they were only crowding the card.
+- The card was genuinely broken, not just busy: it carried four overlapping
+  rows, so `Connect WARP` sat on top of `Test Proxies` and `Proxy Fallback`,
+  `Connect wgcf` covered `Rotation`, and `wgcf Use` covered `Usque Lane`. It is
+  now three clean rows with 8 px gutters, every button inside the card:
+  - row 1 (y=510): Fresh WARP Block · Our Free Model · Auto-Rotate · Force Rotate · hint
+  - row 2 (y=554): wgcf Download · wgcf Register · wgcf Fresh · Unlock Desktop · wgcf Use · Usque Lane
+  - row 3 (y=592): Connect WARP · Connect wgcf · Test Proxies · Proxy Fallback · Auto-Scale · Watchdog
+- New `tools\panel-layout-test.ps1 [-Path <gui.ps1>]`: parses every `New-Btn`
+  coordinate in the card band (including the loop-built wgcf row), fails on any
+  pairwise overlap, any button outside the card, the four removed shortcuts
+  reappearing, or a kept control going missing. 12/12 on the live file, and
+  verified to fail by reintroducing an overlap.
+- Verified live: gate PASS, panel restarted through the logon task (HIGH, one
+  instance, 956x1007), all 17 control rects read back over UI Automation with
+  zero overlaps and three distinct rows, the four removed labels gone from the
+  tree, a captured screenshot checked, and `Connect WARP` driven by real mouse
+  clicks three cycles - each logged `lane-connect: system WARP client is up and
+  egress reports warp=on`. Egress still `warp=on`.
+
 ## v1.13.22 - 2026-11-17
 
 - Direct-client egress lane is now one click in the panel, next to the Usque
