@@ -3488,6 +3488,9 @@ Describe 'gateway stop reports failure instead of faking success' {
   It 'runs stop and restart elevated in the panel' {
     $gui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc-unlimited-gui.ps1'))
     $gui | Should Match "(?s)function Test-AdminCommand.*?'usque-pool', 'usque-stop', 'stop', 'restart'"
+    # The Connect button installs a WireGuard tunnel / reconnects WARP, so it
+    # must run High like the other lane controls.
+    $gui | Should Match "(?s)function Test-AdminCommand.*?'lane-connect'"
   }
 }
 

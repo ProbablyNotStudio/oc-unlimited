@@ -994,6 +994,17 @@ foreach ($pair in @(
 $bUnlock = New-Btn 'Unlock Desktop' 590 554 130 32
 $bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
 
+# Lane connect: the direct-client egress lane in one click, the counterpart of
+# the Usque toggle next to it. Explicit, never silent: Connect WARP restores the
+# system WARP client (and takes the route back from a wgcf tunnel), Connect wgcf
+# puts the recorded WireGuard account on the wire - which disconnects warp-cli,
+# so openhop's App-Only proxy goes away until WARP is connected again. Both
+# verify warp=on instead of trusting "Connected".
+$bLaneWarp = New-Btn 'Connect WARP' 40 598 150 32 $C.Green
+$bLaneWarp.Add_Click({ Run-Mgr @('lane-connect', 'warp') 'connect WARP lane' })
+$bLaneWgcf = New-Btn 'Connect wgcf' 198 598 150 32
+$bLaneWgcf.Add_Click({ Run-Mgr @('lane-connect', 'wgcf') 'connect wgcf lane' })
+
 # Usque lane toggle: swaps the gateway between its internal WARP pool and the
 # usque MASQUE/TCP-443 exits, the only egress that works on networks dropping
 # WireGuard UDP 2408. Start sets auto=true (supervisor keeps it up); stop sets
@@ -1020,7 +1031,7 @@ function Update-UsqueToggle {
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
 $script:UsqueOn = Get-UsqueLaneOn
-$script:UsqueBtn = New-Btn 'Usque Lane' 590 554 160 32
+$script:UsqueBtn = New-Btn 'Usque Lane' 728 554 160 32
 Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $script:UsqueOn
 $script:UsqueBtn.Add_Click({
   # The lane stops/starts the CloudflareWARP service, so a filtered panel
@@ -2552,7 +2563,7 @@ $script:RunnerPrefix = 'OpenCode Unlimited Run '
 
 function Test-AdminCommand([string[]]$CmdArgs) {
   if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
-  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart'))
+  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart', 'lane-connect'))
 }
 
 # A task that runs cmd.exe directly flashes a console/Windows Terminal window in

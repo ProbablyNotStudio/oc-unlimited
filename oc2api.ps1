@@ -8481,6 +8481,91 @@ function Invoke-CurlTraceBounded {
   }
 }
 
+function Connect-DirectLane {
+  # Bring the direct-client egress lane up on demand (panel: Connect WARP / Connect wgcf).
+  # The lane is chosen explicitly, never silently: putting a wgcf account on the wire
+  # disconnects warp-cli, and openhop's App-Only lane needs the client Connected to have
+  # a proxy at :40000 at all. Both paths verify real egress instead of trusting
+  # "Connected"/"Running", because a connected client with a dead proxy carries nothing.
+  param([ValidateSet('warp', 'wgcf')][string]$Lane = 'warp')
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  $mode = Get-WgcfActivationMode
+  $state = Read-WgcfState
+
+  if ($Lane -eq 'wgcf') {
+    if ($mode -ne 'wireguard' -and $mode -ne 'wg-quick') {
+      Write-Err ("lane-connect: wgcf needs WireGuard activation (current mode: {0})" -f $mode)
+      return $false
+    }
+    if (-not $state.active) {
+      Write-Err 'lane-connect: no wgcf account recorded yet; run wgcf-register first'
+      return $false
+    }
+    Write-Info ("lane-connect: putting wgcf account {0} on the wire (warp-cli is disconnected first)" -f $state.active)
+    if (Wgcf-Resume) { return $true }
+    Write-Warn 'lane-connect: wgcf resume failed; falling back to the system WARP client'
+  }
+
+  if (-not (Test-Path -LiteralPath $warpCli)) {
+    Write-Err 'lane-connect: warp-cli.exe not found, so the WARP lane cannot be brought up'
+    return $false
+  }
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'lane-connect')) {
+    Write-Err 'lane-connect: another tunnel transition is in progress; try again'
+    return $false
+  }
+  try {
+    # Switching lanes means the wgcf tunnel must let go of the route first; a
+    # wireguard tunnel and a connected warp-cli cannot both carry traffic.
+    if (Test-WgcfTunnelActive $mode) {
+      Write-Info 'lane-connect: removing the wgcf tunnel so the WARP client can take the route'
+      if ($mode -eq 'wg-quick') {
+        if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
+          & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+        }
+      } else {
+        Stop-WgcfWireGuardTunnel
+      }
+      Write-WgcfState '' $mode
+    }
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
+    if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+      $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
+    }
+    $deadline = (Get-Date).AddSeconds(45)
+    $connected = $false
+    $attempt = 0
+    while ((Get-Date) -lt $deadline) {
+      $attempt++
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+      Start-Sleep -Seconds 2
+      $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+      if ("$st" -notmatch 'Status update:\s*Connected') { continue }
+      $connected = $true
+      $trace = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      if ("$trace" -match 'warp=on') {
+        Write-Ok 'lane-connect: system WARP client is up and egress reports warp=on'
+        return $true
+      }
+      # Connected but carrying nothing is the failure this lane actually has: the
+      # local SOCKS5 listener goes dead while the client still says Connected.
+      # Rebind it once instead of spinning on connect.
+      if ($attempt -eq 2) {
+        Write-Warn 'lane-connect: WARP is Connected but its proxy is not answering; rebinding it'
+        [void](Invoke-WarpCliBounded -CliArgs @('disconnect') -TimeoutSec 10)
+        Start-Sleep -Seconds 1
+      }
+    }
+    if ($connected) {
+      Write-Err 'lane-connect: WARP reports Connected but egress never reported warp=on'
+    } else {
+      Write-Err 'lane-connect: WARP did not come back Connected'
+    }
+    return $false
+  } finally { Exit-WgcfTunnelLock }
+}
+
 function Reset-WarpRegistrationIdentity {
   # A registration reset (delete + new) mints a brand-new WARP device identity.
   # When the gateway rides the system WARP client (warp.enabled=false), the
@@ -9099,7 +9184,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup')
+$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -9180,6 +9265,11 @@ switch ($cmd) {
     if ($okCount -gt 0) { exit 0 } else { exit 2 }
   }
   'warp-diag' { Show-WarpDiag; exit 0 }
+  'lane-connect' {
+    # Optional first arg picks the lane; default is the system WARP client.
+    $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
+    if (Connect-DirectLane -Lane $lane) { exit 0 } else { exit 1 }
+  }
   'doctor'  {
     $dj = @($rest | Where-Object { $_ -eq '--json' }).Count -gt 0
     $df = @($rest | Where-Object { $_ -eq '--fix' }).Count -gt 0

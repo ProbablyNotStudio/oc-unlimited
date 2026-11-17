@@ -1,3 +1,39 @@
+## v1.13.22 - 2026-11-17
+
+- Direct-client egress lane is now one click in the panel, next to the Usque
+  toggle: `Connect WARP` (green) and `Connect wgcf` (ghost) on the
+  `Direct-client WARP` card, both run elevated. `Unlock Desktop` had been
+  covered by the Usque button; it now sits at x=590, Usque at x=728.
+- New CLI verb `lane-connect [warp|wgcf]` (`Connect-DirectLane`). The lane is
+  chosen explicitly, never silently: putting a wgcf account on the wire
+  disconnects warp-cli, and openhop's App-Only lane needs the client Connected
+  to have a proxy at `127.0.0.1:40000` at all. An earlier auto-prefer version
+  proved this the hard way - one call resumed `account_269` and left the
+  openhop lane dead.
+- `warp` lane: takes the route back from an active wgcf tunnel first
+  (`Stop-WgcfWireGuardTunnel` / `wg-quick down`, then clears the recorded
+  account), then connects warp-cli and waits for `warp=on` through the
+  posture-appropriate tracer (SOCKS5 listener in proxy mode, direct otherwise).
+  A client that says `Connected` while its proxy is dead gets exactly one
+  rebind, not a spin. Bounded at 45 s and fails honestly.
+- `wgcf` lane: refuses unless the activation mode is really `wireguard` /
+  `wg-quick` and an account is recorded (so `Wgcf-Resume`'s "nothing to
+  resume" success cannot be mistaken for a live lane), then resumes that
+  account; a failed resume falls back to the WARP lane.
+- Both paths hold the wgcf tunnel lock, and `lane-connect` is refused while the
+  usque lane owns egress.
+- Verified in isolation (`stage-lane\run-isolated-test.ps1`, 13/13, three
+  cycles) with warp-cli, curl, clock/sleep, wgcf state/tunnel and the tunnel
+  lock stubbed: wgcf lane refuses without WireGuard and without an account,
+  resumes the recorded account, warp lane tears down a live wgcf tunnel, one
+  rebind for a dead proxy, bounded honest failure, busy lock touches nothing,
+  failed resume falls back to WARP. Then live: promoted through the gate
+  (Pester + `/healthz` 200, encodings preserved), `lane-connect warp` repaired
+  the real lane (wgcf tunnel removed, `Connected`, `:40000` open, `warp=on`),
+  and the panel was restarted and driven by real mouse clicks three times -
+  each cycle logged `lane-connect: system WARP client is up and egress reports
+  warp=on`.
+
 ## v1.13.21 - 2026-11-17
 
 - `warp-reset` no longer dies on its own advisory trace. With the client in
