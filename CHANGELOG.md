@@ -1,3 +1,32 @@
+## v1.13.30 - 2026-11-18
+
+- **Rotations no longer cut the TUI connection.** Proxy changes are now
+  adopted with a CSRF-authenticated `POST /api/config/reload` against the
+  dashboard (session cookie + `X-CSRF-Token` from login), so new requests pick
+  up the new proxy while in-flight streams keep their old connection. A
+  process restart is only a fallback when reload does not report the list in
+  time. Verified live: gateway PID unchanged across a reload+apply, health
+  ready, proxy count correct.
+- In app-only scope, automatic rotations are intercepted at dispatch:
+  `wgcf-next`, `wgcf-fresh` and `warp-reset` all call the same
+  `Invoke-AppOnlyWgcfRotation` — live userspace wireproxy probe of the clean
+  inventory + a pool slice first (a stale "clean" row never reaches the slow
+  5-port activation path), loopback wireproxy activation with a model probe,
+  `state.json` bookkeeping, and direct HTTPS registration only when nothing
+  answers. No `Stop-WarpCliForTunnel`, no `wireguard.exe`, no route change,
+  no gateway restart. `Test-AppLaneEgress` in the panel treats a live loopback
+  lane as clean in the free-usage gate.
+- The app-lane state preserves the ORIGINAL gateway proxy snapshot across
+  rotations, so `lane-app-stop` never restores a previous lane.
+- Live limitation (honest): the end-to-end switch could not be proven during
+  this run because outbound UDP 2408 was down — every userspace probe returned
+  NET, the existing probe-path backoff engaged, and the rotation failed with
+  no proxy/tunnel/restart change. The no-disruption mechanism itself is
+  verified; a successful switch needs the UDP path back.
+- Tests: Pester 409/0 (new hot-reload and app-rotation assertions), lane
+  harness 17/17, free-usage harness 23/23, layout 12/12, doc-drift 26/0,
+  gate PASS.
+
 ## v1.13.29 - 2026-11-18
 
 - **Lane scope is app-only by default.** `lane-connect warp|wgcf` (both panel

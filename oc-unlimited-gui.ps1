@@ -4136,6 +4136,22 @@ function Test-WarpResetSince([int64]$SinceMs) {
 # Gate: the wgcf tunnel is the live agent egress and its block was activated
 # after the failure. All OS reads are overridable so a harness can simulate a
 # world without flipping the real tunnel.
+# App-only lanes carry opencode through a loopback proxy instead of a system
+# tunnel, so the "tunnel service Running" proof below does not apply to them.
+function Test-AppLaneEgress {
+  param([int64]$ErrorTsMs = 0)
+  try {
+    $p = Join-Path $script:Root 'wgcf-accounts\app-lane.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    if (-not $j -or -not $j.port -or -not $j.started) { return $false }
+    if ($ErrorTsMs -gt 0 -and ([int64]$j.started * 1000) -le $ErrorTsMs) { return $false }
+    $c = New-Object Net.Sockets.TcpClient
+    try { $c.Connect('127.0.0.1', [int]$j.port); return $true } catch { return $false }
+    finally { $c.Close() }
+  } catch { return $false }
+}
+
 function Test-CleanAgentEgress {
   param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle, [hashtable]$Override = @{})
   function O([string]$k, [scriptblock]$calc) {
@@ -4151,6 +4167,11 @@ function Test-CleanAgentEgress {
     } catch { return $false }
   }
   if ($warp) { return $false }
+  # App-only lane: proof is a live loopback proxy started after the failure
+  # (its rotation already probed the model through it before switching).
+  if (-not $Override -or -not $Override.ContainsKey('AppLane')) {
+    if (Test-AppLaneEgress -ErrorTsMs $ErrorTsMs) { return $true }
+  } elseif ($Override['AppLane']) { return $true }
   # Usque lane: a live multi-exit pool is the agent egress, not the wgcf tunnel.
   # The gateway hops exits per request, so a resume is not pinned to the burned
   # block; a ready gateway plus one healthy exit is proof enough. No freshness

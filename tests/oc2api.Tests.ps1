@@ -2646,10 +2646,10 @@ Describe 'app-only lane scope' {
     $oc | Should Match 'Test-AppOnlyLane.*-not \$sys'
   }
   It 'app-only wgcf uses loopback wireproxy and never installs a system tunnel' {
-    $oc | Should Match 'Start-WgcfAppLane -Account \$acct -Model \$connectModel'
+    $oc | Should Match 'Start-WgcfAppLane -Account \$acct -Model \$Model'
     $oc | Should Match "\`$proxy = 'http://127\.0\.0\.1:' \+ \`$port"
-    $oc | Should Match 'Set-GatewayUsqueProxies -ProxyLines @\(\$proxy\)'
-    $oc | Should Match 'Restore-GatewayProxies -Snapshot \$snap'
+    $oc | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$proxy\)'
+    $oc | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$restore\.proxies\)'
     $oc | Should Match 'Stop-Process -Id \$proc\.Id -Force'
   }
   It 'app-only warp binds the gateway to the WARP client proxy' {
@@ -2659,6 +2659,27 @@ Describe 'app-only lane scope' {
   It 'exposes lane-app-stop to restore the original proxy list' {
     $oc | Should Match "'lane-app-stop' \{"
     $oc | Should Match 'Stop-WgcfAppLane'
+  }
+  It 'adopts proxy changes with a hot reload before any restart' {
+    $oc | Should Match '/api/config/reload'
+    $oc | Should Match 'X-CSRF-Token'
+    $oc | Should Match 'function Apply-GatewayProxies'
+    $oc | Should Match 'Invoke-GatewayConfigReload -ConfigPath \$ConfigPath'
+    $oc | Should Match 'Restart-GatewayForProxies -Wanted @\(\$ProxyLines\)\.Count'
+  }
+  It 'routes automatic rotations through the app-only path' {
+    $oc | Should Match "'wgcf-next' \{(?s).{0,400}Test-AppOnlyLane"
+    $oc | Should Match "'wgcf-fresh'  \{(?s).{0,400}Test-AppOnlyLane"
+    $oc | Should Match "'warp-reset' \{(?s).{0,400}Test-AppOnlyLane"
+    $oc | Should Match 'Invoke-AppOnlyWgcfRotation -Model \$am'
+    $oc | Should Match 'Invoke-WgcfParallelWave -Accounts \$pool -Model \$Model'
+    $oc | Should Match 'Auto-ScaleWarpPool -Model \$Model -Force'
+  }
+  It 'treats a live loopback lane as clean in the free-usage gate' {
+    $gui = Get-Content -LiteralPath (Join-Path $root 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match 'function Test-AppLaneEgress'
+    $gui | Should Match 'Test-AppLaneEgress -ErrorTsMs \$ErrorTsMs'
+    $gui | Should Match 'wgcf-accounts\\app-lane\.json'
   }
 }
 

@@ -7545,6 +7545,54 @@ function Stop-UsqueProcesses {
 
 # Snapshot + replace the gateway proxy list. The caller stores the snapshot in
 # usque-pool.json so usque-stop can put the original list back.
+# Hot-reload the gateway's config so a proxy change applies to NEW requests
+# without stopping the process - in-flight streams keep their old connection.
+# The dashboard needs a session cookie and a CSRF token on writes.
+function Invoke-GatewayConfigReload {
+  param([string]$ConfigPath = $config)
+  try {
+    $cj = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $base = 'http://127.0.0.1:8081'
+    if ($cj.webui -and $cj.webui.listen) { $base = 'http://' + [string]$cj.webui.listen }
+    $user = if ($cj.webui -and $cj.webui.username) { [string]$cj.webui.username } else { 'admin' }
+    $pass = [string]$env:OC_UNLIMITED_WEBUI_PASSWORD
+    if (-not $pass) {
+      $pf = Join-Path $env:LOCALAPPDATA 'oc-unlimited\webui-password'
+      if (Test-Path -LiteralPath $pf) { $pass = [IO.File]::ReadAllText($pf).Trim() }
+    }
+    if (-not $pass) { $pass = 'changeme-changeme' }
+    $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $body = @{ username = $user; password = $pass } | ConvertTo-Json -Compress
+    $login = Invoke-RestMethod -Uri ($base + '/api/auth/login') -Method Post -ContentType 'application/json' -Body $body -WebSession $session -TimeoutSec 8
+    $csrf = [string]$login.csrf_token
+    if (-not $csrf) { return $false }
+    [void](Invoke-RestMethod -Uri ($base + '/api/config/reload') -Method Post -WebSession $session -Headers @{ 'X-CSRF-Token' = $csrf } -TimeoutSec 8)
+    return $true
+  } catch {
+    Write-Warn ("gateway hot-reload failed: " + $_.Exception.Message)
+    return $false
+  }
+}
+
+# Write the proxy list and adopt it with the least disruptive path available:
+# hot reload first, process restart only as a fallback.
+function Apply-GatewayProxies {
+  param([string[]]$ProxyLines, [string]$ConfigPath = $config, [int]$TimeoutSec = 6)
+  $snap = Set-GatewayUsqueProxies -ConfigPath $ConfigPath -ProxyLines $ProxyLines
+  if (-not $snap) { return $null }
+  if (Invoke-GatewayConfigReload -ConfigPath $ConfigPath) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+      if ((Get-GatewayProxyTotal) -ge @($ProxyLines).Count) { return $snap }
+      Start-Sleep -Milliseconds 300
+    }
+    Write-Warn 'gateway reload did not report the new proxy list in time - restarting'
+  }
+  if (Restart-GatewayForProxies -Wanted @($ProxyLines).Count) { return $snap }
+  [void](Restore-GatewayProxies -ConfigPath $ConfigPath -Snapshot $snap)
+  return $null
+}
+
 function Set-GatewayUsqueProxies {
   param([string]$ConfigPath = $config, [string[]]$ProxyLines, [string]$ProxyFile = '')
   if (-not (Test-Path -LiteralPath $ConfigPath)) { Write-Err "config not found: $ConfigPath"; return $null }
@@ -8549,8 +8597,7 @@ function Stop-WgcfAppLane {
       proxies = @($st.snapshot.proxies)
       proxyfile = [string]$st.snapshot.proxyfile
     }
-    if (-not (Restore-GatewayProxies -Snapshot $snap)) { $ok = $false }
-    else { [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count) }
+    if (-not (Apply-GatewayProxies -ProxyLines @($snap.proxies))) { $ok = $false }
   }
   Remove-Item -LiteralPath (Get-AppLaneStatePath) -Force -ErrorAction SilentlyContinue
   if ($st.conf) { Remove-Item -LiteralPath $st.conf -Force -ErrorAction SilentlyContinue }
@@ -8568,6 +8615,14 @@ function Start-WgcfAppLane {
   if (-not $Account) { $Account = (Read-WgcfState).active }
   $prof = Join-Path (Join-Path $wgcfDir $Account) 'wgcf-profile.conf'
   if (-not (Test-Path -LiteralPath $prof)) { Write-Err ("app lane: no profile for {0}" -f $Account); return $null }
+  # A rotation replaces the current app lane. Kill its wireproxy but keep the
+  # ORIGINAL proxy snapshot, so lane-app-stop never restores a previous lane.
+  $old = Read-AppLaneState
+  $baseSnap = $null
+  if ($old) {
+    if ($old.snapshot) { $baseSnap = [pscustomobject]@{ proxies = @($old.snapshot.proxies); proxyfile = [string]$old.snapshot.proxyfile } }
+    if ($old.pid) { try { Stop-Process -Id ([int]$old.pid) -Force -ErrorAction SilentlyContinue } catch {} }
+  }
   $port = Get-AppLanePort
   if ($port -le 0) { Write-Err 'app lane: no loopback port available'; return $null }
   $dir = Join-Path $env:TEMP ('oc-applane-' + [guid]::NewGuid().ToString('N'))
@@ -8596,26 +8651,21 @@ function Start-WgcfAppLane {
     return $null
   }
   $proxy = 'http://127.0.0.1:' + $port
-  $snap = Set-GatewayUsqueProxies -ProxyLines @($proxy)
+  $snap = Apply-GatewayProxies -ProxyLines @($proxy)
   if (-not $snap) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return $null }
-  if (-not (Restart-GatewayForProxies -Wanted 1)) {
-    [void](Restore-GatewayProxies -Snapshot $snap)
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    Write-Err 'app lane: gateway did not adopt the loopback proxy'
-    return $null
-  }
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
-    [void](Restore-GatewayProxies -Snapshot $snap)
-    [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count)
+    $restore = if ($baseSnap) { $baseSnap } else { $snap }
+    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies))
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     Write-Err ("app lane: account {0} carries traffic but the free lane answered {1}" -f $Account, $probe)
     return $null
   }
+  $keepSnap = if ($baseSnap) { $baseSnap } else { $snap }
   $state = [pscustomobject]@{
     account = $Account; port = $port; pid = $proc.Id; conf = $conf
     proxy = $proxy
-    snapshot = @{ proxies = @($snap.proxies); proxyfile = [string]$snap.proxyfile }
+    snapshot = @{ proxies = @($keepSnap.proxies); proxyfile = [string]$keepSnap.proxyfile }
     started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   }
   [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
@@ -8642,17 +8692,11 @@ function Connect-WarpAppLane {
   $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
   if ("$trace" -notmatch 'warp=on') { Write-Err 'app lane: WARP proxy listener did not answer'; return $null }
   $proxy = 'socks5h://127.0.0.1:40000'
-  $snap = Set-GatewayUsqueProxies -ProxyLines @($proxy)
+  $snap = Apply-GatewayProxies -ProxyLines @($proxy)
   if (-not $snap) { return $null }
-  if (-not (Restart-GatewayForProxies -Wanted 1)) {
-    [void](Restore-GatewayProxies -Snapshot $snap)
-    Write-Err 'app lane: gateway did not adopt the WARP proxy'
-    return $null
-  }
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
-    [void](Restore-GatewayProxies -Snapshot $snap)
-    [void](Restart-GatewayForProxies -Wanted @($snap.proxies).Count)
+    [void](Apply-GatewayProxies -ProxyLines @($snap.proxies))
     Write-Err ("app lane: WARP proxy carries traffic but the free lane answered {0}" -f $probe)
     return $null
   }
@@ -8665,6 +8709,62 @@ function Connect-WarpAppLane {
   [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
   Write-Ok ("app lane: WARP proxy {0}, gateway only, model probe 200" -f $proxy)
   return $state
+}
+
+# App-only replacement for the system-tunnel rotation. Every candidate is
+# checked through a userspace wireproxy (no route change, no warp-cli
+# disconnect) and activation is a loopback proxy swap with a gateway hot
+# reload, so an in-flight opencode stream is never cut. The existing
+# inventory/registration machinery is reused unchanged - direct Wgcf-Register
+# only talks HTTPS and writes key files.
+function Invoke-AppOnlyWgcfRotation {
+  param([string]$Model = 'deepseek-v4.1-flash-free')
+  $Model = Normalize-Model $Model
+  $current = [string](Read-AppLaneState).account
+  # A stored "clean 200" can be up to 15 minutes old. Probe the shortlist
+  # through wireproxy FIRST - a dead block never reaches the slow 5-port
+  # activation path, and no system tunnel is installed for any candidate.
+  $names = @{}
+  foreach ($c in @(Get-WgcfCleanInventory | Select-Object -First 5)) {
+    $n = [string]$c.Name
+    if ($n -and $n -ne $current) { $names[$n] = (Join-Path $wgcfDir $n) }
+  }
+  if ($names.Count -lt 12) {
+    foreach ($d in @(Get-ChildItem (Join-Path $wgcfDir 'account_*') -Directory -ErrorAction SilentlyContinue |
+        Select-Object -First 12)) {
+      if ($d.Name -ne $current -and (Test-Path (Join-Path $d.FullName 'wgcf-profile.conf'))) {
+        $names[$d.Name] = $d.FullName
+      }
+    }
+  }
+  $pool = @($names.Keys | ForEach-Object { [pscustomobject]@{ Name = $_; Dir = $names[$_] } })
+  $tried = @{}
+  for ($pass = 0; $pass -lt 2; $pass++) {
+    if ($pool.Count -gt 0) {
+      $wave = @(Invoke-WgcfParallelWave -Accounts $pool -Model $Model)
+      foreach ($w in @($wave | Where-Object { $_.Code -eq '200' })) {
+        $acct = [string]$w.Name
+        if ($tried.ContainsKey($acct)) { continue }
+        $tried[$acct] = $true
+        $st = Start-WgcfAppLane -Account $acct -Model $Model
+        if ($st) {
+          Write-WgcfState $acct 'wireguard'
+          Write-Ok ("app rotation: {0} proved 200 in the userspace probe and is serving on loopback" -f $acct)
+          return $true
+        }
+      }
+    }
+    if ($pass -eq 0) {
+      # Nothing in the stash works: register toward the 1:1 target (direct
+      # HTTPS, no tunnel) and re-probe the fresh identities once.
+      Write-Info 'app rotation: no live block in the stash - growing the pool'
+      Auto-ScaleWarpPool -Model $Model -Force
+      $pool = @(Get-WgcfCleanInventory | Where-Object { [string]$_.Name -ne $current } |
+        Select-Object -First 5 | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Dir = (Join-Path $wgcfDir ([string]$_.Name)) } })
+    }
+  }
+  Write-Err 'app rotation: no working account found (no system tunnel was installed)'
+  return $false
 }
 
 function Connect-DirectLane {
@@ -8680,22 +8780,10 @@ function Connect-DirectLane {
     # never touched. Both paths prove the lane with a real model probe before
     # claiming success, and restore the old proxies if it does not answer.
     $connectModel = Resolve-Model 'deepseek-v4.1-flash-free'
-    $appState = if ($Lane -eq 'warp') { Connect-WarpAppLane -Model $connectModel } else {
-      $clean = @(Get-WgcfCleanInventory | Select-Object -First 1)
-      $acct = if ($clean.Count -gt 0) { [string]$clean[0].Name } else { [string](Read-WgcfState).active }
-      if (-not $acct) {
-        Write-Warn 'app lane: no verified wgcf account in the stash - hunting one via userspace probes'
-        $pool = @(Get-ChildItem (Join-Path $wgcfDir 'account_*') -Directory -ErrorAction SilentlyContinue |
-          Where-Object { Test-Path (Join-Path $_.FullName 'wgcf-profile.conf') } |
-          Select-Object -First 12 | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Dir = $_.FullName } })
-        $wave = @(Invoke-WgcfParallelWave -Accounts $pool -Model $connectModel)
-        $good = @($wave | Where-Object { $_.Code -eq '200' } | Select-Object -First 1)
-        if ($good.Count -gt 0) { $acct = [string]$good[0].Name }
-      }
-      if (-not $acct) { Write-Err 'app lane: no working wgcf account found (no system tunnel was installed)'; return $false }
-      Start-WgcfAppLane -Account $acct -Model $connectModel
-    }
-    return [bool]$appState
+    if ($Lane -eq 'warp') { return [bool](Connect-WarpAppLane -Model $connectModel) }
+    # Same find-until-valid hunt as an automatic rotation: live userspace probe
+    # of the stash first, register only when nothing answers.
+    return [bool](Invoke-AppOnlyWgcfRotation -Model $connectModel)
   }
   $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   $mode = Get-WgcfActivationMode
@@ -9456,6 +9544,13 @@ switch ($cmd) {
     exit $LASTEXITCODE
   }
   'warp-reset' {
+    # App-only scope never restarts registration on the system WARP client;
+    # the free-usage wall is cleared by registering a fresh wgcf identity and
+    # moving the loopback proxy to it instead.
+    if (Test-AppOnlyLane) {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
     # Registration reset: a brand-new WARP device identity clears the upstream
     # free-usage wall when the gateway rides the system WARP client. Capped
     # 4/hour, tunnel-locked, never leaves the tunnel down. Optional model
@@ -9642,6 +9737,11 @@ switch ($cmd) {
   'wgcf-list'   { Wgcf-List; exit 0 }
   'wgcf-setup'  { if (Wgcf-Setup) { exit 0 } else { exit 1 } }
   'wgcf-fresh'  {
+    # App-only: rotate the loopback proxy, never install a system tunnel.
+    if (Test-AppOnlyLane) {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
     $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
@@ -9660,6 +9760,12 @@ switch ($cmd) {
     exit 3
   }
   'wgcf-next' {
+    # App-only: same decision, different mechanism - loopback proxy swap with
+    # a gateway hot reload, so the TUI never loses its connection.
+    if (Test-AppOnlyLane) {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
     # Proactive rotation: move to a different account even when the current
     # block is clean, so usage never reaches the upstream 429.
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
