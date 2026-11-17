@@ -8462,6 +8462,25 @@ function Invoke-WarpCliBounded {
   finally { try { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue } catch {} }
 }
 
+function Invoke-CurlTraceBounded {
+  # Advisory trace probe. With -sS curl prints "curl: (28)" on stderr, and under the script's
+  # $ErrorActionPreference='Stop' that arrives as a TERMINATING NativeCommandError: a 5s
+  # listener hiccup aborted a whole warp-reset before it touched anything. A probe must never
+  # do that. Failure is an empty string and the caller decides what it means.
+  param([string[]]$CurlArgs, [string]$Url)
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $raw = & curl.exe @CurlArgs $Url 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return ("$raw")
+  } catch {
+    return ''
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
 function Reset-WarpRegistrationIdentity {
   # A registration reset (delete + new) mints a brand-new WARP device identity.
   # When the gateway rides the system WARP client (warp.enabled=false), the
@@ -8519,11 +8538,35 @@ function Reset-WarpRegistrationIdentity {
     $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
     $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
     # "Mode: Proxy" (older clients) or "Mode: WarpProxy on port 40000" (current)
-    if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+    $proxyPosture = [bool]("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b')
+    if ($proxyPosture) {
       $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
     }
-    $pre = & curl.exe @traceArgs https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    $pre = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
     $preIp = if ("$pre" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
+
+    # Proxy posture only: an empty pre-trace there means the local WARP SOCKS5 listener is not
+    # answering - it is unbound for a beat around every hop, and it also dies for minutes on its
+    # own. Rebind the client once. If it still refuses, stop: a blind reset would mint an identity
+    # it cannot verify and then charge the failure cap for a listener problem.
+    if ($proxyPosture -and -not $preIp) {
+      Write-Warn 'warp-reset: WARP proxy listener is not answering; rebinding it first'
+      [void](Invoke-WarpCliBounded -CliArgs @('disconnect') -TimeoutSec 10)
+      Start-Sleep -Seconds 1
+      $rebound = $false
+      $rebindDeadline = (Get-Date).AddSeconds(20)
+      while ((Get-Date) -lt $rebindDeadline) {
+        [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 8)
+        Start-Sleep -Seconds 2
+        $pre = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+        if ("$pre" -match 'ip=([^\r\n]+)') { $preIp = $Matches[1]; $rebound = $true; break }
+      }
+      if (-not $rebound) {
+        Write-Err 'warp-reset: WARP proxy listener stayed dead; not resetting the registration (no attempt recorded)'
+        return $null
+      }
+      Write-Info ('warp-reset: proxy listener rebound (egress {0})' -f $preIp)
+    }
 
     Write-Info 'warp-reset: deleting the WARP registration...'
     [void](Invoke-WarpCliBounded -CliArgs @('registration', 'delete') -TimeoutSec 15)
@@ -8568,7 +8611,7 @@ function Reset-WarpRegistrationIdentity {
       return $null
     }
 
-    $post = & curl.exe @traceArgs https://www.cloudflare.com/cdn-cgi/trace 2>$null
+    $post = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
     $postIp = if ("$post" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
     $warpOn = ("$post" -match 'warp=on')
 

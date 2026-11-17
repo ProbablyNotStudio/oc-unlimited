@@ -1,3 +1,29 @@
+## v1.13.21 - 2026-11-17
+
+- `warp-reset` no longer dies on its own advisory trace. With the client in
+  proxy posture the pre-trace goes through the local WARP SOCKS5 listener
+  (`socks5h://127.0.0.1:40000`), and that listener has intermittent dead
+  windows; `curl -sS` then writes `curl: (28)` to stderr, which under the
+  script's `$ErrorActionPreference='Stop'` arrives as a TERMINATING
+  NativeCommandError. A 5 s listener hiccup aborted the whole reset before it
+  touched anything (observed at 10:48, `oc2api.ps1:8525`).
+- New `Invoke-CurlTraceBounded` helper: runs curl with a local
+  `$ErrorActionPreference='Continue'`, discards stderr, and returns `''` on any
+  non-zero exit. Used by both the pre- and post-trace.
+- Proxy posture only: an empty pre-trace now means "listener not answering".
+  One bounded `disconnect` + `connect` rebind is attempted (20 s), then the
+  trace is retried. If the listener stays dead the reset refuses before the
+  registration delete/new and records nothing, so a listener problem can no
+  longer burn the 4/hour failed-reset cap or mint an unverifiable identity.
+  Direct posture is unchanged: an empty trace still resets, no rebind.
+- Verified in isolation (`stage-curltrace\run-isolated-test.ps1`, 6/6, 3
+  cycles) with warp-cli, curl, the tunnel lock and the model probe all stubbed:
+  dead proxy returns `''` without throwing, live trace still returns the body,
+  dead listener refuses with zero registration churn and no state write,
+  rebind-then-reset proceeds, healthy listener skips the rebind, direct posture
+  never rebinds. Promoted through the safe-patch gate (Pester + `/healthz`
+  200).
+
 ## v1.13.20 - 2026-11-17
 
 - openhop `NoRealIpError` refusals closed without patching openhop: its
