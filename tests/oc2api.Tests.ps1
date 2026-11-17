@@ -400,21 +400,23 @@ Describe 'wgcf test attempt budget' {
 
 Describe 'wgcf pool growth target' {
   It 'caps one refill round at GrowBatch' {
-    (Get-WgcfGrowBatch -Existing 0) | Should Be $script:GrowBatch
     (Get-WgcfGrowBatch -Existing 0 -Deficit 40) | Should Be $script:GrowBatch
   }
   It 'registers only the remaining deficit below the target' {
-    (Get-WgcfGrowBatch -Existing 2) | Should Be ($script:InventoryTarget - 2)
+    # 1:1 policy: one active block, one verified spare - the default deficit is
+    # the whole target.
+    (Get-WgcfGrowBatch -Existing 0) | Should Be $script:InventoryTarget
     (Get-WgcfGrowBatch -Existing 0 -Deficit 3) | Should Be 3
+    (Get-WgcfGrowBatch -Existing 2) | Should Be 0
   }
   It 'grows nothing when the clean set already meets the target' {
     (Get-WgcfGrowBatch -Existing $script:InventoryTarget) | Should Be 0
     (Get-WgcfGrowBatch -Existing ($script:InventoryTarget + 25)) | Should Be 0
     (Get-WgcfGrowBatch -Existing 0 -Deficit 0) | Should Be 0
   }
-  It 'uses the inventory targets (5 stored, low water 4, ceiling 50)' {
-    $script:InventoryTarget | Should Be 5
-    $script:InventoryLowWater | Should Be 4
+  It 'uses the inventory targets (1 stored, low water 0, ceiling 50)' {
+    $script:InventoryTarget | Should Be 1
+    $script:InventoryLowWater | Should Be 0
     $script:InventoryMax | Should Be 50
   }
 }
@@ -642,14 +644,17 @@ Describe 'wgcf exhaustion refill ledger' {
   }
   It 'uses the larger of target deficit and debt, clamped to the ceiling and batch' {
     (Get-WgcfRefillNeed -Clean 10 -Target 20 -Debt 0 -Profiles 30 -Ceiling 50) | Should Be 10
-    (Get-WgcfRefillNeed -Clean 18 -Target 20 -Debt 4 -Profiles 30 -Ceiling 50) | Should Be 4
+    # 1:1 policy: debt accelerates a due refill but never registers past the
+    # stored target - a 4-debt pool 2 under target registers 2, not 4.
+    (Get-WgcfRefillNeed -Clean 18 -Target 20 -Debt 4 -Profiles 30 -Ceiling 50) | Should Be 2
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 0 -Profiles 45 -Ceiling 50) | Should Be 5
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 48 -Ceiling 50) | Should Be 2
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 50 -Ceiling 50) | Should Be 0
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 0 -Ceiling 50 -MaxBatch 6) | Should Be 6
   }
-  It 'makes debt alone enough to trigger a refill' {
-    (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 2) | Should Be $true
+  It 'debt triggers a refill only below the stored target' {
+    (Test-WgcfInventoryRefillDue -Clean 19 -Target 20 -LowWater 5 -Debt 2) | Should Be $true
+    (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 2) | Should Be $false
     (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 0) | Should Be $false
   }
   It 'books weights only when an account is actually removed' {

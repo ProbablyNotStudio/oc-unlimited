@@ -1,3 +1,39 @@
+## v1.13.25 - 2026-11-17
+
+- **wgcf inventory is 1:1** at the operator's request: one block on the wire,
+  one verified spare - no pile of blocks of unknown health.
+  - `$script:InventoryTarget` 5 -> 1, `$script:InventoryLowWater` 4 -> 0
+    (`PoolTarget` alias follows): a sweep registers at most one replacement and
+    only when no verified spare is waiting. The GUI mirrors it
+    (`WgcfCleanTarget` 1, `WgcfCleanLowWater` 0), so the audit gate and the
+    120 s autoscale cadence fire only when the spare is actually missing.
+  - Every inventory sweep now purges accounts untouched past
+    `$script:StaleAccountSec` (30 min) before classifying - skipped on
+    `-DryRun` - so "not sure if working" blocks are deleted instead of
+    accumulating. The active account, the pinned backups and the last-two floor
+    stay protected. First live run: 42 profiles -> 9 (95 stale purges logged).
+  - **70% pre-warm** (`Maybe-WgcfSched`): while the live block is still
+    serving, at 70% of its budget (>=119k uncached prompt tokens or >=17.5 min
+    age) the scheduler verifies one clean spare via `autoscale` (probe existing
+    candidates first, register only if none passes), gapped to 120 s. It never
+    rotates - the 100% trigger (170k tokens / 25 min / 429) still owns that
+    decision, and with the spare waiting the swap is instant.
+  - Refill debt can no longer regrow a pile: `Test-WgcfInventoryRefillDue`
+    puts the target check ahead of debt (at target, a refill never fires),
+    `Get-WgcfRefillNeed` clamps to the target deficit (debt accelerates, never
+    inflates), and the settle path registers toward the target and cancels the
+    remainder when the 1:1 pool is full. The 18 replacements owed under the old
+    5-target policy were migrated to 0 as part of the switch.
+  - Auto-Rotate is now ON in `gui-state.json` - the pre-warm is a scheduler
+    feature and the reactive path needs it armed; toggle in the panel to turn
+    the whole proactive policy off.
+- Verified live: Pester 395/395 (3 runs), `stage-freesig` harness 23/23 (3
+  runs, now covering the pre-warm: fires at 70% with no spare, suppressed with
+  one waiting, silent below 70%, 100% trigger still rotates), layout 12/12,
+  lane harness 13/13, doc-drift 26/0, gate PASS, panel restarted (one instance,
+  956x1007), end-to-end PONG on the lane after the sweep activated a verified
+  wgcf block.
+
 ## v1.13.24 - 2026-11-17
 
 - Free-usage resume actually resumes on the WARP lane. The egress gate

@@ -1440,17 +1440,19 @@ $script:BurnRetentionSec = 86400   # burns.log keeps one day; a longer cooldown 
 $script:QuarantineSec   = 21600    # skip an account after 3 activation errors (6 h)
 $script:AutoGrowOnExhaust = $true  # all candidates burned -> register fresh accounts
 $script:GrowBatch = 5              # accounts registered per refill round (creation itself is unlimited)
-# Inventory policy: the pool that matters is the set of accounts with a fresh clean
-# 200, not the number of profile directories. Untested accounts are scanned and
-# classified, clean ones are kept, dead ones are deleted as soon as a sweep proves
-# them dead. Account *creation* has no ceiling - only the stored clean inventory is
-# capped, so a thin pool refills instead of refusing to grow.
-$script:InventoryTarget   = 5      # clean accounts to keep stored (the stored target)
-$script:InventoryMax      = 50     # operator ceiling for InventoryTarget (5..50)
-$script:InventoryLowWater = 4      # at or below this many clean, start registering replacements
+# Inventory policy (1:1): the pool that matters is the set of accounts with a
+# fresh clean 200, not the number of profile directories. The operator keeps
+# exactly one verified spare while one block is on the wire; when that block
+# approaches its budget the panel pre-warms (verify an existing candidate or
+# register one), and every sweep purges accounts untouched past
+# $script:StaleAccountSec, so unverified blocks never pile up. Account
+# *creation* has no ceiling - only the stored clean inventory is capped.
+$script:InventoryTarget   = 1      # one verified-clean spare kept stored (1:1 policy: the active block plus one)
+$script:InventoryMax      = 50     # operator ceiling for InventoryTarget (1..50)
+$script:InventoryLowWater = 0      # at or below this many clean, start registering replacements (0 = only when no spare waits)
 $script:InventoryBatch    = 12     # accounts classified per probe round
 $script:InventoryRounds   = 6      # registration rounds per sweep: enough to lift a low-water pool to target in one pass (probes get 2x that budget)
-$script:PoolTarget = 5             # legacy alias (registration messages, dashboard)
+$script:PoolTarget = 1             # legacy alias (registration messages, dashboard)
 $script:FreshNetRetryCap = 2       # just-registered accounts: 2 port attempts (a live peer handshakes in ~1s)
 $script:DonorAttemptsPerSlot = 2   # distinct donors to try per registration slot before the direct path
 # Rotated (donor-bounced) registration is slow: it installs a tunnel per donor,
@@ -2675,6 +2677,9 @@ function Get-WgcfRefillNeed {
   if ($Ceiling -le 0) { $Ceiling = [int]$script:InventoryMax }
   $room = [Math]::Max(0, [int]$Ceiling - [int]$Profiles)
   $need = [Math]::Max([Math]::Max(0, [int]$Target - [int]$Clean), [int]$Debt)
+  # 1:1 policy: owed debt accelerates a due refill but never registers past the
+  # stored target, so the pool cannot regrow into a pile.
+  if ($Target -gt 0) { $need = [Math]::Min($need, [Math]::Max(0, [int]$Target - [int]$Clean)) }
   $need = [Math]::Min($need, $room)
   if ($MaxBatch -gt 0) { $need = [Math]::Min($need, $MaxBatch) }
   return [Math]::Max(0, $need)
@@ -2701,10 +2706,16 @@ function Invoke-WgcfRefillDebt {
     return 0
   }
   $profiles = Get-WgcfProfileCount
-  $want = Get-WgcfRefillNeed -Clean 0 -Target 0 -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch $Max
+  # 1:1 policy: the settle path registers toward the stored target like every
+  # other refill - debt accelerates, never inflates.
+  $clean = [int]@(Get-WgcfCleanAccounts).Count
+  $want = Get-WgcfRefillNeed -Clean $clean -Target ([int]$script:InventoryTarget) -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch $Max
   if ($want -le 0) {
     if ($profiles -ge [int]$script:InventoryMax) {
       Write-Warn ("refill: debt {0} held - pool is at the ceiling ({1})" -f $debt, $script:InventoryMax)
+    } elseif ($clean -ge [int]$script:InventoryTarget -and $debt -gt 0) {
+      Write-Info ("refill: {0} owed cancelled - the 1:1 pool is at its target ({1})" -f $debt, $script:InventoryTarget)
+      [void](Pay-WgcfRefillDebt -Count ([int64]$debt))
     }
     return 0
   }
@@ -5230,11 +5241,12 @@ function Test-WgcfReadOnlyScan {
 function Test-WgcfInventoryRefillDue {
   param([int]$Clean = 0, [int]$Target = 0, [int]$LowWater = 0, [int64]$Debt = 0, [switch]$Force)
   if ($Force) { return $true }
-  # Owed replacements outrank the target check: an account was actually deleted
-  # and its replacement has not been registered yet, so the pool must grow even
-  # while the clean set still looks healthy.
-  if ($Debt -gt 0) { return $true }
+  # The target check outranks the debt: under the 1:1 policy the pool is never
+  # grown past its stored target, so owed replacements from the old wide-target
+  # era (or a deletion burst) accelerate a due refill but never inflate one -
+  # a refill at target cancels the remainder instead.
   if ($Clean -ge $Target) { return $false }
+  if ($Debt -gt 0) { return $true }
   return ($Clean -le $LowWater)
 }
 
@@ -5270,6 +5282,12 @@ function Repair-WgcfInventory {
 
   $mode = Get-WgcfActivationMode
   $canGrow = ($mode -eq 'wireguard' -or $mode -eq 'wg-quick')
+  # 1:1 policy: shed the pile first. Accounts untouched past StaleAccountSec
+  # are "not sure if working" by definition - purge them before classifying so
+  # the probe budget goes to real candidates and unverified blocks never
+  # accumulate. The active account, the pinned backups and the last-two floor
+  # are honoured by Remove-WgcfAccount. A -DryRun must not delete anything.
+  if (-not $DryRun) { [void](Invoke-WgcfStalePurge) }
   $clean = [int]@(Get-WgcfCleanAccounts).Count
   $debt = Read-WgcfRefillDebt
   $profiles = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |

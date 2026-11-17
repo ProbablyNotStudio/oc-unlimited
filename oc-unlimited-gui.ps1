@@ -323,8 +323,13 @@ $script:AutoScaleLastRun = 0
 $script:AutoScaleRefillGapSec = 120
 # Audit inventory: keep this many fresh-clean accounts ready for rotation. A 200
 # older than the freshness window is stale, not dead, so it does not count.
-$script:WgcfCleanTarget = 5
-$script:WgcfCleanLowWater = 4
+$script:WgcfCleanTarget = 1
+$script:WgcfCleanLowWater = 0
+# Pre-warm: at 70% of the live block's budget (tokens or age) verify one clean
+# spare so the rotation at 100% swaps instantly instead of hunting. Gapped so a
+# busy block does not re-run the sweep every evaluation.
+$script:WgcfPreWarmLastAt = [int64]0
+$script:WgcfPreWarmGapSec = 120
 $script:WgcfCleanFreshSec = 900
 $script:WgcfKeepAccounts = @('account_175', 'account_168')
 $script:WgcfAuditLastRun = [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -3656,6 +3661,25 @@ function Maybe-WgcfSched {
     $due = $true; $why = ('{0:N0} prompt tokens' -f $u.tokens)
   } elseif ($epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
     $due = $true; $why = ('{0} min old' -f [int](($now - $epoch) / 60))
+  }
+  # 1:1 pre-warm: while the live block is still serving, at ~70% of its budget
+  # make sure exactly one verified-clean spare is waiting. The sweep classifies
+  # untested accounts first (probes are free) and registers only when none
+  # passes, so "find another 1 clean block" never spends the registration API
+  # unless it has to. It does not rotate - the 100% trigger below still owns
+  # that decision, and with the spare waiting it swaps in one step.
+  if (-not $due -and -not $reactive -and $epoch -gt 0) {
+    $tok70 = [int64][Math]::Floor($script:WgcfTokThreshold * 0.70)
+    $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
+    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70) -and
+        (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
+      if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
+        $script:WgcfPreWarmLastAt = $now
+        $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
+        Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
+        Run-Mgr @('autoscale') 'pre-warm: verify one clean spare' -Background -Owner 'sched'
+      }
+    }
   }
   if (-not $due) { return }
   $gap = if ($reactive) { $script:WgcfReactiveGapSec } else { $script:WgcfMinRotateGapSec }
