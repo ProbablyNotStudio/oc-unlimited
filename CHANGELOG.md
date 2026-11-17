@@ -1,3 +1,20 @@
+## v1.13.27 - 2026-11-17
+
+- Context hygiene, no capability removed. `AGENTS.md` 48,803 -> 33,219 bytes
+  (~12.2k -> ~8.3k tokens per request): the long runtime paragraphs on usque
+  ownership, wgcf state/rotation/inventory, and lane drain moved verbatim into
+  `MEMORY.md` under an on-demand pointer index, with compact bullets keeping
+  every decision and all doc-drift contract literals. `doc-drift` 26/0 after
+  the split.
+- New `tools\test-quiet.ps1`: runs the Pester suite in a child process and
+  prints only `FAIL|...` rows plus `SUMMARY|failed=N|total=N` (exit 1 on
+  failure). Pester's own per-test output and the library's `[oc2api]` progress
+  logs stay out of the caller's context - 395 tests now cost one line instead
+  of ~590. Verified green (0/395) and falsified with a deliberate failing test
+  (FAIL row + exit 1).
+- Verified after the trim: doc-drift 26/0, Pester 395/0, panel layout 12/12,
+  lane harness 15/15, free-usage harness 23/23.
+
 ## v1.13.26 - 2026-11-17
 
 - `lane-connect wgcf` is now find-until-valid. The old behaviour refused with
