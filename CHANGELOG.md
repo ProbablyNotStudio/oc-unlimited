@@ -1,3 +1,29 @@
+## v1.13.28 - 2026-11-18
+
+- Durable **message meter**, because the free wall is per message/day, not per
+  token. The gateway's `/api/monitor` keeps only a rolling hour of
+  `metrics.series` per-minute buckets and `oc2api.log` rotates on restart, so
+  the day's count used to be unrecoverable. The panel now folds those buckets
+  into `wgcf-accounts\message-ledger.jsonl` (one JSON line per UTC minute,
+  high-water totals, two-day trim, atomic write), dedupes on re-read, and
+  shows `messages today: N ok / N total / N errors` in the status readout.
+  `ok` is the messages that actually reached upstream - the total/errors split
+  exposes dashboard noise separately.
+  - `Get-WgcfMonitorMetrics` now returns the raw per-minute series; the status
+    core fetches it at most once per 30 s (not every 3 s tick).
+  - Fixed a PS 5.1 JSON trap on the way: piping an array into `ConvertTo-Json`
+    produces one JSON array, so each ledger row is serialized individually.
+- Pester: new `panel message ledger` suite (5 cases: high-water merge, dedupe,
+  local-day filter + trim, 30 s gap, wiring assertions) - 400 tests, 0 failed.
+  Verified falsified with the deliberate failing-test fixture earlier.
+- Verified live after promote + panel restart: ledger 64 rows, readout visible
+  via Win32 child-window text (WinForms labels are Pane, not Text, in this
+  harness's UIA tree), 3/3 cycles. Gateway HTTP 200, layout 12/12, lane 15/15,
+  free-usage harness 23/23, doc-drift 26/0, gate PASS.
+- Caveat: the readout sums the local calendar day; the upstream free window
+  resets around 08:02, so treat it as a directional meter, not the exact
+  upstream counter.
+
 ## v1.13.27 - 2026-11-17
 
 - Context hygiene, no capability removed. `AGENTS.md` 48,803 -> 33,219 bytes

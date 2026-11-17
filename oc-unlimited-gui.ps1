@@ -84,6 +84,11 @@ $script:StateFile= Join-Path $script:Root 'gui-state.json'
 $script:ConfigPath = Join-Path $script:Root 'config.json'
 $script:ModelsFile = Join-Path $script:Root 'models.txt'
 $script:GuiLog     = Join-Path $script:Root 'oc-unlimited-gui.log'
+# Durable per-minute request counts survive a gateway restart (oc2api.log does
+# not). The free wall is per message per day, so this is the meter that matters.
+$script:MessageLedgerFile = Join-Path $script:Root 'wgcf-accounts\message-ledger.jsonl'
+$script:MessageLedgerToday = $null
+$script:MessageLedgerLastAt = [int64]0
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request'
 # Prefer the official local install (~/.opencode/bin, the layout the updater
 # recognizes) and fall back to the older hand-placed copy.
@@ -3522,7 +3527,25 @@ function Get-WgcfMonitorMetrics {
         $ar = 0; $as = 0
         if ($null -ne $j.metrics.active_requests) { $ar = [int]$j.metrics.active_requests }
         if ($null -ne $j.metrics.active_streams) { $as = [int]$j.metrics.active_streams }
-        return @{ active_requests = $ar; active_streams = $as }
+        # The rolling per-minute buckets are the only durable source of
+        # "messages spent today" - the gateway log rotates on restart.
+        $minutes = @()
+        # The gateway exposes the rolling per-minute buckets as metrics.series
+        # (older builds called them minutes); the literal field name matters.
+        $series = if ($j.metrics -and $j.metrics.series) { $j.metrics.series } else { $null }
+        if (-not $series -and $j.metrics -and $j.metrics.minutes) { $series = $j.metrics.minutes }
+        if ($series) {
+          foreach ($m in @($series)) {
+            if (-not $m.minute) { continue }
+            $minutes += [pscustomobject]@{
+              minute  = [string]$m.minute
+              total   = [int]$m.total
+              success = [int]$m.success
+              errors  = [int]$m.errors
+            }
+          }
+        }
+        return @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
       } finally { $r.Dispose() }
     }
     return $null
@@ -3531,6 +3554,92 @@ function Get-WgcfMonitorMetrics {
     $script:WgcfMonitorDownUntil = $now + 60
     return $null
   }
+}
+
+# ---- durable message meter --------------------------------------------------
+# One JSON line per minute (UTC ISO key + total/success/errors). The dashboard
+# only keeps a rolling hour, so without this file a gateway restart erases the
+# day's count - exactly when the free wall is closest.
+function Read-MessageLedger {
+  param([string]$Path = $script:MessageLedgerFile)
+  $rows = @{}
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $rows }
+  foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+    if (-not $line) { continue }
+    try { $j = $line | ConvertFrom-Json } catch { continue }
+    if (-not $j.minute) { continue }
+    $rows[[string]$j.minute] = @{
+      minute = [string]$j.minute
+      total = [int]$j.total
+      success = [int]$j.success
+      errors = [int]$j.errors
+    }
+  }
+  return $rows
+}
+
+function Get-MessagesToday {
+  param([hashtable]$Rows, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $today = [DateTimeOffset]::FromUnixTimeSeconds($Now).LocalDateTime.Date
+  $total = [int]0; $success = [int]0; $errors = [int]0
+  foreach ($k in @($Rows.Keys)) {
+    $e = $Rows[$k]
+    try { $stamp = [DateTimeOffset]::Parse([string]$e.minute).LocalDateTime.Date } catch { continue }
+    if ($stamp -ne $today) { continue }
+    $success += [int]$e.success
+    $errors += [int]$e.errors
+    $total += [int]$e.total
+  }
+  return @{ total = $total; success = $success; errors = $errors }
+}
+
+function Update-MessageLedgerFromMonitor {
+  param($Metrics, [string]$Path = $script:MessageLedgerFile, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  # The status timer fires every 3s; one read (and one HTTP fetch) every 30s
+  # is plenty for a per-minute meter.
+  if (($Now - [int64]$script:MessageLedgerLastAt) -lt 30) { return $script:MessageLedgerToday }
+  $script:MessageLedgerLastAt = $Now
+  if ($null -eq $Metrics -or -not $Metrics.minutes) { return $script:MessageLedgerToday }
+  try {
+    $rows = Read-MessageLedger $Path
+    foreach ($m in @($Metrics.minutes)) {
+      if (-not $m.minute) { continue }
+      $key = [string]$m.minute
+      $old = if ($rows.ContainsKey($key)) { $rows[$key] } else { @{ total = 0; success = 0; errors = 0 } }
+      # A later read of the same minute is cumulative; keep the high-water mark.
+      $rows[$key] = @{
+        minute = $key
+        total = [Math]::Max([int]$old.total, [int]$m.total)
+        success = [Math]::Max([int]$old.success, [int]$m.success)
+        errors = [Math]::Max([int]$old.errors, [int]$m.errors)
+      }
+    }
+    # Two days is enough for "today" plus a rollover boundary; bounded file.
+    $cutoff = [DateTimeOffset]::FromUnixTimeSeconds($Now).AddDays(-2)
+    $keep = @()
+    foreach ($k in @($rows.Keys)) {
+      try { $stamp = [DateTimeOffset]::Parse([string]$rows[$k].minute) } catch { continue }
+      if ($stamp -ge $cutoff) { $keep += $rows[$k] }
+    }
+    $obj = @($keep | Sort-Object { [DateTimeOffset]::Parse([string]$_.minute) } | ForEach-Object {
+      [pscustomobject]@{ minute = $_.minute; total = $_.total; success = $_.success; errors = $_.errors }
+    })
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # Serialize each row on its own line. ConvertTo-Json collects an array
+    # into one JSON array when piped whole, which Read-MessageLedger cannot
+    # parse as a single row.
+    $lines = @($obj | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 })
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllText($tmp, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    $script:MessageLedgerToday = Get-MessagesToday -Rows $rows -Now $Now
+  } catch {
+    Log ('message ledger: ' + $_.Exception.Message)
+  }
+  return $script:MessageLedgerToday
 }
 
 # Tri-state idleness: $true/$false when the monitor answers, $null when it is
@@ -4881,6 +4990,14 @@ function Get-LaneStatus {
 }
 
 function Refresh-StatusCore {
+  # Per-minute request buckets feed the durable message meter. Check the gap
+  # before the fetch too, so we do not hit the dashboard on every 3s tick.
+  try {
+    if ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$script:MessageLedgerLastAt) -ge 30) {
+      $mm = Get-WgcfMonitorMetrics
+      if ($null -ne $mm) { [void](Update-MessageLedgerFromMonitor -Metrics $mm) }
+    }
+  } catch {}
   # The palette is built once at load; rebuild the status colors if a stale
   # or partially-loaded instance left it null instead of throwing every tick.
   if (-not $script:C) {
@@ -5027,7 +5144,13 @@ function Refresh-StatusCore {
   $dot.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
   $lblState.Text = 'Gateway: RUNNING'
   $lblState.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
-  $lblInfo.Text = ("{0}`r`n{1}`r`nModels exposed: {2}   Anonymous: {3}   API: http://127.0.0.1:8080/v1" -f $warpLine, $laneLine, $h.models.exposed, $h.keys.anonymous)
+  $mt = $script:MessageLedgerToday
+  $msgLine = if ($mt) {
+    ('messages today: {0} ok / {1} total / {2} errors' -f [int]$mt.success, [int]$mt.total, [int]$mt.errors)
+  } else {
+    'messages today: -- (monitor warming up)'
+  }
+  $lblInfo.Text = ("{0}`r`n{1}`r`n{2}`r`nModels exposed: {3}   Anonymous: {4}   API: http://127.0.0.1:8080/v1" -f $warpLine, $laneLine, $msgLine, $h.models.exposed, $h.keys.anonymous)
 }
 
 function Update-ElevationLabel {

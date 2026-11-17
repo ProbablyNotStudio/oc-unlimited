@@ -2620,6 +2620,93 @@ Describe 'panel free-usage reset-aware hold' {
   }
 }
 
+Describe 'panel message ledger' {
+  # The free wall counts messages per day. The gateway's rolling monitor only
+  # keeps an hour and its log rotates on restart, so the panel folds the
+  # per-minute buckets into a durable JSONL file. Extract the real functions;
+  # no gateway, no HTTP and no live lane state is touched.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $mtok = $null; $merr = $null
+  $mast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$mtok, [ref]$merr)
+  $mdefs = ($mast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-MessageLedger', 'Get-MessagesToday', 'Update-MessageLedgerFromMonitor') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  function Log { param([string]$m) }
+  . ([scriptblock]::Create($mdefs))
+
+  BeforeEach {
+    $script:MLPath = Join-Path $TestDrive ('msgs-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+    $script:MessageLedgerLastAt = [int64]0
+    $script:MessageLedgerToday = $null
+    $script:MLNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:MLMinute = [DateTimeOffset]::FromUnixTimeSeconds($script:MLNow).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  }
+
+  It 'merges minute buckets and keeps the high-water values' {
+    $seed = [pscustomobject]@{ minute = $script:MLMinute; total = 3; success = 1; errors = 2 } |
+      ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($script:MLPath, $seed, (New-Object System.Text.UTF8Encoding($false)))
+    $prevSec = [int64]$script:MLNow - 60
+    $prevMinute = [DateTimeOffset]::FromUnixTimeSeconds($prevSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $m = @{ minutes = @(
+      [pscustomobject]@{ minute = $script:MLMinute; total = 2; success = 1; errors = 1 },
+      [pscustomobject]@{ minute = $prevMinute; total = 5; success = 4; errors = 1 }
+    ) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $rows = Read-MessageLedger $script:MLPath
+    $rows.Count | Should Be 2
+    $rows[$script:MLMinute].total | Should Be 3
+    $rows[$script:MLMinute].errors | Should Be 2
+    $script:MessageLedgerToday.total | Should Be 8
+    $script:MessageLedgerToday.success | Should Be 5
+  }
+
+  It 'a repeated read of the same minute never duplicates a row' {
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 2; success = 1; errors = 1 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $script:MessageLedgerLastAt = [int64]0
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    (Read-MessageLedger $script:MLPath).Count | Should Be 1
+  }
+
+  It 'counts only local-today rows and drops rows older than two days' {
+    $oldSec = [int64]$script:MLNow - (3 * 86400)
+    $yesSec = [int64]$script:MLNow - 86400
+    $old = [DateTimeOffset]::FromUnixTimeSeconds($oldSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $yest = [DateTimeOffset]::FromUnixTimeSeconds($yesSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $lines = @(
+      ([pscustomobject]@{ minute = $script:MLMinute; total = 4; success = 3; errors = 1 } | ConvertTo-Json -Compress),
+      ([pscustomobject]@{ minute = $yest; total = 9; success = 9; errors = 0 } | ConvertTo-Json -Compress),
+      ([pscustomobject]@{ minute = $old; total = 7; success = 7; errors = 0 } | ConvertTo-Json -Compress)
+    )
+    [IO.File]::WriteAllText($script:MLPath, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $today = Get-MessagesToday -Rows (Read-MessageLedger $script:MLPath) -Now $script:MLNow
+    $today.total | Should Be 4
+    $today.success | Should Be 3
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 4; success = 3; errors = 1 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    (Read-MessageLedger $script:MLPath).Count | Should Be 2
+  }
+
+  It 'the 30s gap avoids a monitor read on every status tick' {
+    $before = $script:MessageLedgerLastAt
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 1; success = 1; errors = 0 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $script:MessageLedgerLastAt | Should Be $script:MLNow
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now ($script:MLNow + 5))
+    $script:MessageLedgerLastAt | Should Be $script:MLNow
+    (Test-Path -LiteralPath $script:MLPath) | Should Be $true
+  }
+
+  It 'is wired into the status readout and survives a restart' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Match 'wgcf-accounts\\message-ledger\.jsonl'
+    $gui | Should Match 'messages today:'
+    $gui | Should Match 'Update-MessageLedgerFromMonitor -Metrics \$mm'
+    $gui | Should Match '\$j\.metrics\.series'
+  }
+}
+
 Describe 'rotation parallel pre-scan' {
   # Reset-WarpBlockWgcf lives in the engine, so extract its real body and drive it
   # with stubbed OS/tunnel/probe surface. The assertion is ordering: a block the
