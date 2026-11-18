@@ -8783,10 +8783,12 @@ function Read-WgcfLaneMarker {
 }
 
 function Set-WgcfLaneMarker {
-  param([switch]$Enabled, [hashtable]$WarpConfig)
+  param([switch]$Enabled, [hashtable]$WarpConfig, [int64]$ExpiresAt = 0)
   $obj = [ordered]@{
     enabled = [bool]$Enabled
     updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    # A hold without a deadline can pin WARP stopped forever after a crash.
+    expiresAt = [int64]$ExpiresAt
     warp = if ($WarpConfig) { $WarpConfig } else { @{} }
   }
   $p = Get-WgcfLaneMarkerPath
@@ -8852,7 +8854,6 @@ function Connect-WarpSystemLane {
   $marker = Read-WgcfLaneMarker
   $desired = if ($marker -and $marker.warp -and $marker.warp.mode) { $marker.warp.mode } else { $null }
   if (-not $desired) { $desired = (Read-WarpDesired).mode }
-  Set-WgcfLaneMarker -Enabled:$false
   if (-not (Start-CloudflareWarpService)) { return $false }
   # The daemon needs a beat after the service starts: warp-cli answers with an
   # os error until its IPC socket exists. Waiting here avoids a 45s loop of
@@ -8887,11 +8888,16 @@ function Connect-WarpSystemLane {
       # A healthy Connected client is the real proof; the trace can still be
       # riding a residual tunnel for a beat after the handoff.
       if ("$st" -match 'Network:\s*healthy' -or "$trace" -match 'warp=on') {
+        Set-WgcfLaneMarker -Enabled:$false
         Write-Ok 'lane handoff: WARP reconnected and egress verified'
         return $true
       }
     }
   }
+  # Fail open: release the hold so the route supervisor can restore WARP on
+  # its next tick instead of leaving the host with no egress.
+  Write-Warn 'lane handoff: WARP reconnect failed - releasing the wgcf hold for the supervisor'
+  Set-WgcfLaneMarker -Enabled:$false
   Write-Err 'lane handoff: WARP did not come back with verified egress'
   return $false
 }
@@ -8900,9 +8906,14 @@ function Connect-WgcfSystemLane {
   # Stop the WARP service (WFP filter), hold the supervisor off with the marker,
   # then use the normal rotation to prove and activate a wgcf account on the
   # wire. If anything fails, put WARP back exactly as we found it.
+  # A system takeover supersedes any app-only lane: stop its loopback proxy
+  # and restore the original gateway proxies before touching the wire.
+  if (Read-AppLaneState) { [void](Stop-WgcfAppLane) }
   $warpCfg = Save-WarpDesired
   if (-not (Stop-CloudflareWarpService)) { return $false }
-  Set-WgcfLaneMarker -Enabled:$true -WarpConfig @{ mode = [string]$warpCfg.mode }
+  # One hour hold ceiling: a crash must not pin WARP stopped indefinitely.
+  Set-WgcfLaneMarker -Enabled:$true -WarpConfig @{ mode = [string]$warpCfg.mode } `
+    -ExpiresAt (([DateTimeOffset]::Now.ToUnixTimeSeconds()) + 3600)
   $ok = $false
   try {
     $model = Resolve-Model 'deepseek-v4.1-flash-free'
@@ -9654,7 +9665,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
+$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -9748,9 +9759,11 @@ switch ($cmd) {
     # (WireGuard route, warp-cli mode, CloudflareWARP service).
     $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
     $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
-    if ($lane -eq 'warp') {
+    $appOnly = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?app(-?only)?$' }).Count -gt 0
+    if ($lane -eq 'warp' -and -not $appOnly) {
       # Connecting WARP is a system-client action: release the wgcf hold and
-      # replay the saved WARP config if one exists.
+      # replay the saved WARP config if one exists. -AppOnly forces the
+      # gateway-only proxy path instead.
       if (Connect-WarpSystemLane) { exit 0 } else { exit 1 }
     }
     if ($sys) {
@@ -9939,6 +9952,19 @@ switch ($cmd) {
     exit 3
   }
   'wgcf-resume' {
+    # App-only scope: a recorded loopback lane is already serving; if none is
+    # live, use the userspace hunt instead of installing a system tunnel.
+    if (Test-AppOnlyLane) {
+      $st = Read-AppLaneState
+      if ($st -and [bool]$st.port) {
+        try {
+          $c = New-Object Net.Sockets.TcpClient
+          try { $c.Connect('127.0.0.1', [int]$st.port); exit 0 } catch {} finally { $c.Close() }
+        } catch {}
+      }
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 1 }
+    }
     # Startup recovery: put the last account rotation proved clean back on the
     # wire; no probe, no new account, no burn bookkeeping.
     if (Wgcf-Resume) { exit 0 } else { exit 1 }

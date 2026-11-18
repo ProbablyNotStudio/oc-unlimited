@@ -93,6 +93,11 @@ $script:MessageLedgerLastAt = [int64]0
 # the upstream reset time from retryAfterMs. Feeds the pre-warm threshold.
 $script:QuotaLearnFile = Join-Path $script:Root 'wgcf-accounts\quota-learn.json'
 $script:QuotaLearnWindowSec = 86400
+function Get-QuotaIdentity {
+  try { $a = [string](Read-WgcfState).active } catch { $a = '' }
+  if ($a) { return $a }
+  return 'warp'
+}
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request'
 # Prefer the official local install (~/.opencode/bin, the layout the updater
 # recognizes) and fall back to the older hand-placed copy.
@@ -3611,10 +3616,13 @@ function Update-MessageLedgerFromMonitor {
     foreach ($m in @($Metrics.minutes)) {
       if (-not $m.minute) { continue }
       $key = [string]$m.minute
-      $old = if ($rows.ContainsKey($key)) { $rows[$key] } else { @{ total = 0; success = 0; errors = 0 } }
+      $old = if ($rows.ContainsKey($key)) { $rows[$key] } else { @{ total = 0; success = 0; errors = 0; identity = '' } }
       # A later read of the same minute is cumulative; keep the high-water mark.
       $rows[$key] = @{
         minute = $key
+        # Stamp the lane that owned the minute so per-identity quota learning
+        # does not inherit another identity's usage after a rotation.
+        identity = if ($old.identity) { [string]$old.identity } else { Get-QuotaIdentity }
         total = [Math]::Max([int]$old.total, [int]$m.total)
         success = [Math]::Max([int]$old.success, [int]$m.success)
         errors = [Math]::Max([int]$old.errors, [int]$m.errors)
@@ -3660,6 +3668,7 @@ function Read-QuotaLearn {
       $e = $p.Value
       $rows[$p.Name] = @{
         cap = [int]$e.cap; resetAtMs = [int64]$e.resetAtMs
+        windowSec = [int]$(if ($e.PSObject.Properties.Name -contains 'windowSec' -and [int]$e.windowSec -gt 0) { $e.windowSec } else { [int]$script:QuotaLearnWindowSec })
         samples = [int]$e.samples; observedAt = [int64]$e.observedAt
         lastErrMs = [int64]$e.lastErrMs
       }
@@ -3685,12 +3694,16 @@ function Save-QuotaLearn {
 }
 
 function Get-LedgerSuccess {
-  param([int64]$FromMs, [int64]$ToMs, [hashtable]$Rows)
+  param([int64]$FromMs, [int64]$ToMs, [hashtable]$Rows, [string]$Identity = '')
   $sum = [int]0
   foreach ($k in @($Rows.Keys)) {
-    try { $stamp = [DateTimeOffset]::Parse([string]$Rows[$k].minute).ToUnixTimeMilliseconds() } catch { continue }
+    $row = $Rows[$k]
+    # Old ledger rows have no identity; they belong to whatever lane was live
+    # when they were written, so keep them as legacy contributions.
+    if ($Identity -and $row.identity -and ([string]$row.identity -ne $Identity)) { continue }
+    try { $stamp = [DateTimeOffset]::Parse([string]$row.minute).ToUnixTimeMilliseconds() } catch { continue }
     if ($stamp -lt $FromMs -or $stamp -gt $ToMs) { continue }
-    $sum += [int]$Rows[$k].success
+    $sum += [int]$row.success
   }
   return $sum
 }
@@ -3701,17 +3714,18 @@ function Record-QuotaWall {
   if (-not $Identity -or $ErrorTsMs -le 0 -or $RetryAfterMs -le 0) { return $false }
   if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   $rows = Read-QuotaLearn $Path
-  $e = if ($rows.ContainsKey($Identity)) { $rows[$Identity] } else { @{ cap = 0; resetAtMs = 0; samples = 0; observedAt = 0; lastErrMs = 0 } }
+  $e = if ($rows.ContainsKey($Identity)) { $rows[$Identity] } else { @{ cap = 0; resetAtMs = 0; samples = 0; observedAt = 0; lastErrMs = 0; windowSec = [int]$script:QuotaLearnWindowSec } }
   if ([int64]$e.lastErrMs -eq $ErrorTsMs) { return $false }
   $resetAtMs = $ErrorTsMs + $RetryAfterMs
   $windowStartMs = $resetAtMs - ([int64]$script:QuotaLearnWindowSec * 1000)
-  $used = Get-LedgerSuccess -FromMs $windowStartMs -ToMs $ErrorTsMs -Rows (Read-MessageLedger $LedgerPath)
+  $used = Get-LedgerSuccess -FromMs $windowStartMs -ToMs $ErrorTsMs -Rows (Read-MessageLedger $LedgerPath) -Identity $Identity
   if ($used -le 0) { return $false }
   $e.lastErrMs = $ErrorTsMs
   # Keep the highest observed cap: an earlier low count can be a different
   # bucket (short cooldown), while the daily wall is the ceiling we care about.
   if ([int]$used -gt [int]$e.cap) { $e.cap = [int]$used }
   $e.resetAtMs = $resetAtMs
+  $e.windowSec = [int]$script:QuotaLearnWindowSec
   $e.samples = [int]$e.samples + 1
   $e.observedAt = $Now
   $rows[$Identity] = $e
@@ -3731,9 +3745,10 @@ function Get-QuotaForecast {
   if ([int]$e.cap -le 0) { return $empty }
   $resetMs = [int64]$e.resetAtMs
   # Advance the learned 24h window until the next reset is in the future.
-  while ($resetMs -le $nowMs) { $resetMs += ([int64]$script:QuotaLearnWindowSec * 1000) }
-  $startMs = $resetMs - ([int64]$script:QuotaLearnWindowSec * 1000)
-  $used = Get-LedgerSuccess -FromMs $startMs -ToMs $nowMs -Rows (Read-MessageLedger $LedgerPath)
+  $windowSec = [int64]$e.windowSec
+  while ($resetMs -le $nowMs) { $resetMs += ($windowSec * 1000) }
+  $startMs = $resetMs - ($windowSec * 1000)
+  $used = Get-LedgerSuccess -FromMs $startMs -ToMs $nowMs -Rows (Read-MessageLedger $LedgerPath) -Identity $Identity
   $pct = [int][Math]::Floor(($used / [Math]::Max(1, [int]$e.cap)) * 100)
   return @{ used = $used; cap = [int]$e.cap; pct = $pct; resetAtMs = $resetMs; learned = $true }
 }
@@ -3863,7 +3878,7 @@ function Maybe-WgcfSched {
   # meter that actually walls the lane, so at 80% it becomes a rotation trigger
   # (on the idle gate below), not just a pre-warm hint.
   $fc = $null
-  try { $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active) -Now $now } catch {}
+  try { $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity) -Now $now } catch {}
   $quotaWarm = $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
   if ($reactive) {
     $due = $true; $why = 'recent 429 on direct lane'
@@ -3887,12 +3902,8 @@ function Maybe-WgcfSched {
         (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
       if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
         $script:WgcfPreWarmLastAt = $now
-        if ($quotaWarm) {
-          Log ('scheduler: pre-warm at {0}% of the learned message budget ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
-        } else {
-          $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
-          Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
-        }
+        $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
+        Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
         Run-Mgr @('autoscale') 'pre-warm: verify one clean spare' -Background -Owner 'sched'
       }
     }
@@ -4826,8 +4837,7 @@ function Maybe-FreeUsageResume {
     # the identity. Deduped per error timestamp, so 10s scans do not inflate
     # the sample count.
     try {
-      $ident = [string](Read-WgcfState).active
-      if (-not $ident) { $ident = 'warp' }
+      $ident = Get-QuotaIdentity
       [void](Record-QuotaWall -Identity $ident -ErrorTsMs $blockSig.ErrorTsMs -RetryAfterMs $blockSig.RetryAfterMs)
     } catch {}
   }
@@ -5289,7 +5299,7 @@ function Refresh-StatusCore {
     'messages today: -- (monitor warming up)'
   }
   try {
-    $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active)
+    $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity)
     if ($fc -and $fc.learned) {
       $msgLine += ('  learned budget: {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
     }

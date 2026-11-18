@@ -11,7 +11,7 @@
 //   GET /       -> tiny auto-refreshing HTML dashboard
 //
 // Env:
-//   OC_DASH_LISTEN   host:port (default 127.0.0.1:8083)
+//   OC_DASH_LISTEN   host:port (default 127.0.0.1:8084; 8083 is the model router)
 //   OC_UNLIMITED_ROOT  repo root (default: parent of this file's dir)
 //   OC_DASH_GATEWAY  gateway base (default http://127.0.0.1:8080)
 //   OC_QUOTA_KEY     gateway bearer key (default local-test-key)
@@ -27,7 +27,7 @@ const ROOT = process.env.OC_UNLIMITED_ROOT || path.resolve(HERE, '..')
 const ACCT = path.join(ROOT, 'wgcf-accounts')
 const GATEWAY = (process.env.OC_DASH_GATEWAY || 'http://127.0.0.1:8080').replace(/\/+$/, '')
 const KEY = process.env.OC_QUOTA_KEY || 'local-test-key'
-const LISTEN = process.env.OC_DASH_LISTEN || '127.0.0.1:8083'
+const LISTEN = process.env.OC_DASH_LISTEN || '127.0.0.1:8084'
 const LOG_FILE = process.env.OC_DASH_LOG || path.join(ROOT, 'ocdash.log')
 
 const FRESH_SEC = 900

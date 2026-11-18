@@ -2671,6 +2671,23 @@ Describe 'WARP / wgcf lane handoff' {
     $oc | Should Match 'if \(-not \$ok\) \{'
     $oc | Should Match 'lane handoff: wgcf failed - restoring WARP'
   }
+  It 'bounds the hold and checks tunnel liveness in the supervisor' {
+    $oc | Should Match 'expiresAt = \[int64\]\$ExpiresAt'
+    $oc | Should Match '\+ 3600'
+    $fo | Should Match '\$j.expiresAt'
+    $fo | Should Match 'Get-WgcfService'
+  }
+  It 'does not leave app-lane state behind on a system takeover' {
+    $oc | Should Match 'if \(Read-AppLaneState\) \{ \[void\]\(Stop-WgcfAppLane\)' 
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$false'
+  }
+  It 'keeps app-only dispatch reachable and guards the system rotations' {
+    $oc | Should Match '\$appOnly = @\(\$rest'
+    $oc | Should Match 'and -not \$appOnly'
+    $oc | Should Match "'warp-reset', 'wgcf-use'"
+    $oc | Should Match 'if \(Test-AppOnlyLane\) \{' 
+    $oc | Should Match 'Invoke-AppOnlyWgcfRotation -Model \$am'
+  }
 }
 
 Describe 'panel learned quota' {
@@ -2735,6 +2752,22 @@ Describe 'panel learned quota' {
     }
     Save-QuotaLearn -Rows $rows -Path $script:QLearn -Now $script:QNow
     (Read-QuotaLearn $script:QLearn).Count | Should Be 32
+  }
+
+  It 'scopes ledger usage to the identity that walled' {
+    $nowMs = $script:QNow * 1000
+    $rows = @{
+      'a' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 60).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 4; total = 4; errors = 0; identity = 'account_A' }
+      'b' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 30).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 9; total = 9; errors = 0; identity = 'account_B' }
+      'c' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 20).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 2; total = 2; errors = 0 }
+    }
+    (Get-LedgerSuccess -FromMs ($nowMs - 3600000) -ToMs $nowMs -Rows $rows -Identity 'account_A') | Should Be 6
+    (Get-LedgerSuccess -FromMs ($nowMs - 3600000) -ToMs $nowMs -Rows $rows -Identity 'account_B') | Should Be 11
+  }
+
+  It 'persists the learned reset window with the cap' {
+    [void](Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn)
+    (Read-QuotaLearn $script:QLearn)['account_1'].windowSec | Should Be 86400
   }
 
   It 'is wired into wall detection, pre-warm and the status readout' {
@@ -2820,9 +2853,10 @@ Describe 'panel message ledger' {
   $mtok = $null; $merr = $null
   $mast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$mtok, [ref]$merr)
   $mdefs = ($mast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
-    Where-Object { @('Read-MessageLedger', 'Get-MessagesToday', 'Update-MessageLedgerFromMonitor') -contains $_.Name } |
+    Where-Object { @('Read-MessageLedger', 'Get-MessagesToday', 'Update-MessageLedgerFromMonitor', 'Get-QuotaIdentity') -contains $_.Name } |
     ForEach-Object { $_.Extent.Text }) -join "`n`n"
   function Log { param([string]$m) }
+  function Read-WgcfState { return [pscustomobject]@{ active = 'account_1'; method = 'wireguard'; updated = 1 } }
   . ([scriptblock]::Create($mdefs))
 
   BeforeEach {

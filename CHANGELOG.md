@@ -1,3 +1,14 @@
+## v1.13.34 - 2026-11-18
+
+Project-wide contradiction scan (read-only, three lanes) followed by targeted fixes:
+
+- App-only dispatch honored: `lane-connect warp` now defaults to the system handoff with config replay but respects `-AppOnly`; `wgcf-resume` in app-only scope checks the live loopback lane or runs the userspace hunt instead of installing a system tunnel; `warp-reset` added to the usque guard list.
+- Lane handoff state hardened: system takeover stops any app lane first (kills its wireproxy and restores the original gateway proxies); the wgcf marker now carries a one-hour expiry and the supervisor checks wgcf tunnel liveness, so a crash cannot pin WARP stopped forever; WARP reconnect clears the marker only after verified egress and fails open to the supervisor otherwise.
+- Learned quota corrected: identity helper keeps accounting on `warp` when no wgcf account is active, ledger rows are stamped by identity so a rotated lane no longer inherits another identity's usage, and the learned reset window is persisted with the cap. Removed the unreachable 80% pre-warm log branch.
+- Port collision fixed: `ocdash` moved to `127.0.0.1:8084` (the model router owns 8083); scheduled task uses the new default, `/dashz` verified live.
+- Harness/docs drift: `stage-lane` now tests the live sources (stale staged copy gave false green), its app-only case asserts dispatch choice rather than stubbing the function under test, and the scaffold's learned-budget case is explicitly source-only. AGENTS.md/MEMORY.md updated for the router, handoff, lane commands, test count, repo status, and non-fixed model counts.
+- Tests: Pester 423/0 (new ledger-identity, marker-TTL and dispatch cases), lane 17/17 on live sources, free-usage harness 24/24, doc-drift 26/0, layout 12/12, gate PASS.
+
 ## v1.13.33 - 2026-11-18
 
 - **Fixed the WARP auto-reconnect / wgcf conflict.** The CloudflareWARP

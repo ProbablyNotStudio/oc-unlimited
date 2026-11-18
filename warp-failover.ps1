@@ -103,7 +103,11 @@ function Test-WgcfLaneActive {
   if (-not (Test-Path -LiteralPath $p)) { return $false }
   try {
     $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json
-    return [bool]$j.enabled
+    if (-not [bool]$j.enabled) { return $false }
+    # A hold outlives neither its deadline nor the tunnel it protects.
+    if ($j.expiresAt -and ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -ge [int64]$j.expiresAt) { return $false }
+    $svc = Get-WgcfService
+    return [bool]($svc -and $svc.Status -eq 'Running')
   } catch { return $false }
 }
 
