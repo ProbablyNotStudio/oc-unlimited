@@ -3857,11 +3857,18 @@ function Maybe-WgcfSched {
 
   $due = $false; $why = ''
   # With no recorded epoch the tunnel age is unknown and cumulative usage spans
-  # past activations, so the proactive token/age triggers are skipped; only the
-  # reactive 429 backstop still applies. This stops enabling the scheduler from
-  # rotating instantly on stale usage.
+  # past activations, so the token/age triggers are skipped; the reactive 429
+  # and the learned message budget (which carries its own window) still apply.
+  # Learned daily message budget from the ledger + retryAfterMs. This is the
+  # meter that actually walls the lane, so at 80% it becomes a rotation trigger
+  # (on the idle gate below), not just a pre-warm hint.
+  $fc = $null
+  try { $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active) -Now $now } catch {}
+  $quotaWarm = $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
   if ($reactive) {
     $due = $true; $why = 'recent 429 on direct lane'
+  } elseif ($quotaWarm) {
+    $due = $true; $why = ('learned message budget {0}% ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
   } elseif ($epoch -gt 0 -and $u.tokens -ge $script:WgcfTokThreshold) {
     $due = $true; $why = ('{0:N0} prompt tokens' -f $u.tokens)
   } elseif ($epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
@@ -3871,17 +3878,12 @@ function Maybe-WgcfSched {
   # make sure exactly one verified-clean spare is waiting. The sweep classifies
   # untested accounts first (probes are free) and registers only when none
   # passes, so "find another 1 clean block" never spends the registration API
-  # unless it has to. It does not rotate - the 100% trigger below still owns
-  # that decision, and with the spare waiting it swaps in one step.
+  # unless it has to. The learned-budget rotation above uses the same spare;
+  # at 80% it goes straight to the idle-gated swap instead of waiting.
   if (-not $due -and -not $reactive -and $epoch -gt 0) {
     $tok70 = [int64][Math]::Floor($script:WgcfTokThreshold * 0.70)
     $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
-    # Learned daily budget: when the observed message count passes 80% of the
-    # cap the identity actually walled at, pre-warm before that happens again.
-    $fc = $null
-    try { $fc = Get-QuotaForecast -Identity ([string](Read-WgcfState).active) -Now $now } catch {}
-    $quotaWarm = $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
-    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70 -or $quotaWarm) -and
+    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70) -and
         (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
       if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
         $script:WgcfPreWarmLastAt = $now

@@ -2688,6 +2688,9 @@ Describe 'panel learned quota' {
     $gui = Get-Content -LiteralPath $guiPath -Raw
     $gui | Should Match 'Record-QuotaWall -Identity \$ident -ErrorTsMs \$blockSig\.ErrorTsMs'
     $gui | Should Match '\$quotaWarm = \$fc -and \$fc\.learned'
+    $gui | Should Match 'elseif \(\$quotaWarm\) \{'
+    $gui | Should Match 'learned message budget \{0\}% \(\{1\}/\{2\}\)'
+    $gui | Should Match 'WgcfIdleStreak -lt 2'
     $gui | Should Match 'learned budget: \{0\}/\{1\}'
   }
 }

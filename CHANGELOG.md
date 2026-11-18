@@ -1,3 +1,18 @@
+## v1.13.32 - 2026-11-18
+
+- Closed the learned-quota gap: the 80% forecast now triggers the **rotation**
+  itself, not just the spare pre-warm. It uses the same idle gate as any other
+  proactive swap (two consecutive idle evaluations, `WgcfDrainSec` 30), so the
+  fresh identity is put on the wire while no stream is in flight. The spare
+  verified by the pre-warm is what that swap uses.
+- Token/age triggers still own the high-usage case, and a reactive 429 still
+  bypasses the cadence. With no recorded epoch the token/age triggers stay
+  skipped; the learned message window carries its own reset time and works
+  without one.
+- Tests: Pester 413/0 (learned-quota suite now asserts the rotation branch and
+  the idle gate), free-usage harness 24/24, lane 17/17, layout 12/12,
+  doc-drift 26/0, gate PASS.
+
 ## v1.13.31 - 2026-11-18
 
 - **Learned quota budget.** Every free-model wall carries `retryAfterMs`;
