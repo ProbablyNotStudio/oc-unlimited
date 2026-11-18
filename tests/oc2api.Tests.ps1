@@ -2693,6 +2693,15 @@ Describe 'WARP / wgcf lane handoff' {
     $gui | Should Match 'IsWindowVisible\(\$handle\)'
   }
 
+  It 'rotates the lane that actually owns egress and skips when none does' {
+    $oc | Should Match 'function Test-AppLaneOwnsEgress'
+    $oc | Should Match 'function Test-SystemWgcfOwnsEgress'
+    $oc | Should Match "return 'none'"
+    $oc | Should Match '\$scope = Get-RotationScope'
+    $oc | Should Match 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    ([regex]::Matches($oc, '\$scope = Get-RotationScope')).Count | Should BeGreaterThan 1
+  }
+
   It 'keeps app-only dispatch reachable and guards the system rotations' {
     $oc | Should Match '\$appOnly = @\(\$rest'
     $oc | Should Match 'and -not \$appOnly'
@@ -2841,9 +2850,9 @@ Describe 'app-only lane scope' {
     $oc | Should Match 'Restart-GatewayForProxies -Wanted @\(\$ProxyLines\)\.Count'
   }
   It 'routes automatic rotations through the app-only path' {
-    $oc | Should Match "'wgcf-next' \{(?s).{0,400}Test-AppOnlyLane"
-    $oc | Should Match "'wgcf-fresh'  \{(?s).{0,400}Test-AppOnlyLane"
-    $oc | Should Match "'warp-reset' \{(?s).{0,400}Test-AppOnlyLane"
+    $oc | Should Match "'wgcf-next' \{(?s).{0,400}\$scope = Get-RotationScope"
+    $oc | Should Match "'wgcf-fresh'  \{(?s).{0,400}\$scope = Get-RotationScope"
+    $oc | Should Match "'warp-reset' \{(?s).{0,400}\$scope = Get-RotationScope"
     $oc | Should Match 'Invoke-AppOnlyWgcfRotation -Model \$am'
     $oc | Should Match 'Invoke-WgcfParallelWave -Accounts \$pool -Model \$Model'
     $oc | Should Match 'Auto-ScaleWarpPool -Model \$Model -Force'

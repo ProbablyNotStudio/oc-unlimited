@@ -1,3 +1,9 @@
+## v1.13.36 - 2026-11-18
+
+- Fixed the misleading `app rotation: no working account found (no system tunnel was installed)` log line: automatic rotations now run on the lane that actually owns egress. `Get-RotationScope` returns `app` only when `app-lane.json` exists and gateway proxies point at loopback, `system` when a wgcf tunnel owns the wire, and `none` when nobody does — in which case the tick is skipped instead of churning. Applied to `wgcf-next`, `wgcf-fresh`, `warp-reset` and `wgcf-resume`.
+- Verified live in library mode with the current topology: `appOwns=False`, `systemOwns=True`, `scope=system` — the scheduler will now use the system rotation path instead of the app-only hunt.
+- Tests: Pester 425/0 (new scope-selection case), lane 17/17, free-usage harness 24/24, doc-drift 26/0, layout 12/12, gate PASS.
+
 ## v1.13.35 - 2026-11-18
 
 Closed the remaining harmless-but-real contradictions from the v1.13.34 scan:

@@ -8935,6 +8935,37 @@ function Connect-WgcfSystemLane {
   return $ok
 }
 
+# An app-only rotation only makes sense when the app lane actually owns the
+# gateway's egress. The panel can be in app-only scope while the host is on a
+# system wgcf tunnel (or on no lane at all): rotating the loopback proxy then
+# cannot repair the active lane and only produces a misleading failure line.
+function Test-AppLaneOwnsEgress {
+  $st = Read-AppLaneState
+  if (-not $st -or -not $st.proxy) { return $false }
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    foreach ($p in @($cfg.proxies)) {
+      if ([string]$p -match '127\.0\.0\.1') { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Test-SystemWgcfOwnsEgress {
+  $st = Read-WgcfState
+  if (-not $st -or -not $st.active) { return $false }
+  try { return (Test-WgcfTunnelActive (Get-WgcfActivationMode)) } catch { return $false }
+}
+
+# 'app' | 'system' | 'none' - none means nobody owns the wire, so a rotation
+# would be pure churn and must not run at all.
+function Get-RotationScope {
+  if (-not (Test-AppOnlyLane)) { return 'system' }
+  if (Test-AppLaneOwnsEgress) { return 'app' }
+  if (Test-SystemWgcfOwnsEgress) { return 'system' }
+  return 'none'
+}
+
 function Connect-DirectLane {
   # Bring the direct-client egress lane up on demand (panel: Connect WARP / Connect wgcf).
   # The lane is chosen explicitly, never silently: putting a wgcf account on the wire
@@ -9715,7 +9746,12 @@ switch ($cmd) {
     # App-only scope never restarts registration on the system WARP client;
     # the free-usage wall is cleared by registering a fresh wgcf identity and
     # moving the loopback proxy to it instead.
-    if (Test-AppOnlyLane) {
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
       $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
       if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
     }
@@ -9916,7 +9952,12 @@ switch ($cmd) {
   'wgcf-setup'  { if (Wgcf-Setup) { exit 0 } else { exit 1 } }
   'wgcf-fresh'  {
     # App-only: rotate the loopback proxy, never install a system tunnel.
-    if (Test-AppOnlyLane) {
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
       $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
       if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
     }
@@ -9940,7 +9981,12 @@ switch ($cmd) {
   'wgcf-next' {
     # App-only: same decision, different mechanism - loopback proxy swap with
     # a gateway hot reload, so the TUI never loses its connection.
-    if (Test-AppOnlyLane) {
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
       $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
       if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
     }
@@ -9969,8 +10015,12 @@ switch ($cmd) {
           try { $c.Connect('127.0.0.1', [int]$st.port); exit 0 } catch {} finally { $c.Close() }
         } catch {}
       }
-      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 1 }
+      if ((Get-RotationScope) -eq 'app') {
+        $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+        if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 1 }
+      }
+      Write-Info 'resume skipped: app-only scope but no app lane owns the gateway egress'
+      exit 1
     }
     # Startup recovery: put the last account rotation proved clean back on the
     # wire; no probe, no new account, no burn bookkeeping.
