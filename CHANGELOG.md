@@ -1,3 +1,18 @@
+## v1.13.38 - 2026-11-18
+
+- Startup show guard no longer logs a line on every healthy tick; it logs only
+  when it actually restores a hidden window (`restored hidden window at try=N`)
+  and when it gives up after 15 tries. Reproduced the hidden-on-startup case:
+  the guard caught it at try=3 and restored a 956x1007 visible window.
+- Rewrote `oc2api-selftest.ps1` with bounded hidden child processes: each child
+  writes its own exit code to a temp file (Start-Process -PassThru can return a
+  Process with an unset ExitCode), the runner fails if that code is missing, and
+  a hard timeout kills a hung doctor/testall. This removes the `0xC000013A`
+  (control-C) failure — the scheduled task now completes with `LastTaskResult 0`
+  and the log shows `doctor exit=0`, `testall exit=0`, `self-test done exit=0`.
+- Tests: Pester 425/0, syntax checks on both scripts, panel guard reproduced,
+  scheduled task run via schtasks returned result=0, safe-patch gate PASS.
+
 ## v1.13.37 - 2026-11-18
 
 Second imperfection scan (sidecars, tool scripts, state/release hygiene), fixed:

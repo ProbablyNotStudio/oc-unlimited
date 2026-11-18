@@ -49,4 +49,7 @@
 Thumbs.db
 desktop.ini
 stage-*/
+# transient Superpowers workflow artifacts
+/.superpowers/
+/docs/superpowers/
 

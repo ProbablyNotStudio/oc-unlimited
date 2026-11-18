@@ -6086,10 +6086,9 @@ $script:StartupShowGuard.Add_Tick({
   try {
     $handle = $form.Handle
     $visible = if ($handle) { [Win32]::IsWindowVisible($handle) } else { $false }
-    Write-GuiLog ("startup show guard: try={0} handle={1} visible={2}" -f $script:StartupShowTries, $handle, $visible)
     if ($handle -and -not $visible) {
       Show-App
-      Write-GuiLog 'startup show guard: restored hidden window'
+      Write-GuiLog ("startup show guard: restored hidden window at try={0}" -f $script:StartupShowTries)
       $script:StartupShowGuard.Stop()
       $script:StartupShowGuard.Dispose()
       return
@@ -6098,6 +6097,7 @@ $script:StartupShowGuard.Add_Tick({
     Write-GuiLog ('startup show guard error: ' + $_.Exception.Message)
   }
   if ($script:StartupShowTries -ge 15) {
+    Write-GuiLog 'startup show guard: window still hidden after 15 tries - use the tray Restore item'
     $script:StartupShowGuard.Stop()
     $script:StartupShowGuard.Dispose()
   }
