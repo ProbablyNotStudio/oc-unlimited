@@ -1,3 +1,20 @@
+## v1.13.41 - 2026-11-18
+
+- `state --json` now carries `completion`: the newest success recorded in the
+  panel's `message-ledger.jsonl`, with age in seconds and a stale flag (>1 h).
+  No new instrumentation and no metered quota — the ledger already records
+  per-minute success counts. The human `state` view prints it too. This closes
+  the last observability hole: liveness can be green while no completion has
+  actually happened.
+- Added explicit `oc2api.ps1 backups [dry|N]` to prune safe-patch backups to the
+  newest N (default 50). Deliberately NOT wired into `doctor --fix` — that
+  command is documented as safe repair and must never silently delete rollback
+  material. Ran once: 611 -> 50 files pruned, newest kept.
+- Tests written first (five failed for missing behavior): 443/0 Pester, lane
+  17/17, free-usage 24/24, doc-drift 26/0, layout 12/12, self-test exit 0,
+  gateway untouched, safe-patch gate PASS. Live: completion stamp and dry-run
+  both verified against real data.
+
 ## v1.13.40 - 2026-11-18
 
 Completed the two observability layers left open by the outside-the-box scan.

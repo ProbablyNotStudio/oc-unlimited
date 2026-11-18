@@ -4902,4 +4902,54 @@ Describe 'state transition history' {
   }
 }
 
+Describe 'Get-LastCompletionStamp' {
+  It 'returns the newest minute that actually recorded a success' {
+    $f = Join-Path $TestDrive 'message-ledger.jsonl'
+    $rows = @(
+      '{"minute":"2026-11-18T09:59:00Z","total":4,"success":1,"errors":3}',
+      '{"minute":"2026-11-18T10:00:00Z","total":6,"success":0,"errors":6}',
+      '{"minute":"2026-11-18T10:01:00Z","total":5,"success":2,"errors":3}'
+    )
+    [IO.File]::WriteAllLines($f, $rows)
+    $now = ([DateTimeOffset]::Parse('2026-11-18T10:05:00Z')).ToUnixTimeSeconds()
+    $s = Get-LastCompletionStamp -Path $f -Now $now
+    $s.at | Should Match '10:01:00'
+    $s.ageSec | Should Be 240
+    $s.stale | Should Be $false
+  }
+  It 'returns null when the ledger has no successes at all' {
+    $f = Join-Path $TestDrive 'no-success-ledger.jsonl'
+    [IO.File]::WriteAllLines($f, @('{"minute":"2026-11-18T10:00:00Z","total":6,"success":0,"errors":6}'))
+    Get-LastCompletionStamp -Path $f -Now 1794970800 | Should Be $null
+  }
+  It 'returns null when no ledger exists' {
+    Get-LastCompletionStamp -Path (Join-Path $TestDrive 'missing-ledger.jsonl') | Should Be $null
+  }
+}
+
+Describe 'Rotate-Backups' {
+  BeforeEach {
+    $dir = Join-Path $TestDrive 'backups'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    for ($i = 0; $i -lt 8; $i++) {
+      $p = Join-Path $dir ("f$i.bak")
+      Set-Content -LiteralPath $p -Value 'x'
+      (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddMinutes($i - 8)
+    }
+    $script:BackupTestDir = $dir
+  }
+  It 'reports a dry run without deleting anything' {
+    $n = Rotate-Backups -Path $script:BackupTestDir -Keep 3 -DryRun
+    $n | Should Be 5
+    @(Get-ChildItem -LiteralPath $script:BackupTestDir -File).Count | Should Be 8
+  }
+  It 'keeps only the newest files' {
+    $n = Rotate-Backups -Path $script:BackupTestDir -Keep 3
+    $n | Should Be 5
+    $names = @(Get-ChildItem -LiteralPath $script:BackupTestDir -File | ForEach-Object { $_.Name })
+    $names -contains 'f7.bak' | Should Be $true
+    $names -contains 'f0.bak' | Should Be $false
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

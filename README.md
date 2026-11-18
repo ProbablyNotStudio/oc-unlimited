@@ -152,6 +152,8 @@ output and exit codes, call the script directly:
 | `oc2api.cmd doctor` | Read-only health/consistency check (exit 1 on FAIL) |
 | `oc2api.cmd doctor --json` | Same checks as JSON |
 | `oc2api.cmd doctor --fix` | Repair only pid/key/models drift + temp leftovers |
+| `oc2api.cmd state [--json]` | Per-machine state snapshot; `--json` adds `informational`, `history`, `completion` |
+| `oc2api.cmd backups [dry\|N]` | Prune safe-patch backups to the newest N (default 50); `dry` only reports |
 | `oc2api.cmd warp-diag` | WARP pool + distinct `/64` exits |
 | `oc2api.cmd warp-reset [model]` | new WARP registration identity; clears the free-usage wall (failed resets capped 4/h, 12/h ceiling; daemon-down attempts record nothing and never consume the cap) |
 | `oc2api.cmd logs` | Tail the gateway log |

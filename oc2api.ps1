@@ -6420,6 +6420,41 @@ function Invoke-SessionResume {
   return $code
 }
 
+# The panel's message ledger records per-minute success counts. Reading it is
+# free and tells an agent whether completions actually happened - no liveness
+# check can. Kept here so `state` does not need the panel to answer.
+function Get-LastCompletionStamp {
+  param([string]$Path = (Join-Path $wgcfDir 'message-ledger.jsonl'), [int64]$Now = 0)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $bestAt = ''
+  $bestUnix = [int64]0
+  foreach ($ln in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+    try {
+      $o = $ln | ConvertFrom-Json
+      if (-not $o -or -not $o.minute) { continue }
+      if ([int]$o.success -le 0) { continue }
+      $u = [DateTimeOffset]::Parse([string]$o.minute).ToUniversalTime().ToUnixTimeSeconds()
+      if ($u -gt $bestUnix) { $bestUnix = $u; $bestAt = [string]$o.minute }
+    } catch {}
+  }
+  if (-not $bestAt) { return $null }
+  $age = [int64]($Now - $bestUnix)
+  [pscustomobject]@{ at = $bestAt; ageSec = [int]$age; stale = [bool]($age -gt 3600) }
+}
+
+# Safe-patch backups are the rollback material; keep the newest N and drop the
+# rest. Never touches anything outside the backup directory.
+function Rotate-Backups {
+  param([string]$Path = (Join-Path $root 'backups'), [int]$Keep = 50, [switch]$DryRun)
+  if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+  $files = @(Get-ChildItem -LiteralPath $Path -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+  if ($files.Count -le $Keep) { return 0 }
+  $drop = @($files | Select-Object -Skip $Keep)
+  if (-not $DryRun) { foreach ($f in $drop) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } }
+  return [int]$drop.Count
+}
+
 # ---- explicit state model ----------------------------------------------
 # The app is a set of cooperating state machines that used to be implicit in
 # scattered booleans, log strings and files. This table names every machine, its
@@ -6626,11 +6661,13 @@ function Get-StateSnapshot {
 
   $unhealthy = @($machines | Where-Object { -not $_.healthy }).Count
   $informational = @($machines | Where-Object { $_.informational }).Count
+  $completion = if ($Signals.ContainsKey('CompletionStamp')) { $Signals['CompletionStamp'] } else { try { Get-LastCompletionStamp } catch { $null } }
   [pscustomobject]@{
     generated     = (Get-Date).ToString('o')
     healthy       = [int]($machines.Count - $unhealthy)
     unhealthy     = [int]$unhealthy
     informational = [int]$informational
+    completion    = $completion
     machines      = @($machines)
   }
 }
@@ -6784,6 +6821,12 @@ function Show-State {
       $from = if ($h.from) { [string]$h.from } else { 'first-seen' }
       Write-Host ("    {0} {1}: {2} -> {3}" -f ([string]$h.ts).Substring(11, 8), $h.name, $from, $h.to) -ForegroundColor DarkGray
     }
+  }
+  if ($snap.completion) {
+    $c = $snap.completion
+    Write-Host ("  last completion: {0} ({1}m ago)" -f $c.at, [int]($c.ageSec / 60)) -ForegroundColor DarkGray
+  } else {
+    Write-Host '  last completion: none recorded' -ForegroundColor DarkGray
   }
   if ($snap.informational -gt 0) {
     Write-Host ("  ({0} row(s) informational - panel not publishing)" -f $snap.informational) -ForegroundColor DarkGray
@@ -9854,6 +9897,18 @@ switch ($cmd) {
   'state'   {
     $json = @($rest | Where-Object { $_ -match '(?i)^--?json$' }).Count -gt 0
     Show-State -Json:$json
+    exit 0
+  }
+  'backups' {
+    # Explicit operator control over rollback material. Never auto-pruned by doctor.
+    $dry = @($rest | Where-Object { $_ -match '(?i)^-?(dry|dryrun|dry-run)$' }).Count -gt 0
+    $keepArg = @($rest | Where-Object { $_ -match '^\d+$' }) | Select-Object -First 1
+    $keepN = if ($keepArg) { [int]$keepArg } else { 50 }
+    $dir = Join-Path $root 'backups'
+    $count = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue).Count
+    $pruned = Rotate-Backups -Path $dir -Keep $keepN -DryRun:$dry
+    if ($dry) { Write-Info ("backups dry-run: {0} file(s), would prune {1}, keep {2}" -f $count, $pruned, $keepN) }
+    else { Write-Ok ("backups: pruned {0}, kept {1} (had {2})" -f $pruned, $keepN, $count) }
     exit 0
   }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
