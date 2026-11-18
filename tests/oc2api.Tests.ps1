@@ -2701,7 +2701,7 @@ Describe 'WARP / wgcf lane handoff' {
     $oc | Should Match 'function Test-SystemWgcfOwnsEgress'
     $oc | Should Match "return 'none'"
     $oc | Should Match '\$scope = Get-RotationScope'
-    $oc | Should Match 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    $oc | Should Match 'rotation skipped: \{0\}'
     ([regex]::Matches($oc, '\$scope = Get-RotationScope')).Count | Should BeGreaterThan 1
   }
 
@@ -4949,6 +4949,74 @@ Describe 'Rotate-Backups' {
     $names = @(Get-ChildItem -LiteralPath $script:BackupTestDir -File | ForEach-Object { $_.Name })
     $names -contains 'f7.bak' | Should Be $true
     $names -contains 'f0.bak' | Should Be $false
+  }
+}
+
+Describe 'Geonode proxy URL parsing' {
+  It 'builds scheme://ip:port urls from api rows, skipping socks4 and low uptime' {
+    $rows = @(
+      [pscustomobject]@{ ip = '1.2.3.4'; port = '8080'; protocols = @('http'); upTime = 99.5; responseTime = 80 },
+      [pscustomobject]@{ ip = '5.6.7.8'; port = '1080'; protocols = @('socks5'); upTime = 98.0; responseTime = 90 },
+      [pscustomobject]@{ ip = '9.9.9.9'; port = '1080'; protocols = @('socks4'); upTime = 99.0; responseTime = 70 },
+      [pscustomobject]@{ ip = '8.8.8.8'; port = '3128'; protocols = @('http'); upTime = 50.0; responseTime = 60 }
+    )
+    $r = @(ConvertFrom-GeonodeProxies -Rows $rows -MinUptime 70)
+    $r.Count | Should Be 2
+    $r[0].url | Should Be 'http://1.2.3.4:8080'
+    $r[1].url | Should Be 'socks5://5.6.7.8:1080'
+  }
+}
+
+Describe 'proxy lane state' {
+  BeforeEach { $script:PLPath = Join-Path $TestDrive 'proxy-lane.json' }
+  It 'round-trips enabled + url with a timestamp' {
+    Save-ProxyLane -Path $script:PLPath -Url 'http://1.2.3.4:8080' -Enabled $true
+    $s = Read-ProxyLane -Path $script:PLPath
+    $s.enabled | Should Be $true
+    $s.url | Should Be 'http://1.2.3.4:8080'
+    $s.updated | Should BeGreaterThan 0
+  }
+  It 'reads disabled when no file exists' {
+    $s = Read-ProxyLane -Path (Join-Path $TestDrive 'missing-proxy-lane.json')
+    $s.enabled | Should Be $false
+    $s.url | Should Be ''
+  }
+}
+
+Describe 'proxy probe verdict confirmation' {
+  It 'requires a real text part and no wall marker' {
+    Confirm-ProxyAnswer -Text '{"type":"text","part":{"text":"PONG"}}' | Should Be $true
+    Confirm-ProxyAnswer -Text 'Free usage limit {"type":"text","part":{"text":"x"}}' | Should Be $false
+    Confirm-ProxyAnswer -Text 'bili_throttle_terminal' | Should Be $false
+    Confirm-ProxyAnswer -Text 'connection refused' | Should Be $false
+  }
+}
+
+Describe 'proxy lane owns egress' {
+  It 'is true only when enabled with a url' {
+    $on = [pscustomobject]@{ enabled = $true; url = 'http://1.2.3.4:8080'; updated = 1 }
+    $off = [pscustomobject]@{ enabled = $false; url = 'http://1.2.3.4:8080'; updated = 1 }
+    $empty = [pscustomobject]@{ enabled = $true; url = ''; updated = 1 }
+    Test-ProxyLaneOwnsEgress -State $on | Should Be $true
+    Test-ProxyLaneOwnsEgress -State $off | Should Be $false
+    Test-ProxyLaneOwnsEgress -State $empty | Should Be $false
+  }
+}
+
+Describe 'Get-RotationScope with proxy lane' {
+  It 'returns proxy when the proxy lane owns egress in app-only mode' {
+    $oldScope = $env:OC_LANE_SCOPE
+    $oldFile = $script:proxyLaneFile
+    try {
+      $env:OC_LANE_SCOPE = 'app'
+      $f = Join-Path $TestDrive 'proxy-lane.json'
+      $script:proxyLaneFile = $f
+      Save-ProxyLane -Path $f -Url 'http://1.2.3.4:8080' -Enabled $true
+      Get-RotationScope | Should Be 'proxy'
+    } finally {
+      $env:OC_LANE_SCOPE = $oldScope
+      $script:proxyLaneFile = $oldFile
+    }
   }
 }
 

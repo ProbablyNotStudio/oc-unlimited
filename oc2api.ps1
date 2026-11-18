@@ -5158,6 +5158,100 @@ function Wgcf-Download {
 # ---- residential proxy fallbacks (#19) --------------------------------------
 $proxiesFile = Join-Path $root 'proxies.txt'
 
+# ---- proxy lane (fourth peer lane, app-only) --------------------------------
+# A single static proxy verified against the real opencode.ai endpoint. It is a
+# peer to warp/wgcf/usque: it owns egress while enabled, and rotations skip.
+$proxyLaneFile = Join-Path $wgcfDir 'proxy-lane.json'
+$proxySnapshotFile = Join-Path $root 'proxies-snapshot.json'
+$geonodeApi = 'https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=responseTime&sort_type=asc'
+
+function ConvertFrom-GeonodeProxies {
+  param([object[]]$Rows = @(), [double]$MinUptime = 70)
+  $out = New-Object System.Collections.ArrayList
+  foreach ($r in $Rows) {
+    if (-not $r -or -not $r.ip -or -not $r.port) { continue }
+    $up = 0.0
+    try { $up = [double]$r.upTime } catch {}
+    if ($up -lt $MinUptime) { continue }
+    foreach ($proto in @($r.protocols)) {
+      if ($proto -notin @('http', 'https', 'socks5')) { continue }
+      [void]$out.Add([pscustomobject]@{
+        url = ('{0}://{1}:{2}' -f $proto, $r.ip, $r.port)
+        uptime = $up
+        responseTime = [double]$r.responseTime
+      })
+    }
+  }
+  return @($out)
+}
+
+function Read-ProxyLane {
+  param([string]$Path = $proxyLaneFile)
+  if (Test-Path -LiteralPath $Path) {
+    try {
+      $o = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
+      return [pscustomobject]@{ enabled = [bool]$o.enabled; url = [string]$o.url; updated = [int64]$o.updated }
+    } catch {}
+  }
+  return [pscustomobject]@{ enabled = $false; url = ''; updated = [int64]0 }
+}
+
+function Save-ProxyLane {
+  param([string]$Path = $proxyLaneFile, [string]$Url = '', [bool]$Enabled = $true)
+  $o = [pscustomobject]@{ enabled = [bool]$Enabled; url = [string]$Url; updated = [int64][DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $dir = Split-Path -Parent $Path
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  [IO.File]::WriteAllText($Path, ($o | ConvertTo-Json -Compress))
+}
+
+function Test-ProxyLaneOwnsEgress {
+  param($State = $null)
+  if (-not $State -or -not $State.enabled -or -not $State.url) { return $false }
+  return $true
+}
+
+function Confirm-ProxyAnswer {
+  param([string]$Text = '')
+  if ($Text -match 'Free usage limit|bili_throttle_terminal|rate_limit_error|too many requests|provider\.free') { return $false }
+  if ($Text -match 'ECONN|ENOTFOUND|EAI_AGAIN|connection refused|timed out|timeout') { return $false }
+  if ($Text -match '"type":"text"') { return $true }
+  return $false
+}
+
+function Invoke-GeonodeProxyFetch {
+  param([string]$Url = $geonodeApi, [int]$TimeoutSec = 20)
+  try {
+    $r = Invoke-RestMethod -Uri $Url -TimeoutSec $TimeoutSec -ErrorAction Stop
+    return @(ConvertFrom-GeonodeProxies -Rows @($r.data))
+  } catch { Write-Err ('geonode fetch failed: ' + $_.Exception.Message); return @() }
+}
+
+function Test-GeonodeProxyAnswer {
+  param([string]$Proxy, [string]$Model = 'deepseek-v4.1-flash-free', [int]$TimeoutSec = 120)
+  $exe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
+  if (-not (Test-Path -LiteralPath $exe)) { return $false }
+  $probeDir = Join-Path ([IO.Path]::GetTempPath()) 'oc-unlimited-probe'
+  $probeDb = Join-Path $probeDir 'probe.db'
+  New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = 'run --standalone --archived -m "opencode/' + $Model + '" --format json "Reply with exactly: PONG"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['HTTP_PROXY'] = $Proxy
+    $psi.EnvironmentVariables['HTTPS_PROXY'] = $Proxy
+    $psi.EnvironmentVariables['OPENCODE_DB'] = $probeDb
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync()
+    $e = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; return $false }
+    return (Confirm-ProxyAnswer -Text ($o.Result + $e.Result))
+  } catch { return $false }
+}
+
 function Test-Proxies {
   param([string[]]$Proxies)
   $working = @()
@@ -9130,6 +9224,9 @@ function Test-SystemWgcfOwnsEgress {
 # would be pure churn and must not run at all.
 function Get-RotationScope {
   if (-not (Test-AppOnlyLane)) { return 'system' }
+  # A verified static proxy lane owns the wire; rotations cannot improve a single
+  # static exit, so skip them (same effect as 'none' but a distinct, loggable cause).
+  if (Test-ProxyLaneOwnsEgress -State (Read-ProxyLane)) { return 'proxy' }
   if (Test-AppLaneOwnsEgress) { return 'app' }
   if (Test-SystemWgcfOwnsEgress) { return 'system' }
   return 'none'
@@ -9928,8 +10025,9 @@ switch ($cmd) {
     # the free-usage wall is cleared by registering a fresh wgcf identity and
     # moving the loopback proxy to it instead.
     $scope = Get-RotationScope
-    if ($scope -eq 'none') {
-      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    if ($scope -eq 'none' -or $scope -eq 'proxy') {
+      $why = if ($scope -eq 'proxy') { 'verified proxy lane owns egress' } else { 'app-only scope but no lane owns the gateway egress' }
+      Write-Info ("rotation skipped: {0}" -f $why)
       exit 0
     }
     if ($scope -eq 'app') {
@@ -10134,8 +10232,9 @@ switch ($cmd) {
   'wgcf-fresh'  {
     # App-only: rotate the loopback proxy, never install a system tunnel.
     $scope = Get-RotationScope
-    if ($scope -eq 'none') {
-      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    if ($scope -eq 'none' -or $scope -eq 'proxy') {
+      $why = if ($scope -eq 'proxy') { 'verified proxy lane owns egress' } else { 'app-only scope but no lane owns the gateway egress' }
+      Write-Info ("rotation skipped: {0}" -f $why)
       exit 0
     }
     if ($scope -eq 'app') {
@@ -10163,8 +10262,9 @@ switch ($cmd) {
     # App-only: same decision, different mechanism - loopback proxy swap with
     # a gateway hot reload, so the TUI never loses its connection.
     $scope = Get-RotationScope
-    if ($scope -eq 'none') {
-      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    if ($scope -eq 'none' -or $scope -eq 'proxy') {
+      $why = if ($scope -eq 'proxy') { 'verified proxy lane owns egress' } else { 'app-only scope but no lane owns the gateway egress' }
+      Write-Info ("rotation skipped: {0}" -f $why)
       exit 0
     }
     if ($scope -eq 'app') {
@@ -10196,10 +10296,12 @@ switch ($cmd) {
           try { $c.Connect('127.0.0.1', [int]$st.port); exit 0 } catch {} finally { $c.Close() }
         } catch {}
       }
-      if ((Get-RotationScope) -eq 'app') {
+      $scope = Get-RotationScope
+      if ($scope -eq 'app') {
         $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
         if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 1 }
       }
+      if ($scope -eq 'proxy') { Write-Info 'resume skipped: verified proxy lane owns egress'; exit 0 }
       Write-Info 'resume skipped: app-only scope but no app lane owns the gateway egress'
       exit 1
     }
@@ -10313,6 +10415,60 @@ switch ($cmd) {
   'proxies-fallback' {
     $p = Get-ProxyFallback
     if ($p) { Write-Ok "fallback proxy: $p"; exit 0 } else { Write-Err 'no fallback proxy available'; exit 1 }
+  }
+  'proxy-lane' {
+    $s = Read-ProxyLane
+    Write-Host ("proxy lane: {0} url={1}" -f $(if ($s.enabled) { 'active' } else { 'off' }), $(if ($s.url) { $s.url } else { '(none)' }))
+    exit 0
+  }
+  'proxy-connect' {
+    # Verify against the real opencode.ai endpoint BEFORE touching config.
+    $url = if ($rest.Count -ge 1) { $rest[0] } else { '' }
+    if (-not $url -or $url -notmatch '^(http|https|socks5)://\d{1,3}(\.\d{1,3}){3}:\d{2,5}$') {
+      Write-Err 'usage: proxy-connect <http|https|socks5>://host:port'; exit 1
+    }
+    if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
+    Write-Info ("verifying {0} against opencode.ai (app-only child probe)..." -f $url)
+    if (-not (Test-GeonodeProxyAnswer -Proxy $url)) {
+      Write-Err 'proxy did not answer a real opencode.ai completion; config untouched'; exit 1
+    }
+    Write-Ok 'proxy answered a real completion'
+    $cfgObj = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    $snapshot = [pscustomobject]@{
+      proxies   = if ($cfgObj.PSObject.Properties.Name -contains 'proxies') { @($cfgObj.proxies) } else { @('direct') }
+      proxyfile = if ($cfgObj.PSObject.Properties.Name -contains 'proxyfile') { [string]$cfgObj.proxyfile } else { '' }
+    }
+    [IO.File]::WriteAllText($proxySnapshotFile, ($snapshot | ConvertTo-Json -Depth 4 -Compress))
+    $applied = Apply-GatewayProxies -ProxyLines @($url) -ProxyFile ''
+    if (-not $applied) {
+      Write-Err 'gateway did not adopt the proxy; restoring snapshot'; [void](Restore-GatewayProxies -Snapshot $snapshot); exit 1
+    }
+    $code = Test-ChatRaw 'deepseek-v4.1-flash-free'
+    if ($code -ne '200') {
+      Write-Err ("gateway completion through proxy failed ({0}); restoring snapshot" -f $code)
+      [void](Restore-GatewayProxies -Snapshot $snapshot); [void](Invoke-GatewayConfigReload); exit 1
+    }
+    Save-ProxyLane -Url $url -Enabled $true
+    Write-Ok ("proxy lane active: {0} (app-only; rotations skip while active)" -f $url)
+    exit 0
+  }
+  'proxy-disconnect' {
+    $s = Read-ProxyLane
+    if (-not $s.enabled) { Write-Info 'proxy lane is not active'; exit 0 }
+    $snapshot = $null
+    if (Test-Path -LiteralPath $proxySnapshotFile) {
+      try {
+        $o = Get-Content -LiteralPath $proxySnapshotFile -Raw | ConvertFrom-Json
+        $snapshot = [pscustomobject]@{ proxies = @($o.proxies); proxyfile = [string]$o.proxyfile }
+      } catch {}
+    }
+    if (-not $snapshot) { $snapshot = [pscustomobject]@{ proxies = @('direct'); proxyfile = '' } }
+    if (-not (Restore-GatewayProxies -Snapshot $snapshot)) { Write-Err 'restore failed'; exit 1 }
+    [void](Invoke-GatewayConfigReload)
+    Save-ProxyLane -Url '' -Enabled $false
+    Remove-Item -LiteralPath $proxySnapshotFile -Force -ErrorAction SilentlyContinue
+    Write-Ok ("proxy lane off; gateway proxies restored: {0}" -f (@($snapshot.proxies) -join ', '))
+    exit 0
   }
   'wgcf-cleanup' {
     Wgcf-Cleanup
