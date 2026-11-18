@@ -1912,8 +1912,8 @@ Describe 'supervisor lane gate' {
   }
   It 'defers a proactive WARP -> wgcf restore while the lane is busy' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
-    $sv | Should Match '(?s)function Restore-WgcfPrimary.*?Test-LaneIdleSupervisor.*?transition: Cloudflare WARP -> WGCF primary'
-    $sv | Should Match 'primary restore deferred: gateway lane is busy \(WARP stays up\)'
+    $sv | Should Match '(?s)function Test-LaneIdleSupervisorStable.*?transition: Cloudflare WARP -> WGCF primary'
+    $sv | Should Match 'not proven idle for two samples'
   }
   It 'does not gate the failure-driven fallback (only proactive restore)' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
@@ -1921,7 +1921,7 @@ Describe 'supervisor lane gate' {
     # wgcf -> WARP fallback must never wait on the lane. The lane check exists
     # only as the helper definition plus the single proactive-restore gate.
     $sv | Should Match '(?s)WARP fallback is connected but its egress probe failed; retrying.*?\(Restore-WgcfPrimary\)'
-    ([regex]::Matches($sv, 'Test-LaneIdleSupervisor')).Count | Should Be 2
+    ([regex]::Matches($sv, 'Test-LaneIdleSupervisorStable\)')).Count | Should Be 1
   }
   It 'keeps a missing WARP daemon from killing the supervisor' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
@@ -2623,6 +2623,7 @@ Describe 'panel free-usage reset-aware hold' {
 Describe 'WARP / wgcf lane handoff' {
   $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
   $fo = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+  $gui = Get-Content -LiteralPath (Join-Path $root 'oc-unlimited-gui.ps1') -Raw
   $htok = $null; $herr = $null
   $hast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'oc2api.ps1'), [ref]$htok, [ref]$herr)
   $hdefs = ($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
@@ -2681,6 +2682,17 @@ Describe 'WARP / wgcf lane handoff' {
     $oc | Should Match 'if \(Read-AppLaneState\) \{ \[void\]\(Stop-WgcfAppLane\)' 
     $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$false'
   }
+  It 'uses two idle samples and preserves proxy state across restores' {
+    $fo | Should Match 'function Test-LaneIdleSupervisorStable'
+    $fo | Should Match 'LaneIdleStreakSupervisor\+\+'
+    $fo | Should Match 'Test-LaneIdleSupervisorStable\)\)'
+    $oc | Should Match '\[string\]\$ProxyFile = '''''
+    $oc | Should Match 'snap\.proxyfile'
+    $oc | Should Match '\$baseSnap = '
+    $gui | Should Match 'StartupShowGuard'
+    $gui | Should Match 'IsWindowVisible\(\$handle\)'
+  }
+
   It 'keeps app-only dispatch reachable and guards the system rotations' {
     $oc | Should Match '\$appOnly = @\(\$rest'
     $oc | Should Match 'and -not \$appOnly'

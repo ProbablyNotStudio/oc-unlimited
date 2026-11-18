@@ -7577,8 +7577,8 @@ function Invoke-GatewayConfigReload {
 # Write the proxy list and adopt it with the least disruptive path available:
 # hot reload first, process restart only as a fallback.
 function Apply-GatewayProxies {
-  param([string[]]$ProxyLines, [string]$ConfigPath = $config, [int]$TimeoutSec = 6)
-  $snap = Set-GatewayUsqueProxies -ConfigPath $ConfigPath -ProxyLines $ProxyLines
+  param([string[]]$ProxyLines, [string]$ConfigPath = $config, [string]$ProxyFile = '', [int]$TimeoutSec = 6)
+  $snap = Set-GatewayUsqueProxies -ConfigPath $ConfigPath -ProxyLines $ProxyLines -ProxyFile $ProxyFile
   if (-not $snap) { return $null }
   if (Invoke-GatewayConfigReload -ConfigPath $ConfigPath) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -8597,7 +8597,7 @@ function Stop-WgcfAppLane {
       proxies = @($st.snapshot.proxies)
       proxyfile = [string]$st.snapshot.proxyfile
     }
-    if (-not (Apply-GatewayProxies -ProxyLines @($snap.proxies))) { $ok = $false }
+    if (-not (Apply-GatewayProxies -ProxyLines @($snap.proxies) -ProxyFile ([string]$snap.proxyfile))) { $ok = $false }
   }
   Remove-Item -LiteralPath (Get-AppLaneStatePath) -Force -ErrorAction SilentlyContinue
   if ($st.conf) { Remove-Item -LiteralPath $st.conf -Force -ErrorAction SilentlyContinue }
@@ -8656,7 +8656,7 @@ function Start-WgcfAppLane {
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
     $restore = if ($baseSnap) { $baseSnap } else { $snap }
-    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies))
+    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     Write-Err ("app lane: account {0} carries traffic but the free lane answered {1}" -f $Account, $probe)
     return $null
@@ -8692,18 +8692,25 @@ function Connect-WarpAppLane {
   $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
   if ("$trace" -notmatch 'warp=on') { Write-Err 'app lane: WARP proxy listener did not answer'; return $null }
   $proxy = 'socks5h://127.0.0.1:40000'
+  # Keep the ORIGINAL proxy snapshot across lane switches (same rule as the
+  # wgcf app lane), so lane-app-stop never restores a previous lane.
+  $old = Read-AppLaneState
+  $baseSnap = $null
+  if ($old -and $old.snapshot) { $baseSnap = [pscustomobject]@{ proxies = @($old.snapshot.proxies); proxyfile = [string]$old.snapshot.proxyfile } }
   $snap = Apply-GatewayProxies -ProxyLines @($proxy)
   if (-not $snap) { return $null }
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
-    [void](Apply-GatewayProxies -ProxyLines @($snap.proxies))
+    $restore = if ($baseSnap) { $baseSnap } else { $snap }
+    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
     Write-Err ("app lane: WARP proxy carries traffic but the free lane answered {0}" -f $probe)
     return $null
   }
+  $keepSnap = if ($baseSnap) { $baseSnap } else { $snap }
   $state = [pscustomobject]@{
     account = 'warp-proxy'; port = 40000; pid = 0; conf = ''
     proxy = $proxy
-    snapshot = @{ proxies = @($snap.proxies); proxyfile = [string]$snap.proxyfile }
+    snapshot = @{ proxies = @($keepSnap.proxies); proxyfile = [string]$keepSnap.proxyfile }
     started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   }
   [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))

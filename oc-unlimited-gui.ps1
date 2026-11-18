@@ -6074,6 +6074,36 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'deelevate') {
   if ($res -eq 'ok') { exit 0 } else { exit 1 }
 }
 
+# A relaunch after the panel was hidden to tray can inherit a hidden native
+# window: Application.Run shows the form but Windows keeps it invisible. Check
+# once after the message loop starts and restore it the same way a tray click
+# does, so a reboot/autostart always leaves a visible panel.
+$script:StartupShowTries = 0
+$script:StartupShowGuard = New-Object Windows.Forms.Timer
+$script:StartupShowGuard.Interval = 1000
+$script:StartupShowGuard.Add_Tick({
+  $script:StartupShowTries++
+  try {
+    $handle = $form.Handle
+    $visible = if ($handle) { [Win32]::IsWindowVisible($handle) } else { $false }
+    Write-GuiLog ("startup show guard: try={0} handle={1} visible={2}" -f $script:StartupShowTries, $handle, $visible)
+    if ($handle -and -not $visible) {
+      Show-App
+      Write-GuiLog 'startup show guard: restored hidden window'
+      $script:StartupShowGuard.Stop()
+      $script:StartupShowGuard.Dispose()
+      return
+    }
+  } catch {
+    Write-GuiLog ('startup show guard error: ' + $_.Exception.Message)
+  }
+  if ($script:StartupShowTries -ge 15) {
+    $script:StartupShowGuard.Stop()
+    $script:StartupShowGuard.Dispose()
+  }
+})
+$script:StartupShowGuard.Start()
+
 [Windows.Forms.Application]::Run($form)
 $statusTimer.Stop()
 $showTimer.Stop()

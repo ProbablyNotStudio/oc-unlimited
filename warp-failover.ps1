@@ -522,6 +522,18 @@ function Test-LaneIdleSupervisor {
   } catch {}
   return $false
 }
+# The panel requires two consecutive idle evaluations for a proactive swap;
+# one fresh sample can be a lull between requests. Match that proof here so the
+# supervisor cannot flip the wire under an in-flight stream.
+$script:LaneIdleStreakSupervisor = 0
+function Test-LaneIdleSupervisorStable {
+  if (Test-LaneIdleSupervisor) {
+    $script:LaneIdleStreakSupervisor++
+    return ($script:LaneIdleStreakSupervisor -ge 2)
+  }
+  $script:LaneIdleStreakSupervisor = 0
+  return $false
+}
 function Test-WarpHealthy {
   if (-not (Test-WarpConnected)) { return $false }
   $mode = Get-WarpMode
@@ -718,8 +730,8 @@ function Restore-WgcfPrimary {
     # Proactive WARP -> wgcf restore: don't flip the route under in-flight
     # gateway traffic. If WARP is still healthy and the lane is busy, keep WARP
     # and try again next tick rather than cutting an open request/stream.
-    if ((Test-WarpConnected) -and (Test-WarpHealthy) -and -not (Test-LaneIdleSupervisor)) {
-      Write-RouteLog 'primary restore deferred: gateway lane is busy (WARP stays up)'
+    if ((Test-WarpConnected) -and (Test-WarpHealthy) -and -not (Test-LaneIdleSupervisorStable)) {
+      Write-RouteLog 'primary restore deferred: gateway lane not proven idle for two samples (WARP stays up)'
       # Push the recovery clock forward so the next attempt waits a full cycle
       # instead of deferring (and logging) every 15s pass. Returns $null (not
       # $false) so the recovery-clock caller can tell a deferral from a

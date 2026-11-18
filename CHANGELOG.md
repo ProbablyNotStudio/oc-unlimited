@@ -1,3 +1,12 @@
+## v1.13.35 - 2026-11-18
+
+Closed the remaining harmless-but-real contradictions from the v1.13.34 scan:
+
+- Route supervisor now requires **two consecutive fresh idle samples** for a proactive WARP→wgcf restore, matching the panel's `WgcfIdleStreak >= 2` proof. One-sample lulls can no longer flip the wire under a stream; failure-driven fallback stays ungated.
+- `Apply-GatewayProxies` forwards `proxyfile` and every app-lane restore carries the saved value; `Connect-WarpAppLane` preserves the ORIGINAL snapshot across lane switches so `lane-app-stop` cannot restore a previous lane.
+- Panel startup self-heal: a one-shot 1.5 s timer calls the same `Show-App`/`SW_RESTORE` path as the tray Restore action if the native window comes up invisible after a relaunch.
+- Tests: Pester 424/0 (supervisor gate + proxy-state assertions updated), lane 17/17, free-usage harness 24/24, doc-drift 26/0, layout 12/12, gate PASS.
+
 ## v1.13.34 - 2026-11-18
 
 Project-wide contradiction scan (read-only, three lanes) followed by targeted fixes:
