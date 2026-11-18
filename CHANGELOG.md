@@ -1,3 +1,26 @@
+## v1.13.33 - 2026-11-18
+
+- **Fixed the WARP auto-reconnect / wgcf conflict.** The CloudflareWARP
+  service's WFP filter blocks the WireGuard UDP peers wgcf needs even while
+  warp-cli says Disconnected, and Always On plus the route supervisor kept
+  putting WARP back. `lane-connect wgcf -SystemImpact` now saves the current
+  WARP mode to `wgcf-accounts\warp-desired.json`, stops the service, writes a
+  `wgcf-accounts\wgcf-lane.json` hold marker, and runs the normal rotation to
+  prove and activate an account. `warp-failover.ps1` honours that marker and
+  leaves WARP stopped while the marker is enabled (same gate pattern as the
+  usque lane). On failure the handoff restores WARP automatically.
+- `lane-connect warp` now owns the reverse transition: clears the marker,
+  starts the service, waits for the daemon, replays the saved mode only when
+  it differs, reconnects and verifies egress. A daemon-not-ready window after
+  service start is waited out instead of burning the connect loop.
+- Verified live: wgcf handoff reached account_377 with a clean model probe,
+  IPv6 egress `2a09:bac5:4fac:2e1e::498:69 warp=on`, WARP service stopped,
+  supervisor logging "wgcf lane active; route supervisor leaving WARP
+  stopped". Then WARP reconnect replayed the saved `Warp` mode from a forced
+  `proxy` mode and verified egress; host left on WARP, Connected.
+- Tests: Pester 418/0 (new 6-case `WARP / wgcf lane handoff` suite), lane
+  17/17, free-usage harness 24/24, doc-drift 26/0, gate PASS.
+
 ## v1.13.32 - 2026-11-18
 
 - Closed the learned-quota gap: the 80% forecast now triggers the **rotation**

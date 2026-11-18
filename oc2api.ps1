@@ -8767,6 +8767,156 @@ function Invoke-AppOnlyWgcfRotation {
   return $false
 }
 
+# ---- WARP <-> wgcf lane handoff ---------------------------------------------
+# The CloudflareWARP service installs a WFP filter that blocks the WireGuard
+# UDP peers wgcf needs, even while warp-cli reports Disconnected. Always On
+# then reconnects the client and the route supervisor restores 'warp'. These
+# two files make the handoff explicit: a marker holds the supervisor off while
+# wgcf owns the wire, and the previous WARP config is replayed on reconnect.
+function Get-WgcfLaneMarkerPath { return (Join-Path $wgcfDir 'wgcf-lane.json') }
+function Get-WarpDesiredPath { return (Join-Path $wgcfDir 'warp-desired.json') }
+
+function Read-WgcfLaneMarker {
+  $p = Get-WgcfLaneMarkerPath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Set-WgcfLaneMarker {
+  param([switch]$Enabled, [hashtable]$WarpConfig)
+  $obj = [ordered]@{
+    enabled = [bool]$Enabled
+    updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    warp = if ($WarpConfig) { $WarpConfig } else { @{} }
+  }
+  $p = Get-WgcfLaneMarkerPath
+  [IO.File]::WriteAllText($p, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Read-WarpDesired {
+  $p = Get-WarpDesiredPath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Save-WarpDesired {
+  # Capture the config we are leaving so Connect WARP can replay it later.
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  $mode = 'warp'
+  $m = [regex]::Match([string]$settings, '(?im)^\(user set\)\s*Mode:\s*([^\r\n]+)')
+  if ($m.Success) { $mode = $m.Groups[1].Value.Trim() }
+  $obj = [ordered]@{
+    mode = $mode
+    savedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  $p = Get-WarpDesiredPath
+  [IO.File]::WriteAllText($p, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  return $obj
+}
+
+function Stop-CloudflareWarpService {
+  $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return $true }
+  try { Stop-Service -Name 'CloudflareWARP' -Force -ErrorAction Stop } catch {
+    Write-Err ("lane handoff: could not stop CloudflareWARP: " + $_.Exception.Message)
+    return $false
+  }
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline) {
+    $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -eq 'Stopped') { return $true }
+    Start-Sleep -Milliseconds 400
+  }
+  Write-Err 'lane handoff: CloudflareWARP did not stop in time'
+  return $false
+}
+
+function Start-CloudflareWarpService {
+  $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -eq 'Running') { return $true }
+  try { Start-Service -Name 'CloudflareWARP' -ErrorAction Stop } catch {
+    Write-Err ("lane handoff: could not start CloudflareWARP: " + $_.Exception.Message)
+    return $false
+  }
+  $deadline = (Get-Date).AddSeconds(25)
+  while ((Get-Date) -lt $deadline) {
+    $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') { return $true }
+    Start-Sleep -Milliseconds 400
+  }
+  return $false
+}
+
+function Connect-WarpSystemLane {
+  # Return the host to WARP and replay the saved config when one exists.
+  $marker = Read-WgcfLaneMarker
+  $desired = if ($marker -and $marker.warp -and $marker.warp.mode) { $marker.warp.mode } else { $null }
+  if (-not $desired) { $desired = (Read-WarpDesired).mode }
+  Set-WgcfLaneMarker -Enabled:$false
+  if (-not (Start-CloudflareWarpService)) { return $false }
+  # The daemon needs a beat after the service starts: warp-cli answers with an
+  # os error until its IPC socket exists. Waiting here avoids a 45s loop of
+  # doomed connect calls.
+  $ready = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $ready) {
+    $st0 = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+    if ("$st0" -match 'Status update:') { break }
+    Start-Sleep -Milliseconds 500
+  }
+  if ($desired) {
+    # Map a reported mode to the CLI argument (e.g. "Warp" -> "warp"). Only
+    # switch when it differs: `mode` itself drops an existing connection.
+    $arg = ([string]$desired).ToLowerInvariant() -replace '\s+.*$', ''
+    if ($arg -eq 'warpproxy') { $arg = 'proxy' }
+    if ($arg -in @('warp', 'proxy', 'doh', 'dot', 'warp+doh', 'warp+dot', 'tunnel_only')) {
+      $current = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+      $cm = [regex]::Match([string]$current, '(?im)^\(user set\)\s*Mode:\s*([^\r\n]+)')
+      if (-not $cm.Success -or ([string]$cm.Groups[1].Value).Trim() -ne ([string]$desired).Trim()) {
+        [void](Invoke-WarpCliBounded -CliArgs @('mode', $arg) -TimeoutSec 10)
+        Write-Info ("lane handoff: replayed WARP mode {0}" -f $arg)
+      }
+    }
+  }
+  $deadline = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $deadline) {
+    [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+    Start-Sleep -Seconds 3
+    $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+    if ("$st" -match 'Status update:\s*Connected') {
+      $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      # A healthy Connected client is the real proof; the trace can still be
+      # riding a residual tunnel for a beat after the handoff.
+      if ("$st" -match 'Network:\s*healthy' -or "$trace" -match 'warp=on') {
+        Write-Ok 'lane handoff: WARP reconnected and egress verified'
+        return $true
+      }
+    }
+  }
+  Write-Err 'lane handoff: WARP did not come back with verified egress'
+  return $false
+}
+
+function Connect-WgcfSystemLane {
+  # Stop the WARP service (WFP filter), hold the supervisor off with the marker,
+  # then use the normal rotation to prove and activate a wgcf account on the
+  # wire. If anything fails, put WARP back exactly as we found it.
+  $warpCfg = Save-WarpDesired
+  if (-not (Stop-CloudflareWarpService)) { return $false }
+  Set-WgcfLaneMarker -Enabled:$true -WarpConfig @{ mode = [string]$warpCfg.mode }
+  $ok = $false
+  try {
+    $model = Resolve-Model 'deepseek-v4.1-flash-free'
+    $ok = Reset-WarpBlockWgcf -Model $model -MaxCycles 10 -Force
+  } finally {
+    if (-not $ok) {
+      Write-Warn 'lane handoff: wgcf failed - restoring WARP'
+      [void](Connect-WarpSystemLane)
+    }
+  }
+  if ($ok) { Write-Ok 'lane handoff: wgcf owns the wire; WARP held stopped by the marker' }
+  return $ok
+}
+
 function Connect-DirectLane {
   # Bring the direct-client egress lane up on demand (panel: Connect WARP / Connect wgcf).
   # The lane is chosen explicitly, never silently: putting a wgcf account on the wire
@@ -9598,6 +9748,14 @@ switch ($cmd) {
     # (WireGuard route, warp-cli mode, CloudflareWARP service).
     $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
     $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
+    if ($lane -eq 'warp') {
+      # Connecting WARP is a system-client action: release the wgcf hold and
+      # replay the saved WARP config if one exists.
+      if (Connect-WarpSystemLane) { exit 0 } else { exit 1 }
+    }
+    if ($sys) {
+      if (Connect-WgcfSystemLane) { exit 0 } else { exit 1 }
+    }
     if (Connect-DirectLane -Lane $lane -SystemImpact:$sys) { exit 0 } else { exit 1 }
   }
   'lane-app-stop' {

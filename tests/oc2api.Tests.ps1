@@ -2620,6 +2620,59 @@ Describe 'panel free-usage reset-aware hold' {
   }
 }
 
+Describe 'WARP / wgcf lane handoff' {
+  $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+  $fo = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+  $htok = $null; $herr = $null
+  $hast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'oc2api.ps1'), [ref]$htok, [ref]$herr)
+  $hdefs = ($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-WgcfLaneMarker', 'Set-WgcfLaneMarker', 'Read-WarpDesired', 'Save-WarpDesired') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($hdefs))
+  function Get-WgcfLaneMarkerPath { return $script:HMarker }
+  function Get-WarpDesiredPath { return $script:HDesired }
+  function Invoke-WarpCliBounded { param([string[]]$CliArgs, [int]$TimeoutSec = 8) return "(user set)`tMode: Warp" }
+
+  BeforeEach {
+    $dir = Join-Path $TestDrive ('handoff-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $script:HMarker = Join-Path $dir 'wgcf-lane.json'
+    $script:HDesired = Join-Path $dir 'warp-desired.json'
+  }
+
+  It 'stores and clears the wgcf hold marker with the WARP config' {
+    (Read-WgcfLaneMarker) | Should Be $null
+    Set-WgcfLaneMarker -Enabled -WarpConfig @{ mode = 'Warp' }
+    $m = Read-WgcfLaneMarker
+    $m.enabled | Should Be $true
+    $m.warp.mode | Should Be 'Warp'
+    Set-WgcfLaneMarker -Enabled:$false
+    (Read-WgcfLaneMarker).enabled | Should Be $false
+  }
+  It 'captures the current WARP mode for replay on reconnect' {
+    $d = Save-WarpDesired
+    $d.mode | Should Be 'Warp'
+    (Read-WarpDesired).mode | Should Be 'Warp'
+  }
+  It 'stops the WARP service before wgcf and holds the supervisor off' {
+    $oc | Should Match 'Stop-CloudflareWarpService'
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$true'
+    $fo | Should Match 'function Test-WgcfLaneActive'
+    $fo | Should Match 'wgcf lane active; route supervisor leaving WARP stopped'
+    $fo | Should Match 'if \(Test-WgcfLaneActive\) \{'
+  }
+  It 'replays the saved WARP config on connect and clears the hold' {
+    $oc | Should Match 'Connect-WarpSystemLane'
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$false'
+    $oc | Should Match 'replayed WARP mode'
+    $oc | Should Match '\$desired = \(Read-WarpDesired\)\.mode'
+  }
+  It 'restores WARP when the wgcf handoff fails' {
+    $oc | Should Match 'if \(-not \$ok\) \{'
+    $oc | Should Match 'lane handoff: wgcf failed - restoring WARP'
+  }
+}
+
 Describe 'panel learned quota' {
   # The upstream never publishes the daily message cap. A wall carries
   # retryAfterMs; correlating it with the message ledger yields an observed

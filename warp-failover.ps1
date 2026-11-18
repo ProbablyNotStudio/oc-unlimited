@@ -32,6 +32,7 @@ $script:WgcfRestoreFails = 0
 $script:UsqueLogAt = $null
 $script:UsqueWasActive = $false
 $script:UsqueAutoAt = $null
+$script:WgcfLaneLogAt = $null
 $script:RouterWatchAt = $null
 $UsqueStatePath = Join-Path $Root 'usque-pool.json'
 
@@ -92,6 +93,18 @@ function Test-RotationBusy {
     if ($got) { try { [void]$m.ReleaseMutex() } catch {}; return $false }
     return $true
   } catch { return $false } finally { if ($m) { try { $m.Dispose() } catch {} } }
+}
+
+# An explicit wgcf lane handoff stops CloudflareWARP (its WFP filter blocks
+# WireGuard UDP peers). While the marker says enabled, reconnecting WARP here
+# would kill the lane, so hold off exactly like the usque lane does.
+function Test-WgcfLaneActive {
+  $p = Join-Path $Root 'wgcf-accounts\wgcf-lane.json'
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json
+    return [bool]$j.enabled
+  } catch { return $false }
 }
 
 # The usque lane needs CloudflareWARP stopped (its WFP filter blocks MASQUE
@@ -823,6 +836,18 @@ try {
       continue
     }
     $script:RotationLogAt = $null
+
+    # Explicit wgcf handoff: CloudflareWARP was deliberately stopped so its WFP
+    # filter cannot block the WireGuard peers. Do not reconnect behind it.
+    if (Test-WgcfLaneActive) {
+      if (-not $script:WgcfLaneLogAt -or ((Get-Date) - $script:WgcfLaneLogAt).TotalSeconds -ge 300) {
+        Write-RouteLog 'wgcf lane active; route supervisor leaving WARP stopped'
+        $script:WgcfLaneLogAt = Get-Date
+      }
+      Start-Sleep -Seconds $PollSeconds
+      continue
+    }
+    $script:WgcfLaneLogAt = $null
 
     # usque MASQUE lane: it only works with CloudflareWARP stopped, so reconnect
     # here would restore the WFP filter and kill every exit. Hold until it ends.
