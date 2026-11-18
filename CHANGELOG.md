@@ -1,3 +1,20 @@
+## v1.13.45 - 2026-11-19
+
+Tier 2 of the council deep dive.
+
+- `Apply-GatewayProxies` now reloads `config.json` into the live gateway after
+  restoring a failed adoption snapshot — config and running proxy list converge
+  instead of drifting until someone restarts.
+- `queue-proxy.mjs` adds a bounded upstream timeout (default 300s,
+  `OC_QUEUE_UPSTREAM_TIMEOUT_MS`). A hung upstream no longer holds a concurrency
+  slot forever (previously four hung fetches wedged every `/v1` request); the
+  timer is cleared on all paths.
+- Panel info line now shows `last completion: Nm ago` with a `[STALE]` flag past
+  an hour, using a self-contained `Get-LastCompletionAge` helper reading the same
+  message ledger as `state --json`. Verified on the live ledger (2m ago).
+- Tests written first (RED observed): 452/0 Pester, lane 17/17, free-usage 24/24,
+  doc-drift 26/0, layout 12/12, node --check, safe-patch PASS.
+
 ## v1.13.44 - 2026-11-19
 
 Tier 1 of the council deep dive — cheap, high-value failure-path fixes.

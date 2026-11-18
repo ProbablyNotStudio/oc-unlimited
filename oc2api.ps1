@@ -7766,7 +7766,11 @@ function Apply-GatewayProxies {
     Write-Warn 'gateway reload did not report the new proxy list in time - restarting'
   }
   if (Restart-GatewayForProxies -Wanted @($ProxyLines).Count) { return $snap }
+  # The running gateway may still hold the new proxy list even though adoption
+  # failed. Restoring config.json alone leaves config and runtime disagreeing;
+  # push the restored list into the live gateway so they converge again.
   [void](Restore-GatewayProxies -ConfigPath $ConfigPath -Snapshot $snap)
+  [void](Invoke-GatewayConfigReload -ConfigPath $ConfigPath)
   return $null
 }
 

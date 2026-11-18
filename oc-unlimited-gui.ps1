@@ -3587,6 +3587,23 @@ function Read-MessageLedger {
   return $rows
 }
 
+function Get-LastCompletionAge {
+  param([string]$Path = $script:MessageLedgerFile, [int64]$Now = 0)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $best = [int64]0
+  foreach ($ln in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+    try {
+      $o = $ln | ConvertFrom-Json
+      if (-not $o -or -not $o.minute -or [int]$o.success -le 0) { continue }
+      $u = [DateTimeOffset]::Parse([string]$o.minute).ToUniversalTime().ToUnixTimeSeconds()
+      if ($u -gt $best) { $best = $u }
+    } catch {}
+  }
+  if ($best -le 0) { return $null }
+  return [int]($Now - $best)
+}
+
 function Get-MessagesToday {
   param([hashtable]$Rows, [int64]$Now = 0)
   if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
@@ -5302,6 +5319,12 @@ function Refresh-StatusCore {
     $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity)
     if ($fc -and $fc.learned) {
       $msgLine += ('  learned budget: {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
+    }
+  } catch {}
+  try {
+    $compAge = Get-LastCompletionAge
+    if ($null -ne $compAge) {
+      $msgLine += ('  last completion: {0}m ago{1}' -f [int]($compAge / 60), $(if ($compAge -gt 3600) { ' [STALE]' } else { '' }))
     }
   } catch {}
   $lblInfo.Text = ("{0}`r`n{1}`r`n{2}`r`nModels exposed: {3}   Anonymous: {4}   API: http://127.0.0.1:8080/v1" -f $warpLine, $laneLine, $msgLine, $h.models.exposed, $h.keys.anonymous)

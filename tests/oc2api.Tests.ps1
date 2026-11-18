@@ -4990,4 +4990,34 @@ Describe 'Tier 1 hardening' {
   }
 }
 
+Describe 'Tier 2 hardening' {
+  It 'Apply-GatewayProxies reloads config after restoring the snapshot' {
+    $fn = (Get-Command Apply-GatewayProxies).ScriptBlock.ToString()
+    $restoreAt = $fn.IndexOf('Restore-GatewayProxies')
+    $reloadAfter = $fn.IndexOf('Invoke-GatewayConfigReload', $restoreAt)
+    $restoreAt | Should BeGreaterThan -1
+    $reloadAfter | Should BeGreaterThan $restoreAt
+  }
+  It 'queue proxy has a bounded upstream timeout' {
+    $q = Get-Content -LiteralPath (Join-Path $script:repoRoot 'queue-proxy.mjs') -Raw
+    $q | Should Match 'UPSTREAM_TIMEOUT_MS'
+    $q | Should Match 'AbortSignal\.timeout|setTimeout\([^\n]*abort'
+  }
+  It 'panel surfaces the last completion stamp with a stale flag' {
+    $g = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $g | Should Match 'last completion'
+    $g | Should Match 'STALE'
+    $g | Should Match 'Get-LastCompletionAge'
+  }
+  It 'completion stamp reports the newest success minute age' {
+    $f = Join-Path $TestDrive 'comp-ledger.jsonl'
+    $stamp = [DateTimeOffset]::UtcNow.AddMinutes(-5).ToString('o')
+    $line = '{"minute":"' + $stamp + '","total":4,"success":2,"errors":2}'
+    [IO.File]::WriteAllText($f, $line + "`n")
+    $s = Get-LastCompletionStamp -Path $f
+    $s.ageSec | Should BeGreaterThan 0
+    $s.ageSec | Should BeLessThan 600
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

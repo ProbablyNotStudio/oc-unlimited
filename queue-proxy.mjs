@@ -7,6 +7,7 @@ const UPSTREAM = (process.env.OC_QUEUE_UPSTREAM || 'http://127.0.0.1:8080').repl
 const CONCURRENCY = clampInt(process.env.OC_QUEUE_CONCURRENCY, 4, 1, 64)
 const MAX_DEPTH = clampInt(process.env.OC_QUEUE_MAX_DEPTH, 32, 1, 4096)
 const MAX_BODY = clampInt(process.env.OC_QUEUE_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024, 256 * 1024 * 1024)
+const UPSTREAM_TIMEOUT_MS = clampInt(process.env.OC_QUEUE_UPSTREAM_TIMEOUT_MS, 300000, 5000, 3600000)
 
 const LOG_FILE = process.env.OC_QUEUE_LOG || path.join(process.cwd(), 'oc-queue.log')
 try { if (fs.statSync(LOG_FILE).size > 2 * 1024 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1') } catch {}
@@ -98,6 +99,10 @@ function forwardHeaders(headers, body) {
 async function proxy(req, res, body) {
   const controller = new AbortController()
   res.on('close', () => { if (!res.writableFinished) controller.abort() })
+  // A stalled upstream must not hold a concurrency slot forever. Without this
+  // timer, four hung fetches wedge every /v1 request at CONCURRENCY=4.
+  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
+  timeout.unref?.()
   try {
     const upstream = await fetch(UPSTREAM + req.url, {
       method: req.method,
@@ -138,6 +143,8 @@ async function proxy(req, res, body) {
     if (err && err.name === 'AbortError') { try { res.end() } catch {} return }
     logLine('upstream error: ' + (err && err.message ? err.message : err))
     sendJson(res, 502, { error: { message: 'queue upstream error: ' + (err && err.message ? err.message : err), type: 'proxy_error' } })
+  } finally {
+    clearTimeout(timeout)
   }
 }
 
