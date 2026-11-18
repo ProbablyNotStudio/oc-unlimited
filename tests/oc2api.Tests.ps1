@@ -4858,4 +4858,48 @@ Describe 'Resolve-RouterPidFile' {
   }
 }
 
+Describe 'state informational rows' {
+  It 'marks panel-owned rows informational when the panel is absent' {
+    $s = Get-StateSnapshot -Signals @{}
+    $rows = @($s.machines | Where-Object { $_.informational })
+    $rows.Count | Should BeGreaterThan 0
+    (@($rows | Where-Object { $_.state -ne 'unknown' })).Count | Should Be 0
+  }
+  It 'leaves engine-owned rows authoritative' {
+    $s = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    $s.machines[0].state | Should Be 'ready'
+    $s.machines[0].informational | Should Be $false
+  }
+  It 'exposes an informational count on the snapshot' {
+    $s = Get-StateSnapshot -Signals @{}
+    $s.informational | Should BeGreaterThan 0
+  }
+}
+
+Describe 'state transition history' {
+  BeforeEach {
+    $script:StateHistoryPath = Join-Path $TestDrive 'state-transitions.jsonl'
+  }
+  It 'records a transition only when a machine state actually changes' {
+    $a = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $a
+    Save-StateTransitions -Snapshot $a
+    $b = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $false; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $b
+    $h = @(Get-StateTransitions -Limit 50)
+    $gw = @($h | Where-Object { $_.name -eq 'gateway' })
+    $gw.Count | Should Be 2
+    $gw[0].to | Should Be 'ready'
+    $gw[1].from | Should Be 'ready'
+    $gw[1].to | Should Be 'draining'
+  }
+  It 'trims the log to the requested line budget' {
+    $line = '{"ts":1,"name":"gateway","from":"a","to":"b"}'
+    1..12 | ForEach-Object { Add-Content -LiteralPath $script:StateHistoryPath -Value $line }
+    $a = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $a -MaxLines 5
+    @(Get-Content -LiteralPath $script:StateHistoryPath).Count | Should BeLessThan 6
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

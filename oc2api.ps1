@@ -6482,12 +6482,13 @@ function New-MachineState {
     default              { $false }
   }
   [pscustomobject]@{
-    name    = $Name
-    scope   = $scope
-    state   = $State
-    healthy = [bool]$healthy
-    detail  = $Detail
-    next    = $Next
+    name          = $Name
+    scope         = $scope
+    state         = $State
+    healthy       = [bool]$healthy
+    informational = $false
+    detail        = $Detail
+    next          = $Next
   }
 }
 
@@ -6596,6 +6597,7 @@ function Get-StateSnapshot {
   } else {
     $schedRow = New-MachineState 'scheduler' 'unknown' 'panel not publishing (scheduler only runs in the panel)' ''
     $schedRow.healthy = $true
+    $schedRow.informational = $true
     [void]$machines.Add($schedRow)
   }
 
@@ -6615,6 +6617,7 @@ function Get-StateSnapshot {
     if ($panelMissing) {
       $row.state = 'unknown'
       $row.healthy = $true
+      $row.informational = $true
       $row.detail = 'panel not running - state not published'
       $row.next = ''
     }
@@ -6622,11 +6625,13 @@ function Get-StateSnapshot {
   }
 
   $unhealthy = @($machines | Where-Object { -not $_.healthy }).Count
+  $informational = @($machines | Where-Object { $_.informational }).Count
   [pscustomobject]@{
-    generated = (Get-Date).ToString('o')
-    healthy   = [int]($machines.Count - $unhealthy)
-    unhealthy = [int]$unhealthy
-    machines  = @($machines)
+    generated     = (Get-Date).ToString('o')
+    healthy       = [int]($machines.Count - $unhealthy)
+    unhealthy     = [int]$unhealthy
+    informational = [int]$informational
+    machines      = @($machines)
   }
 }
 
@@ -6681,6 +6686,61 @@ function Get-StateSignals {
   return $s
 }
 
+# Append-only transition history. The snapshot itself is a per-tick photograph;
+# without this, an overnight failure cannot be reconstructed after the fact.
+# Only `state` writes it, so Get-StateSnapshot stays pure and its tests stay
+# deterministic. The mutex makes concurrent `state` calls safe.
+if (-not $script:StateHistoryPath) { $script:StateHistoryPath = Join-Path $wgcfDir 'state-transitions.jsonl' }
+
+function Get-StateTransitions {
+  param([int]$Limit = 50, [string]$Path = $script:StateHistoryPath)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+  $rows = @()
+  foreach ($ln in @(Get-Content -LiteralPath $Path -Tail $Limit -ErrorAction SilentlyContinue)) {
+    try { $o = $ln | ConvertFrom-Json; if ($o -and $o.name) { $rows += $o } } catch {}
+  }
+  return $rows
+}
+
+function Save-StateTransitions {
+  param($Snapshot, [int]$MaxLines = 5000, [string]$Path = $script:StateHistoryPath)
+  if (-not $Path -or -not $Snapshot) { return }
+  $mtx = $null; $held = $false
+  try {
+    $mtx = New-Object System.Threading.Mutex($false, 'Local\OCUnlimitedStateHistory')
+    $held = $mtx.WaitOne(2000)
+  } catch {}
+  try {
+    if (-not $held) { return }
+    $prev = @{}
+    foreach ($e in @(Get-StateTransitions -Limit $MaxLines -Path $Path)) { $prev[[string]$e.name] = [string]$e.to }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($m in @($Snapshot.machines)) {
+      $name = [string]$m.name
+      $to = [string]$m.state
+      if ($prev.ContainsKey($name) -and $prev[$name] -eq $to) { continue }
+      $from = if ($prev.ContainsKey($name)) { $prev[$name] } else { '' }
+      $entry = [pscustomobject]@{
+        ts            = (Get-Date).ToString('o')
+        name          = $name
+        from          = $from
+        to            = $to
+        healthy       = [bool]$m.healthy
+        informational = [bool]$m.informational
+      }
+      [void]$lines.Add(($entry | ConvertTo-Json -Compress))
+    }
+    if ($lines.Count -gt 0) { Add-Content -LiteralPath $Path -Value $lines -Encoding UTF8 }
+    $all = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    if ($all.Count -gt $MaxLines) {
+      [IO.File]::WriteAllLines($Path, ($all | Select-Object -Last $MaxLines), (New-Object Text.UTF8Encoding($false)))
+    }
+  } finally {
+    if ($held) { try { $mtx.ReleaseMutex() } catch {} }
+    if ($mtx) { try { $mtx.Dispose() } catch {} }
+  }
+}
+
 # `state` command: human summary by default, `state --json` for agents and
 # scripts. JSON is a single object with one row per machine, so an agent can poll
 # one command instead of grepping two 200k-line scripts.
@@ -6688,6 +6748,9 @@ function Show-State {
   param([switch]$Json)
   $signals = Get-StateSignals
   $snap = Get-StateSnapshot -Signals $signals
+  Save-StateTransitions -Snapshot $snap
+  $history = @(Get-StateTransitions -Limit 50)
+  $snap | Add-Member -NotePropertyName history -NotePropertyValue $history -Force
   if ($Json) {
     $active = ''
     if ($signals.WgcfState -and $signals.WgcfState.PSObject.Properties['active']) { $active = [string]$signals.WgcfState.active }
@@ -6710,6 +6773,20 @@ function Show-State {
     $color = if ($m.healthy) { 'DarkGray' } else { 'Yellow' }
     Write-Host ("  [{0}] {1,-16} {2,-16} {3}" -f $flag, $m.name, $m.state, $m.detail) -ForegroundColor $color
     if (-not $m.healthy -and $m.next) { Write-Host ("       next: {0}" -f $m.next) -ForegroundColor DarkGray }
+  }
+  $recent = @()
+  foreach ($h in $history) {
+    try { if ([DateTimeOffset]::Parse([string]$h.ts) -gt [DateTimeOffset]::Now.AddHours(-24)) { $recent += $h } } catch {}
+  }
+  if ($recent.Count -gt 0) {
+    Write-Host '  recent transitions:'
+    foreach ($h in (@($recent | Select-Object -Last 5))) {
+      $from = if ($h.from) { [string]$h.from } else { 'first-seen' }
+      Write-Host ("    {0} {1}: {2} -> {3}" -f ([string]$h.ts).Substring(11, 8), $h.name, $from, $h.to) -ForegroundColor DarkGray
+    }
+  }
+  if ($snap.informational -gt 0) {
+    Write-Host ("  ({0} row(s) informational - panel not publishing)" -f $snap.informational) -ForegroundColor DarkGray
   }
   if ($snap.unhealthy -gt 0) { Write-Warn ("{0} machine(s) need attention" -f $snap.unhealthy) }
   else { Write-Ok 'all machines healthy' }

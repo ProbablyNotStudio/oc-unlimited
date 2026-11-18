@@ -1,3 +1,22 @@
+## v1.13.40 - 2026-11-18
+
+Completed the two observability layers left open by the outside-the-box scan.
+
+- `state --json` now marks panel-owned rows that are force-healthy because the
+  panel is closed with `informational: true`, and exposes an `informational`
+  count on the snapshot. The human `state` view prints that count instead of
+  implying every row was verified. Engine rows stay authoritative.
+- Added append-only transition history: every actual machine state change is
+  written to `wgcf-accounts\state-transitions.jsonl` (mutex-guarded, capped at
+  5000 lines, first sighting recorded with `from: ''`). `state --json` exposes
+  the last 50 as `history`; the human view prints the last 5 changes in 24 h.
+  `Get-StateSnapshot` stays pure — only `state` writes history, so tests and
+  other callers have no side effects.
+- Tests written first (all five failed for the missing behavior): 438/0 Pester,
+  lane 17/17, free-usage 24/24, doc-drift 26/0, layout 12/12. Live check:
+  `state --json` returned healthy=11 / unhealthy=1 / informational=0 / history=12,
+  and the human view showed the recorded transitions. Gate PASS, gateway untouched.
+
 ## v1.13.39 - 2026-11-18
 
 Outside-the-box scan follow-up: honesty + breaker fixes.
