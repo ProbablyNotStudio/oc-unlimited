@@ -779,8 +779,7 @@ run is ignored whenever the lock is actually free.
 - There is no second gateway, standby install, or failover daemon. If the panel
   or `oc2api.ps1` is broken, use the Lite app (`OpenCode Unlimited Lite.cmd`):
   it drives its own pinned engine copy against the same gateway, config, and
-  account pool. Remove a leftover standby by deleting the `standby\` folder and
-  the `OpenCode Unlimited HA` scheduled task.
+  account pool.
 - WARP's pool is shared. If a region's exits are saturated, the gateway keeps
   churning fresh exits; retrying a model usually lands on a clean `/64` (that is
   exactly what happened with `big-pickle` here — first call `429`, second `PONG`).

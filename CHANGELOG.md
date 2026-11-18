@@ -1,3 +1,15 @@
+## v1.13.46 - 2026-11-19
+
+Documentation cleanup from the council's user-value lens: removed the "Cold
+standby + HA supervisor" section from `MEMORY.md` and the stale "remove a
+leftover standby" clause from `README.md`. Verified none of `standby.ps1`,
+`gateway-ha.ps1`, the `standby\` folder, the `OpenCode Unlimited HA` task, or the
+`lblStandby` panel label exist — the docs promised failover that was never
+shipped. `MEMORY.md` now carries a tombstone so a future reader knows it was
+deliberately removed. Left AGENTS.md:14 unchanged: the council claimed
+`queue on/off` can't move the client off 8083, but `Set-QueueBaseUrl:6279` matches
+`80(80|82|83)`, so the claim was wrong.
+
 ## v1.13.45 - 2026-11-19
 
 Tier 2 of the council deep dive.
