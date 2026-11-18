@@ -1,34 +1,16 @@
-## v1.13.42 - 2026-11-18
+## v1.13.43 - 2026-11-18
 
-Fourth egress lane: a single verified static proxy, app-only, as a peer to
-WARP/wgcf/usque.
+Reverted the v1.13.42 static proxy lane. Live research showed free public
+proxies burn their wall bucket after roughly one completion (one proxy: OK then
+5 consecutive timeouts; another: walled on reconnect), so the lane was not a
+usable egress and would be a trap if left enabled. The `proxy-connect` /
+`proxy-disconnect` / `proxy-lane` commands, Geonode helpers, proxy state file,
+rotation-scope `proxy` branch, and their tests are removed. The pre-existing
+`Test-Proxies` / `Get-ProxyFallback` helpers (unrelated, from #19) are kept.
 
-- New `proxy-connect <http|https|socks5>://host:port`: verifies the proxy
-  against a **real opencode.ai completion** in an isolated child (throwaway DB,
-  proxy env only on that child) BEFORE touching config; on success hot-reloads
-  it into `config.json.proxies` via `/api/config/reload` (no system proxy, no
-  WARP service change), snapshots the prior list, and confirms a gateway
-  completion — any failure restores the snapshot. `proxy-disconnect` restores
-  the prior list and turns the lane off. `proxy-lane` prints state.
-- `Get-RotationScope` returns `proxy` while the lane is active; `wgcf-next` /
-  `wgcf-fresh` / `warp-reset` / `wgcf-resume` all skip with a distinct log line
-  (a single static proxy cannot be improved by rotation).
-- New helpers: `ConvertFrom-GeonodeProxies`, `Invoke-GeonodeProxyFetch`,
-  `Confirm-ProxyAnswer`, `Test-GeonodeProxyAnswer`, `Read/Save-ProxyLane`,
-  `Test-ProxyLaneOwnsEgress`. Source is Geonode's public proxy-list API
-  (proxifly SOCKS5 was dead here).
-- Finding from the live trial: Geonode returns 4664 proxies; ~10% of top HTTP
-  proxies are reachable, and one answered a real completion — but its free
-  bucket walls after ~1 completion (same per-egress wall as everywhere). The
-  lane is therefore **off by default** and the config was left on `["direct"]`
-  (WARP), reverified with a PONG. It is useful with a stable/private proxy, not
-  as a free-proxy rotation engine.
-- Revert path verified end-to-end: `proxy-disconnect` restored `direct`, scope
-  `none`, gateway PONG; a re-connect to the now-walled proxy correctly refused
-  and left config untouched.
-- Tests written first (RED observed): 449/0 Pester, lane 17/17, free-usage
-  24/24, doc-drift 26/0, layout 12/12, gateway health 200, system proxy unset,
-  5/5 completions stable while connected.
+Final egress lanes: **WARP, wgcf, usque** only. Gateway left on `["direct"]`
+(WARP), lane state clean, verified with a PONG. Revert applied as a new commit
+with no history rewrite, so v1.13.42 remains pullable via its tag.
 
 ## v1.13.41 - 2026-11-18
 

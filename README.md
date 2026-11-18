@@ -153,9 +153,6 @@ output and exit codes, call the script directly:
 | `oc2api.cmd doctor --json` | Same checks as JSON |
 | `oc2api.cmd doctor --fix` | Repair only pid/key/models drift + temp leftovers |
 | `oc2api.cmd state [--json]` | Per-machine state snapshot; `--json` adds `informational`, `history`, `completion` |
-| `oc2api.cmd proxy-lane` | Show the fourth (static proxy) lane state |
-| `oc2api.cmd proxy-connect <url>` | Verify a proxy against opencode.ai, then adopt it app-only (rotations skip) |
-| `oc2api.cmd proxy-disconnect` | Restore prior gateway proxies; lane off |
 | `oc2api.cmd backups [dry\|N]` | Prune safe-patch backups to the newest N (default 50); `dry` only reports |
 | `oc2api.cmd warp-diag` | WARP pool + distinct `/64` exits |
 | `oc2api.cmd warp-reset [model]` | new WARP registration identity; clears the free-usage wall (failed resets capped 4/h, 12/h ceiling; daemon-down attempts record nothing and never consume the cap) |

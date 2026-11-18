@@ -14,8 +14,6 @@
 /gui-state.json
 /warp-failover-state.json
 /warp-failover-proxy-rotations.json
-/proxies-snapshot.json
-/proxies-candidates.txt
 /usque-pool.json
 /usque-auto.json
 /usque-block-changes.jsonl
