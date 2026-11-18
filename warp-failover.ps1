@@ -812,6 +812,49 @@ try {
   exit 7
 }
 
+# WARP Proxy posture cannot fail over to wgcf (WireGuard UDP is dead here), so
+# key rotation is its only repair lever. Without a breaker a box with no egress
+# rotates keys every few ticks forever. Cap it at MaxPerWindow per hour, durable
+# across supervisor restarts, and clear it the moment the lane comes back.
+$script:ProxyRotationPath = Join-Path $Root 'warp-failover-proxy-rotations.json'
+$script:ProxyRotationWindowSec = 3600
+$script:ProxyRotationMax = 3
+
+function Get-ProxyFixupBreaker {
+  param(
+    [int[]]$AttemptTimes = @(),
+    [int]$Now = 0,
+    [int]$WindowSec = 3600,
+    [int]$MaxPerWindow = 3
+  )
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $recent = @($AttemptTimes | Where-Object { ($_ + $WindowSec) -gt $Now })
+  return ($recent.Count -ge $MaxPerWindow)
+}
+
+function Get-ProxyRotationTimes {
+  try {
+    if (Test-Path -LiteralPath $script:ProxyRotationPath) {
+      $j = Get-Content -LiteralPath $script:ProxyRotationPath -Raw -ErrorAction Stop | ConvertFrom-Json
+      return @(@($j.times) | ForEach-Object { [int]$_ })
+    }
+  } catch {}
+  return @()
+}
+
+function Add-ProxyRotationTime {
+  $cut = [DateTimeOffset]::Now.ToUnixTimeSeconds() - $script:ProxyRotationWindowSec
+  $keep = @(Get-ProxyRotationTimes | Where-Object { $_ -gt $cut })
+  $keep += [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  try {
+    [IO.File]::WriteAllText($script:ProxyRotationPath, (@{ times = $keep } | ConvertTo-Json -Compress))
+  } catch {}
+}
+
+function Clear-ProxyRotationTimes {
+  Remove-Item -LiteralPath $script:ProxyRotationPath -Force -ErrorAction SilentlyContinue
+}
+
 try {
   $state = Read-RouteState
   $failures = [int]$state.failures
@@ -921,6 +964,7 @@ try {
           Write-RouteLog 'WARP proxy lane recovered'
           $script:ProxyFixups = 0
         }
+        Clear-ProxyRotationTimes
         Save-RouteState 'warp-proxy' 0 0
       } else {
         $script:ProxyFixups = ([int]$script:ProxyFixups) + 1
@@ -935,11 +979,19 @@ try {
           default {
             # Escalate once per streak: re-roll the tunnel key-pair (fresh /64)
             # while keeping the registration - registration churn is
-            # warp-reset's job and stays capped there.
-            [void](Invoke-WarpCli @('tunnel', 'rotate-keys'))
-            Start-Sleep -Seconds 2
-            [void](Invoke-WarpCli @('connect'))
-            $script:ProxyFixups = 0
+            # warp-reset's job and stays capped there. The hourly breaker stops
+            # a box with no egress from rotating keys all night.
+            $recentRotations = @(Get-ProxyRotationTimes)
+            if (Get-ProxyFixupBreaker -AttemptTimes $recentRotations -WindowSec $script:ProxyRotationWindowSec -MaxPerWindow $script:ProxyRotationMax) {
+              Write-RouteLog 'WARP proxy breaker: 3 key rotations in the last hour; pausing churn until the window clears'
+              Save-RouteState 'warp-proxy-degraded' $script:ProxyFixups 0
+            } else {
+              [void](Invoke-WarpCli @('tunnel', 'rotate-keys'))
+              Add-ProxyRotationTime
+              Start-Sleep -Seconds 2
+              [void](Invoke-WarpCli @('connect'))
+              $script:ProxyFixups = 0
+            }
           }
         }
         if ((Wait-WarpState $true 30) -and (Test-WarpProxyLane)) {

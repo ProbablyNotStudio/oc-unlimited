@@ -7,6 +7,8 @@
 # The desired-state signal is the pid file: `router on`/`router start` writes
 # it, `router off`/`router stop` removes it, a crash leaves it behind. A crash
 # is therefore exactly "pid file present + /_router not answering".
+# Two launchers exist (oc2api.ps1 and tools\model-router.ps1) and they use
+# different paths, so Resolve-RouterPidFile accepts either as the signal.
 [CmdletBinding()]
 param(
   # Repo root; defaults to the parent of tools\ so the script works from any
@@ -20,7 +22,16 @@ if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 
 $RouterUrl = 'http://127.0.0.1:8083/_router'
 $PidFile = Join-Path $Root 'oc-router.pid'
+$CanonicalPidFile = Join-Path $env:LOCALAPPDATA 'oc-unlimited\router\router.pid'
 $StatePath = Join-Path $Root 'oc-router-watchdog.json'
+
+function Resolve-RouterPidFile {
+  # Prefer whichever path currently carries a live desire. Both launchers now
+  # write both, but older installs may only have one.
+  $paths = @($PidFile, $CanonicalPidFile)
+  foreach ($p in $paths) { if (Test-Path -LiteralPath $p) { return $p } }
+  return $PidFile
+}
 $RouterLog = Join-Path $Root 'oc-router.log'
 $Oc2api = Join-Path $Root 'oc2api.ps1'
 $MaxRevivesPerHour = 3
@@ -56,6 +67,7 @@ function Save-CapState([int64[]]$Revives) {
 }
 
 try {
+  $PidFile = Resolve-RouterPidFile
   if (-not (Test-Path -LiteralPath $PidFile)) { exit 0 }
   if (Test-RouterAlive) { exit 0 }
 

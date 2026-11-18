@@ -1719,9 +1719,10 @@ function Read-LaneState {
 # panel (CLI-only run).
 function Get-RoutedQuietSeconds {
   $last = [int64]0
+  $hasLog = Test-Path -LiteralPath $logFile
   try {
-    if (Test-Path -LiteralPath $logFile) {
-      foreach ($ln in (Get-Content -LiteralPath $logFile -Tail 400 -ErrorAction SilentlyContinue)) {
+    if ($hasLog) {
+      foreach ($ln in (Get-Content -LiteralPath $logFile -Tail 5000 -ErrorAction SilentlyContinue)) {
         if ($ln -notmatch '"event":"request_routed"') { continue }
         if ($ln -notmatch '"time":"([^"]+)"') { continue }
         $t = [int64]0
@@ -1730,7 +1731,16 @@ function Get-RoutedQuietSeconds {
       }
     }
   } catch {}
-  if ($last -le 0) { return [int64]86400 }
+  if ($last -le 0) {
+    # A present, non-empty log with no routed line in its tail is NOT evidence
+    # of quiet - the lines may simply have scrolled past. Report busy so a
+    # rotation cannot proceed into a live lane. Only a missing/empty log means
+    # "no traffic has ever been routed", which is safe to treat as idle.
+    $bytes = 0
+    if ($hasLog) { try { $bytes = (Get-Item -LiteralPath $logFile -ErrorAction SilentlyContinue).Length } catch {} }
+    if ($bytes -gt 0) { return [int64]0 }
+    return [int64]86400
+  }
   return ([int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() - $last))
 }
 
@@ -5987,6 +5997,27 @@ $routerUrl     = 'http://127.0.0.1:8083'
 # cannot both think they own (or fail to own) the same 8083 instance.
 $routerStateDir = Join-Path $env:LOCALAPPDATA 'oc-unlimited\router'
 $routerPidFile = Join-Path $routerStateDir 'router.pid'
+# tools\router-watch.ps1 gates on the legacy root path. Publish to both so a
+# router started from here is still visible to the watchdog (and a missing
+# legacy file can never silently disable revive).
+$routerLegacyPidFile = Join-Path $root 'oc-router.pid'
+
+function Set-RouterPid([int]$Id) {
+  foreach ($p in @($routerPidFile, $routerLegacyPidFile)) {
+    if (-not $p) { continue }
+    try {
+      $dir = Split-Path -Parent $p
+      if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      [IO.File]::WriteAllText($p, ([string]$Id + "`n"))
+    } catch {}
+  }
+}
+
+function Remove-RouterPidFiles {
+  foreach ($p in @($routerPidFile, $routerLegacyPidFile)) {
+    if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+  }
+}
 $routerScript  = Join-Path $root 'tools\model-router.mjs'
 $scheduleName = 'OpenCode Unlimited Self-Test'
 
@@ -6290,7 +6321,7 @@ function Start-ModelRouter {
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
   } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }
-  $proc.Id | Set-Content $routerPidFile -Encoding ASCII
+  Set-RouterPid $proc.Id
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt 10) {
     $s = Get-RouterStats
@@ -6305,12 +6336,12 @@ function Stop-ModelRouter {
   $q = Get-RouterPid
   if ($q) {
     Stop-Process -Id $q -Force -ErrorAction SilentlyContinue
-    Remove-Item $routerPidFile -Force -ErrorAction SilentlyContinue
+    Remove-RouterPidFiles
     Write-Ok ("model router stopped (PID {0})" -f $q)
     return $true
   }
   $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'model-router\.mjs' })
-  if (Test-Path $routerPidFile) { Remove-Item $routerPidFile -Force -ErrorAction SilentlyContinue }
+  Remove-RouterPidFiles
   if ($procs.Count -eq 0) { Write-Info 'model router is not running'; return $true }
   foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
   Write-Ok ("model router stopped ({0} process(es))" -f $procs.Count)

@@ -1,3 +1,28 @@
+## v1.13.39 - 2026-11-18
+
+Outside-the-box scan follow-up: honesty + breaker fixes.
+
+- Fixed the v1.13.37 regression where `oc2api.ps1` stopped refreshing root
+  `oc-router.pid`, the only file `tools\router-watch.ps1` gates on. Router PIDs
+  are now published to both paths (`Set-RouterPid`) and removed from both, and
+  the watchdog accepts either path (`Resolve-RouterPidFile`). Deleting the
+  legacy file can no longer silently disable revive.
+- `Get-RoutedQuietSeconds` no longer claims 86400s of quiet when a routed
+  request has scrolled past its tail window; it scans 5000 lines and, for a
+  present non-empty log with no routed line, reports busy (0) so rotation
+  cannot proceed into a live lane.
+- Added a durable hourly breaker to the WARP Proxy posture: after 3 tunnel
+  key rotations in an hour the supervisor stops churning and marks the lane
+  `warp-proxy-degraded`; the counter clears as soon as the lane recovers. This
+  closes the most dangerous unattended case — no egress, Proxy posture, no
+  wgcf fallback, key rotation all night.
+- README clean-inventory section corrected from 5/4 to the live 1:1 policy.
+- Tests added first (RED observed for all five behaviors): 433/0 Pester,
+  lane 17/17, free-usage 24/24, doc-drift 26/0, layout 12/12. Proxy breaker
+  exercised end-to-end against a durable temp state file (trip at 3, clear on
+  recovery). Live watchdog run exits 0, router answers 13 models, gateway
+  health 200, safe-patch gate PASS.
+
 ## v1.13.38 - 2026-11-18
 
 - Startup show guard no longer logs a line on every healthy tick; it logs only

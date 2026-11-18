@@ -3,6 +3,9 @@
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
+# Pester shadows $root inside Describe/BeforeEach scopes; keep an explicit
+# repo root for tests that need to parse a script from disk.
+$script:repoRoot = $root
 $script:oldLibrary = $env:OC2API_LIBRARY
 $env:OC2API_LIBRARY = '1'
 . (Join-Path $root 'oc2api.ps1')
@@ -4753,6 +4756,105 @@ Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
     $poolBody.Length | Should BeGreaterThan 200
     $poolBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$proxyLines\)\.Count'
     $poolBody | Should Match "gateway did not adopt the usque proxies"
+  }
+}
+
+# --- honesty + breaker regressions -------------------------------------------
+# These assert real behavior. Each one failed before its fix landed.
+
+Describe 'Get-RoutedQuietSeconds' {
+  It 'does not claim a day of quiet when a routed request fell outside the tail window' {
+    $saved = $logFile
+    try {
+      $f = Join-Path $TestDrive 'quiet-window.log'
+      $stamp = (Get-Date).ToUniversalTime().ToString('o')
+      $lines = New-Object System.Collections.Generic.List[string]
+      [void]$lines.Add(('{{"time":"{0}","event":"request_routed"}}' -f $stamp))
+      for ($i = 0; $i -lt 450; $i++) { [void]$lines.Add(('{{"time":"{0}","event":"other"}}' -f $stamp)) }
+      [IO.File]::WriteAllLines($f, $lines)
+      $logFile = $f
+      $q = Get-RoutedQuietSeconds
+      $q | Should BeLessThan 60
+    } finally { $logFile = $saved }
+  }
+  It 'still reports a day of quiet when no log exists at all' {
+    $saved = $logFile
+    try { $logFile = (Join-Path $TestDrive 'no-such.log'); Get-RoutedQuietSeconds | Should Be 86400 }
+    finally { $logFile = $saved }
+  }
+}
+
+Describe 'Set-RouterPid' {
+  It 'publishes the pid to both the canonical path and the watchdog gate path' {
+    $savedNew = $routerPidFile
+    $savedOld = $routerLegacyPidFile
+    try {
+      $newP = Join-Path $TestDrive 'router\router.pid'
+      $oldP = Join-Path $TestDrive 'oc-router.pid'
+      $script:routerPidFile = $newP
+      $script:routerLegacyPidFile = $oldP
+      Set-RouterPid 4242
+      (Get-Content -LiteralPath $newP -Raw).Trim() | Should Be '4242'
+      (Get-Content -LiteralPath $oldP -Raw).Trim() | Should Be '4242'
+    } finally { $script:routerPidFile = $savedNew; $script:routerLegacyPidFile = $savedOld }
+  }
+}
+
+Describe 'Get-ProxyFixupBreaker' {
+  BeforeEach {
+    $wf = Join-Path $script:repoRoot 'warp-failover.ps1'
+    if (-not (Test-Path -LiteralPath $wf)) { throw "missing $wf" }
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($wf, [ref]$tok, [ref]$err)
+    if ($err.Count) { throw ('warp-failover.ps1 parse error: ' + $err[0].Message) }
+    $def = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ProxyFixupBreaker' }, $true) | Select-Object -First 1
+    if (-not $def) { throw 'Get-ProxyFixupBreaker is missing from warp-failover.ps1' }
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  It 'trips after three rotations inside the hour' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 100; $b = $now - 200; $c = $now - 300
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b, $c) -Now $now | Should Be $true
+  }
+  It 'does not trip when every rotation is older than the hour' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 4000; $b = $now - 5000; $c = $now - 6000
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b, $c) -Now $now | Should Be $false
+  }
+  It 'does not trip below the cap' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 100; $b = $now - 200
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b) -Now $now | Should Be $false
+  }
+}
+
+Describe 'Resolve-RouterPidFile' {
+  BeforeEach {
+    $wf = Join-Path $script:repoRoot 'tools\router-watch.ps1'
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($wf, [ref]$tok, [ref]$err)
+    if ($err.Count) { throw ('router-watch.ps1 parse error: ' + $err[0].Message) }
+    $def = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-RouterPidFile' }, $true) | Select-Object -First 1
+    if (-not $def) { throw 'Resolve-RouterPidFile is missing from router-watch.ps1' }
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  It 'falls back to the canonical pid file when the legacy gate is missing' {
+    $dir = Join-Path $TestDrive 'canon'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $canon = Join-Path $dir 'router.pid'
+    Set-Content -LiteralPath $canon -Value '9'
+    $PidFile = Join-Path $TestDrive 'gone.pid'
+    $CanonicalPidFile = $canon
+    Resolve-RouterPidFile | Should Be $canon
+  }
+  It 'prefers the legacy pid file when both exist' {
+    $legacy = Join-Path $TestDrive 'legacy.pid'
+    $canon = Join-Path $TestDrive 'canon2.pid'
+    Set-Content -LiteralPath $legacy -Value '1'
+    Set-Content -LiteralPath $canon -Value '2'
+    $PidFile = $legacy
+    $CanonicalPidFile = $canon
+    Resolve-RouterPidFile | Should Be $legacy
   }
 }
 

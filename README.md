@@ -706,7 +706,7 @@ Notes:
   own `/64` on the wire; in `warp-cli` mode the profiles are not used and
   rotation falls back to `warp-cli`.
 
-### Clean inventory (5 stored, refill at 4)
+### Clean inventory (1 verified spare, refill at 0)
 
 The pool is managed as a set of **clean** accounts, not as a directory count:
 
@@ -718,8 +718,9 @@ The pool is managed as a set of **clean** accounts, not as a directory count:
 - the panel re-verifies the next `8` stored clean accounts every `3` minutes
   (read-only userspace probes), so a small fresh buffer stays ready without
   scanning the whole pool;
-- when the clean set drops to the low-water mark (`4`), the pool registers
-  replacements until it is back at the target (`5`, ceiling `50`).
+- when the clean set drops to the low-water mark (`0`), the pool registers
+  replacements until it is back at the target (`1`, ceiling `50`). This is the
+  1:1 policy: one active block plus one verified spare, never an unverified pile.
 
 Account *creation* has no ceiling — only the stored clean set does — so a thin
 pool refills instead of refusing to grow. `wgcf-inventory [target] [low-water]`
