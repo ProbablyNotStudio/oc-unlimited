@@ -6321,11 +6321,19 @@ function Start-ModelRouter {
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
   } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }
-  Set-RouterPid $proc.Id
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt 10) {
     $s = Get-RouterStats
-    if ($s) { Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count); return $true }
+    if ($s) {
+      # Publish the PID only once the listener answers - same rule as the queue
+      # proxy. An early write lets two overlapping starters both pass the
+      # "already running" check and leaves a dead PID when the loser fails bind.
+      if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
+      Set-RouterPid $proc.Id
+      Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count)
+      return $true
+    }
+    if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
     Start-Sleep -Milliseconds 250
   }
   Write-Err "model router did not answer within 10s (see $routerLog)"
@@ -10315,8 +10323,7 @@ switch ($cmd) {
     if ($p) { Write-Ok "fallback proxy: $p"; exit 0 } else { Write-Err 'no fallback proxy available'; exit 1 }
   }
   'wgcf-cleanup' {
-    Wgcf-Cleanup
-    exit 0
+    if (Wgcf-Cleanup) { exit 0 } else { exit 1 }
   }
   'models-sync' {
     if (Sync-Models) { exit 0 } else { exit 1 }

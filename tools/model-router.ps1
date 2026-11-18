@@ -89,14 +89,19 @@ function Start-Router {
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
 
-    Set-Content -LiteralPath $pidFile -Value $proc.Id -Encoding ASCII
-
     $ready = $false
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 400
         if (Get-RouterHealth) { $ready = $true; break }
         if ($proc.HasExited) { break }
+    }
+
+    # Publish the PID only once the listener answers. An early write lets two
+    # overlapping starters both pass the "already running" check and leaves a
+    # dead PID naming the loser that failed to bind the port.
+    if ($ready -and -not $proc.HasExited) {
+        Set-Content -LiteralPath $pidFile -Value $proc.Id -Encoding ASCII
     }
 
     if (-not $ready) {

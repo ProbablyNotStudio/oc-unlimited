@@ -53,4 +53,6 @@ stage-*/
 # transient Superpowers workflow artifacts
 /.superpowers/
 /docs/superpowers/
+# zen key probe results: upstream error bodies may echo keys - never commit
+/zen-keys.jsonl
 

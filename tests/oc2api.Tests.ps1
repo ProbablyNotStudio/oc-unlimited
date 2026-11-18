@@ -4952,4 +4952,42 @@ Describe 'Rotate-Backups' {
   }
 }
 
+Describe 'Tier 1 hardening' {
+  It 'wgcf-cleanup dispatch honors the Wgcf-Cleanup return code' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "(?m)^\s*'wgcf-cleanup'\s*\{(?s).*?^\s*\}").Value
+    $block | Should Match 'if \(Wgcf-Cleanup\)'
+    $block | Should Match 'exit 1'
+  }
+  It 'router PID is published only inside the health-answered branch' {
+    $fn = (Get-Command Start-ModelRouter).ScriptBlock.ToString()
+    $loopAt = $fn.IndexOf('while ($sw.Elapsed')
+    $pidAt = $fn.IndexOf('Set-RouterPid')
+    # The old bug wrote the PID immediately after spawn (before the health
+    # loop). It must now be inside the wait loop, gated on Get-RouterStats
+    # answering. Early write lets two starters both pass "already running"
+    # and leaves a dead PID when the loser fails to bind.
+    $pidAt | Should BeGreaterThan $loopAt
+    $fn.Substring($pidAt - 400, 400) | Should Match 'Get-RouterStats'
+  }
+  It 'model-router wrapper publishes its PID only after the health answer' {
+    $m = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.ps1') -Raw
+    $all = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.ps1')
+    $startAt = @($all | Select-String '\$proc = \[System\.Diagnostics\.Process\]::Start' | Select-Object -Last 1)[0].LineNumber
+    $seg = (@($all | Select-Object -Skip ($startAt - 1) -First 25)) -join "`n"
+    $pidAt = $seg.IndexOf('Set-Content -LiteralPath $pidFile')
+    $healthAt = $seg.IndexOf('Get-RouterHealth')
+    $pidAt | Should BeGreaterThan $healthAt
+  }
+  It 'zen-inventory passes the key through a curl config file, not argv' {
+    $z = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\zen-inventory.ps1') -Raw
+    @([regex]::Matches($z, 'Authorization: Bearer \$\(')).Count | Should Be 0
+    $z | Should Match '-K '
+  }
+  It 'zen-inventory does not persist raw upstream response detail' {
+    $z = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\zen-inventory.ps1') -Raw
+    $z | Should Not Match 'detail\s*='
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

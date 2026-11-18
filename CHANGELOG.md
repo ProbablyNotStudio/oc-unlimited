@@ -1,3 +1,21 @@
+## v1.13.44 - 2026-11-19
+
+Tier 1 of the council deep dive — cheap, high-value failure-path fixes.
+
+- `wgcf-cleanup` dispatch now honors `Wgcf-Cleanup`'s return code — a lock-
+  blocked cleanup exits 1 instead of falsely reporting success.
+- Router PID is published only after `/_router` answers, in both `Start-ModelRouter`
+  (`oc2api.ps1`) and `tools\model-router.ps1`. Overlapping starters can no longer
+  both pass the "already running" check and leave a dead PID naming the loser.
+  Reconciled the live stale canonical PID (12104) to the real router PID 15000.
+- `zen-inventory.ps1` passes the Zen key through a `-K` curl config file instead
+  of argv (not visible in the process list), and no longer persists raw upstream
+  response bodies — an error echoing a key could have landed in a tracked file.
+  `zen-keys.jsonl` removed from git and added to `.gitignore`.
+- Verified: probe with a throwaway key returned 401 (auth path works) with no
+  key echoed. Tests written first (RED observed for all five): 448/0 Pester,
+  lane 17/17, free-usage 24/24, doc-drift 26/0, layout 12/12, safe-patch PASS.
+
 ## v1.13.43 - 2026-11-18
 
 Reverted the v1.13.42 static proxy lane. Live research showed free public

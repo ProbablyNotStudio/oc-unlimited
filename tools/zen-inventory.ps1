@@ -81,22 +81,21 @@ foreach ($e in $entries) {
   $body = '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'
   $tmp = [IO.Path]::GetTempFileName()
   [IO.File]::WriteAllText($tmp, $body)
-  $code = 0; $retry = ''; $detail = ''; $verdict = 'error'
+  # Bearer key goes through a curl config file so it never appears in argv
+  # (visible to any process reading WMI/process command lines). Same pattern as
+  # tools\council.ps1.
+  $cfgPath = [IO.Path]::GetTempFileName()
+  [IO.File]::WriteAllText($cfgPath, ('header = "Authorization: Bearer {0}"' -f $e.Key) + "`n" + 'header = "Content-Type: application/json"', (New-Object Text.UTF8Encoding($false)))
+  $code = 0; $retry = ''; $verdict = 'error'
+  # Keep the curl config (and key) alive only for these calls; delete it in the
+  # outer finally. Never persist raw upstream response text: an error body that
+  # echoes the submitted key would land in a tracked file.
   try {
-    $resp = & curl.exe -sS --noproxy '*' --max-time 20 -o "$tmp.out" -w '%{http_code}' `
+    $resp = & curl.exe -sS --noproxy '*' --max-time 20 -K $cfgPath -o "$tmp.out" -w '%{http_code}' `
       -X POST $upstream `
-      -H "Authorization: Bearer $($e.Key)" `
-      -H 'Content-Type: application/json' `
       --data-binary "@$tmp" 2>$null
     [void][int]::TryParse(($resp | Select-Object -Last 1), [ref]$code)
-    if (Test-Path "$tmp.out") {
-      $txt = (Get-Content "$tmp.out" -Raw -ErrorAction SilentlyContinue)
-      if ($txt) { $detail = $txt.Substring(0, [Math]::Min(220, $txt.Length)) }
-    }
-  } catch { $detail = $_.Exception.Message }
-  finally {
-    Remove-Item $tmp, "$tmp.out" -Force -ErrorAction SilentlyContinue
-  }
+  } catch {}
   switch ($code) {
     200 { $verdict = 'ok' }
     401 { $verdict = 'invalid' }
@@ -106,12 +105,12 @@ foreach ($e in $entries) {
   }
   if ($verdict -eq 'quota' -or $verdict -eq 'blocked') {
     # Retry-After is the refill signal - the engine's own per-tier retry wants it.
-    $hdrs = & curl.exe -sS --noproxy '*' --max-time 20 -I -X POST $upstream `
-      -H "Authorization: Bearer $($e.Key)" -H 'Content-Type: application/json' `
+    $hdrs = & curl.exe -sS --noproxy '*' --max-time 20 -K $cfgPath -I -X POST $upstream `
       --data-binary '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' 2>$null
     $m = [regex]::Match(($hdrs -join "`n"), '(?im)^retry-after:\s*(\S+)')
     if ($m.Success) { $retry = $m.Groups[1].Value }
   }
-  Write-Row @{ ts = [DateTimeOffset]::Now.ToUnixTimeSeconds(); fp = $fp; label = $e.Label; status = $code; verdict = $verdict; retry_after = $retry; detail = $detail }
+  Remove-Item $tmp, "$tmp.out", $cfgPath -Force -ErrorAction SilentlyContinue
+  Write-Row @{ ts = [DateTimeOffset]::Now.ToUnixTimeSeconds(); fp = $fp; label = $e.Label; status = $code; verdict = $verdict; retry_after = $retry }
   Write-Host ('{0} {1} {2} {3}' -f $fp, $e.Label, $code, $verdict)
 }
