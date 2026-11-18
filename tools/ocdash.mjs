@@ -388,7 +388,7 @@ const server = http.createServer(async (req, res) => {
 })
 
 const [host, portRaw] = LISTEN.includes(':') ? LISTEN.split(/:(?=\d+$)/) : ['127.0.0.1', LISTEN]
-const port = clampInt(portRaw, 8083, 1, 65535)
+const port = clampInt(portRaw, 8084, 1, 65535)
 const bindHost = ((host && host.trim()) || '127.0.0.1').replace(/^\[|\]$/g, '')
 server.on('error', (err) => {
   logLine('listen error: ' + (err && err.stack ? err.stack : err))

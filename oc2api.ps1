@@ -5983,7 +5983,10 @@ $queueUrl     = 'http://127.0.0.1:8082'
 $queuePidFile = Join-Path $root 'oc-queue.pid'
 $queueScript  = Join-Path $root 'queue-proxy.mjs'
 $routerUrl     = 'http://127.0.0.1:8083'
-$routerPidFile = Join-Path $root 'oc-router.pid'
+# Share the router wrapper's state namespace so the watchdog and oc2api.ps1
+# cannot both think they own (or fail to own) the same 8083 instance.
+$routerStateDir = Join-Path $env:LOCALAPPDATA 'oc-unlimited\router'
+$routerPidFile = Join-Path $routerStateDir 'router.pid'
 $routerScript  = Join-Path $root 'tools\model-router.mjs'
 $scheduleName = 'OpenCode Unlimited Self-Test'
 
@@ -6184,13 +6187,21 @@ function Start-QueueProxy {
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($queueScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
   } catch { Write-Err ('queue proxy start failed: ' + $_.Exception.Message); return $false }
-  $proc.Id | Set-Content $queuePidFile -Encoding ASCII
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt 10) {
     $s = Get-QueueStats
-    if ($s) { Write-Ok ("queue proxy ready (PID {0}, concurrency {1}, maxDepth {2})" -f $proc.Id, $s.concurrency, $s.maxDepth); return $true }
+    if ($s) {
+      # Publish the PID only after the listener answers: a stale PID from a
+      # failed bind makes status lie and stop kill nothing.
+      if ($proc.HasExited) { Write-Err 'queue proxy exited before it answered'; return $false }
+      $proc.Id | Set-Content $queuePidFile -Encoding ASCII
+      Write-Ok ("queue proxy ready (PID {0}, concurrency {1}, maxDepth {2})" -f $proc.Id, $s.concurrency, $s.maxDepth)
+      return $true
+    }
+    if ($proc.HasExited) { Write-Err 'queue proxy exited before it answered'; return $false }
     Start-Sleep -Milliseconds 250
   }
+  try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
   Write-Err "queue proxy did not answer within 10s (see $queueLog)"
   return $false
 }
@@ -6234,7 +6245,7 @@ function Set-QueueBaseUrl([int]$Port) {
   $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
   if (-not (Test-Path $ocJsonc)) { Write-Err "opencode.jsonc not found at $ocJsonc"; return $false }
   $txt = [IO.File]::ReadAllText($ocJsonc)
-  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82)(/v1)(")')
+  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82|83)(/v1)(")')
   if (-not $m.Success) { Write-Err 'no provider baseURL matching http://127.0.0.1:80xx/v1 in opencode.jsonc'; return $false }
   if (('80' + $m.Groups[2].Value) -eq [string]$Port) { Write-Info ("baseURL already points at port {0}" -f $Port); return $true }
   $newVal = $m.Groups[1].Value + 'http://127.0.0.1:' + $Port + '/v1' + $m.Groups[4].Value
@@ -6268,7 +6279,14 @@ function Start-ModelRouter {
   if (Get-RouterStats) { Write-Ok "model router already running on $routerUrl"; return $true }
   $node = Get-Command node -ErrorAction SilentlyContinue
   if (-not $node) { Write-Err 'node is not on PATH (model router needs Node.js)'; return $false }
-  $routerLog = Join-Path $root 'oc-router.log'
+  if (-not (Test-Path -LiteralPath $routerStateDir)) { New-Item -ItemType Directory -Path $routerStateDir -Force | Out-Null }
+  $routerLog = Join-Path $routerStateDir 'router.log'
+  $env:OC_ROUTER_LISTEN = '127.0.0.1:8083'
+  $env:OC_ROUTER_STATE = Join-Path $routerStateDir 'router-state.json'
+  $env:OC_ROUTER_LOG = $routerLog
+  # Never let the router's exhaustion path churn the system WARP identity from
+  # this wrapper - same policy as tools\model-router.ps1.
+  $env:OC_ROUTER_RESET = '0'
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
   } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }

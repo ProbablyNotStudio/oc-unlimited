@@ -29,8 +29,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $acctDir = Join-Path $Root 'wgcf-accounts'
 $freshSec = 900
-$targetClean = 5
-$lowWater = 4
+# Keep in sync with oc2api.ps1 InventoryTarget/InventoryLowWater (1:1 policy).
+$targetClean = 1
+$lowWater = 0
 $ceiling = 50
 $keep = @('account_175', 'account_168')
 $useTtlSec = 180

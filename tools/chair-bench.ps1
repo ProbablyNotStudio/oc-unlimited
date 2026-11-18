@@ -6,10 +6,19 @@ param(
   [string]$OutFile = (Join-Path $env:TEMP 'chair-bench.json')
 )
 
+$ofmKey = [string]$env:OC_OFM_KEY
+if (-not $ofmKey) {
+  $cfg = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+  if (Test-Path -LiteralPath $cfg) {
+    $m = [regex]::Match((Get-Content -LiteralPath $cfg -Raw), '(?s)"our-free-model".*?"apiKey"\s*:\s*"([^"]+)"')
+    if ($m.Success) { $ofmKey = $m.Groups[1].Value }
+  }
+}
 $models = @(
-  @{ Label = 'WARP'; Url = 'http://127.0.0.1:8080/v1/chat/completions'; Key = 'local-test-key'; Model = 'deepseek-v4.1-flash-free' },
-  @{ Label = 'WorkBuddy'; Url = 'http://127.0.0.1:18900/v1/chat/completions'; Key = 'ofm-P2SqPRoaBD-SN0MFs-8agCnGtL0kcR_q'; Model = 'workbuddy/deepseek-v4.1-flash' }
+  @{ Label = 'WARP'; Url = 'http://127.0.0.1:8080/v1/chat/completions'; Key = 'local-test-key'; Model = 'deepseek-v4.1-flash-free' }
 )
+if ($ofmKey) { $models += @{ Label = 'WorkBuddy'; Url = 'http://127.0.0.1:18900/v1/chat/completions'; Key = $ofmKey; Model = 'workbuddy/deepseek-v4.1-flash' } }
+else { Write-Host 'WorkBuddy seat skipped: set OC_OFM_KEY or configure our-free-model in opencode.jsonc' -ForegroundColor DarkYellow }
 
 $chair = @"
 You are the chairman of a three-model council. Synthesize the seats into one decision.

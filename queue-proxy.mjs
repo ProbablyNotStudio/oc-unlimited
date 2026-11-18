@@ -200,6 +200,10 @@ process.on('SIGTERM', () => shutdown('SIGTERM'))
 const idx = LISTEN.lastIndexOf(':')
 const host = idx >= 0 ? LISTEN.slice(0, idx) : '127.0.0.1'
 const port = Number.parseInt(idx >= 0 ? LISTEN.slice(idx + 1) : LISTEN, 10)
+server.on('error', (err) => {
+  logLine(`listen error: ${err && err.stack ? err.stack : err}`)
+  process.exit(1)
+})
 server.listen(port, host, () => {
   logLine(`listening on http://${host}:${port} -> ${UPSTREAM} (concurrency=${CONCURRENCY} maxDepth=${MAX_DEPTH})`)
 })

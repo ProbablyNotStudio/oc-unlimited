@@ -5,12 +5,23 @@ param(
   [string]$Effort = 'high',
   [int]$TimeoutSec = 240,
   [int]$Wave = 6,
+  [string]$Url = 'http://127.0.0.1:18900/v1/chat/completions',
+  [string]$Key = '',
   [string]$OutDir = (Join-Path $env:TEMP ("ofm-bench-" + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 )
 
 $ErrorActionPreference = 'Stop'
-$Url = 'http://127.0.0.1:18900/v1/chat/completions'
-$Key = 'ofm-P2SqPRoaBD-SN0MFs-8agCnGtL0kcR_q'
+if (-not $Key) {
+  $Key = [string]$env:OC_OFM_KEY
+  if (-not $Key) {
+    $cfg = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+    if (Test-Path -LiteralPath $cfg) {
+      $m = [regex]::Match((Get-Content -LiteralPath $cfg -Raw), '(?s)"our-free-model".*?"apiKey"\s*:\s*"([^"]+)"')
+      if ($m.Success) { $Key = $m.Groups[1].Value }
+    }
+  }
+}
+if (-not $Key) { throw 'OFM key missing: set OC_OFM_KEY or configure our-free-model in opencode.jsonc' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $chair = @'
@@ -101,7 +112,10 @@ foreach ($model in $Models) {
 $worker = {
   param($url, $key, $bodyFile, $out, $timeout)
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $raw = & curl.exe -s --max-time $timeout -H "Authorization: Bearer $key" -H 'Content-Type: application/json' --data-binary "@$bodyFile" $url 2>$null
+  $hdr = @('-s', '--max-time', "$timeout")
+  if ($key) { $hdr += @('-H', "Authorization: Bearer $key") }
+  $hdr += @('-H', 'Content-Type: application/json', '--data-binary', "@$bodyFile", $url)
+  $raw = & curl.exe @hdr 2>$null
   $sw.Stop()
   $obj = $null
   try { $obj = ($raw | Out-String) | ConvertFrom-Json } catch { }

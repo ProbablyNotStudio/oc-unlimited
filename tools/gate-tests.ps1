@@ -26,7 +26,7 @@ function Invoke-PesterSuite {
     Fail ("Pester $($r.FailedCount) failed")
     foreach ($t in @($r.TestResult | Where-Object { $_.Result -ne 'Passed' })) { Fail ('  ' + $t.Name) }
   } else {
-    Ok ("Pester $($r.PassedCount)/$($r.PassedCount)")
+    Ok ("Pester $($r.PassedCount)/$($r.TotalCount)")
   }
 }
 

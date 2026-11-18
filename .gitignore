@@ -40,6 +40,7 @@
 # machine-local notes
 /MEMORY.md
 /AGENTS.md
+/HANDOFF.md
 
 # editors / OS
 .vscode/
@@ -47,6 +48,5 @@
 *.swp
 Thumbs.db
 desktop.ini
-stage-lane/
-stage-gui/
-stage-freesig/
+stage-*/
+

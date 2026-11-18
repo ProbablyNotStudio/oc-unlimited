@@ -1,3 +1,32 @@
+## v1.13.37 - 2026-11-18
+
+Second imperfection scan (sidecars, tool scripts, state/release hygiene), fixed:
+
+- `oc2api.ps1 router start` now uses the same state/PID namespace as
+  `tools\model-router.ps1` and pins `OC_ROUTER_RESET=0`, so the two wrappers
+  cannot spawn duplicate 8083 instances or fire a system WARP reset.
+- `queue on/off` accepts a `:8083` baseURL (verified: current config recognized).
+- `ocdash.mjs` fallback port is 8084, not the router's 8083; the logon task now
+  persists a custom `-Port` (reinstalled with `-Port 8084`).
+- `queue-proxy.mjs` reports listen errors instead of silently swallowing
+  EADDRINUSE, and `oc2api.ps1` writes its PID file only after the listener
+  answers, killing the child on timeout.
+- `tools\health-audit.ps1` (target 1 / low water 0) and `tools\settle-debt.ps1`
+  (default target 1) match the live 1:1 policy. `tools\gate-tests.ps1` no longer
+  hides skipped tests as a perfect score. `tools\oc-egress.ps1` throws on a
+  failed `oc2api.ps1` exit instead of reporting success.
+- Hardcoded OFM bearer key removed from `bench-ofm.ps1`, `skill-capture.ps1`
+  and `chair-bench.ps1` — resolved from `OC_OFM_KEY` or `opencode.jsonc`;
+  `skill-capture.ps1` passes headers via a curl config file so the key stays
+  out of the process list.
+- `config.example.json` double UTF-8 BOM fixed (JSON parses), docs updated to
+  live config values, `HANDOFF.md` rewritten to current v1.13.36 state, and
+  all `stage-*` trees plus HANDOFF added to `.gitignore`.
+- Known, not fixed: weekly self-test's last result is `0xC000013A` (control-C
+  during the testall phase); `backups/` remains unbounded.
+- Tests: Pester 425/0, lane 17/17, free-usage harness 24/24, doc-drift 26/0,
+  layout 12/12, syntax checks on all changed scripts, gate PASS.
+
 ## v1.13.36 - 2026-11-18
 
 - Fixed the misleading `app rotation: no working account found (no system tunnel was installed)` log line: automatic rotations now run on the lane that actually owns egress. `Get-RotationScope` returns `app` only when `app-lane.json` exists and gateway proxies point at loopback, `system` when a wgcf tunnel owns the wire, and `none` when nobody does — in which case the tick is skipped instead of churning. Applied to `wgcf-next`, `wgcf-fresh`, `warp-reset` and `wgcf-resume`.
