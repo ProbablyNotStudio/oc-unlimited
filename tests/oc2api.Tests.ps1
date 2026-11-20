@@ -2801,7 +2801,7 @@ Describe 'panel learned quota' {
     $gui | Should Match 'elseif \(\$quotaWarm\) \{'
     $gui | Should Match 'learned message budget \{0\}% \(\{1\}/\{2\}\)'
     $gui | Should Match 'WgcfIdleStreak -lt 2'
-    $gui | Should Match 'learned budget: \{0\}/\{1\}'
+    $gui | Should Match 'budget \{0\}/\{1\}'
   }
 }
 
@@ -2950,7 +2950,7 @@ Describe 'panel message ledger' {
   It 'is wired into the status readout and survives a restart' {
     $gui = Get-Content -LiteralPath $guiPath -Raw
     $gui | Should Match 'wgcf-accounts\\message-ledger\.jsonl'
-    $gui | Should Match 'messages today:'
+    $gui | Should Match 'today \{0\} ok'
     $gui | Should Match 'Update-MessageLedgerFromMonitor -Metrics \$mm'
     $gui | Should Match '\$j\.metrics\.series'
   }
@@ -5005,7 +5005,7 @@ Describe 'Tier 2 hardening' {
   }
   It 'panel surfaces the last completion stamp with a stale flag' {
     $g = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
-    $g | Should Match 'last completion'
+    $g | Should Match 'last \{0\}m ago'
     $g | Should Match 'STALE'
     $g | Should Match 'Get-LastCompletionAge'
   }

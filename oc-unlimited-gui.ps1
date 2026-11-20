@@ -979,18 +979,23 @@ $bClearSess.Add_Click({
   $script:ActiveSession = $null
   Log 'picker cleared (opencode.db untouched)'
 })
-$lblOpenHint = New-Lbl 'opens in the folder picked below' 40 452 400 16 $C.Dim
+$lblOpenHint = New-Lbl 'opens in the folder picked below' 40 446 400 14 $C.Dim
 
 # --- direct-client WARP card. The agent (opencode-unlimited/*) leaves through
 # the gateway's internal WARP pool shown in the status card. These controls
 # rotate only the direct opencode/<model> lane on the system route.
 New-Card 'Direct-client WARP (opencode lane)' 20 472 900 160 $C.Green | Out-Null
-$bFresh = New-Btn 'Fresh WARP Block' 40 510 170 32 $C.Green
+$bFresh = New-Btn 'Fresh WARP Block' 40 510 130 32 $C.Green
 $bFresh.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('fresh', $m) "fresh WARP block (verify with $m)"
 })
-$lblHint = New-Lbl 'direct lane only' 702 518 190 16 $C.Dim
+$bForceWarp = New-Btn 'Force WARP' 176 510 136 32 $C.Green
+$bForceWarp.Add_Click({
+  $m = Get-SelectedModel
+  Run-Mgr @('warp-force', $m, '12') "force WARP rotation until clean (verify with $m)"
+})
+$lblHint = New-Lbl 'direct lane only' 748 518 150 16 $C.Dim
 $x = 40
 foreach ($pair in @(
   @{Text='wgcf Download';  Cmd='wgcf-download'; Color=$C.Yellow; W=130},
@@ -1099,7 +1104,7 @@ function Update-OfmToggle {
   Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
 }
 $script:OfmOn = Get-OfmOn
-$script:OfmBtn = New-Btn 'Our Free Model' 218 510 170 32
+$script:OfmBtn = New-Btn 'Our Free Model' 314 510 170 32
 Set-ToggleStyle $script:OfmBtn 'Our Free Model' $script:OfmOn
 $script:OfmBtn.Add_Click({
   if ($script:OfmOn) {
@@ -1119,7 +1124,7 @@ $script:OfmBtn.Add_Click({
 # Rotation controls: Auto-Rotate is the single master switch over the wgcf
 # scheduler (Auto-Scale/refill stays separate); Force Rotate preempts any
 # in-flight command and rotates the direct lane now.
-$bAutoRotate = New-Btn 'Auto-Rotate' 396 510 150 32
+$bAutoRotate = New-Btn 'Auto-Rotate' 484 510 110 32
 Set-ToggleStyle $bAutoRotate 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
 $bAutoRotate.Add_Click({
   $script:WgcfSchedOn = -not $script:WgcfSchedOn
@@ -1131,7 +1136,7 @@ $bAutoRotate.Add_Click({
     Log 'auto-rotate started (rotate at 170k tokens / 25 min, idle-only)'
   } else { Log 'auto-rotate stopped' }
 })
-$bForceRotate = New-Btn 'Force Rotate' 554 510 140 32 $C.Green
+$bForceRotate = New-Btn 'Force Rotate' 600 510 140 32 $C.Green
 $bForceRotate.Add_Click({ Invoke-ForceRotate })
 # Build the account picker rows: name + last known status. Mirrors the scoring
 # in oc2api.ps1 Wgcf-List (burn cool-down 10m, quarantine 3 consecutive ACT/ERR
@@ -1989,7 +1994,7 @@ $bSupport.Add_Click({ Run-Mgr @('support') 'support bundle' })
 $bRelaunchApp = New-Btn 'Relaunch App' 316 820 150 32 $C.Yellow
 $bRelaunchApp.Add_Click({ Restart-App })
 $bClear = New-Btn 'Clear Output' 720 820 180 32
-$bClear.Add_Click({ $box.Clear() })
+$bClear.Add_Click({ $box.Clear(); if ($script:OutBuf) { $script:OutBuf.Clear() } })
 $bCopyDiag = New-Btn 'Copy Diag' 592 820 120 32
 $bCopyDiag.Add_Click({ Copy-Diagnostics })
 $bCancel = New-Btn 'Cancel' 474 820 110 32
@@ -2007,7 +2012,7 @@ $form.Controls.Add($lblBusy)
 $box = New-Object Windows.Forms.TextBox
 $box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.ReadOnly = $true
 $box.Location = New-Object Drawing.Point(40, 872)
-$box.Size = New-Object Drawing.Size(860, 60)
+$box.Size = New-Object Drawing.Size(860, 72)
 $box.BackColor = $C.Field; $box.ForeColor = $C.Text
 $box.Font = $fontMono; $box.BorderStyle = 'FixedSingle'
 $form.Controls.Add($box)
@@ -2017,12 +2022,42 @@ $form.Controls.Add($box)
 foreach ($card in $script:Cards) { $card.SendToBack() }
 
 # ---------------------------------------------------------------- helpers
+# The output box is a plain multiline TextBox: every AppendText reallocates the
+# whole buffer and ScrollToCaret repaints it, so a rotation that streams a few
+# hundred lines cost a few hundred full repaints. Lines are buffered and flushed
+# on a 120ms timer (one append per burst), and the box is capped so a long
+# session cannot grow it without bound.
+$script:OutBuf = New-Object System.Collections.ArrayList
+$script:OutCap = 800
+$script:OutKeep = 400
+
+function Flush-Out {
+  if (-not $script:OutBuf -or $script:OutBuf.Count -eq 0) { return }
+  $batch = ($script:OutBuf -join "`r`n")
+  $script:OutBuf.Clear()
+  try {
+    $box.AppendText($batch + "`r`n")
+    if ($box.GetLineFromCharIndex($box.TextLength) -gt $script:OutCap) {
+      $idx = $box.GetFirstCharIndexFromLine($script:OutKeep)
+      if ($idx -gt 0) { $box.Select(0, $idx); $box.SelectedText = '' }
+    }
+    $box.SelectionStart = $box.TextLength
+    $box.ScrollToCaret()
+  } catch { Write-GuiLog ("output flush: " + $_.Exception.Message) }
+}
+
 function Log([string]$m) {
   $ts = (Get-Date).ToString('HH:mm:ss')
-  $box.AppendText("[$ts] $m`r`n")
-  $box.SelectionStart = $box.TextLength
-  $box.ScrollToCaret()
+  [void]$script:OutBuf.Add("[$ts] $m")
+  # A burst larger than the cap is flushed immediately so the buffer cannot grow
+  # while the timer is starved by a long synchronous call.
+  if ($script:OutBuf.Count -ge 200) { Flush-Out }
 }
+
+$outTimer = New-Object Windows.Forms.Timer
+$outTimer.Interval = 120
+$outTimer.Add_Tick({ Flush-Out })
+$outTimer.Start()
 
 # Restart only the panel. A detached helper waits for this process to exit,
 # then starts a fresh instance. The gateway and queue proxy are untouched, and
@@ -3134,23 +3169,96 @@ function Start-NextQueuedMgr {
   }
 }
 
+# Encoding is detected once per stream from its BOM, matching what Get-Content
+# would have used. A cmd `1> file` redirect writes raw 8-bit bytes with no BOM,
+# which is what [Text.Encoding]::Default decodes. Returns $null for UTF-16 so the
+# caller can fall back to the full-read path (a 2-byte scan is not worth it).
+function Get-StreamEncoding([string]$path) {
+  try {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $b = New-Object byte[] 3
+      $n = $fs.Read($b, 0, 3)
+    } finally { $fs.Dispose() }
+    if ($n -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { return $null }
+    if ($n -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { return $null }
+    if ($n -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (New-Object System.Text.UTF8Encoding($false)) }
+  } catch {}
+  return [Text.Encoding]::Default
+}
+
+# Read only the bytes appended since the last tick. Re-reading the whole file
+# every 500ms was O(file) per tick - a long rotation's output file reaches a few
+# hundred KB and the panel paid for it twice a second on the UI thread. The
+# offset only advances past complete lines, so a byte split across ticks can
+# never be mis-decoded.
+function Emit-StreamTail([string]$path, [string]$field) {
+  $posKey = 'Pos' + $field
+  $encKey = 'Enc' + $field
+  if (-not $script:Pending.ContainsKey($posKey)) { $script:Pending[$posKey] = [int64]0 }
+  if (-not $script:Pending.ContainsKey($encKey)) { $script:Pending[$encKey] = $null }
+  $pos = [int64]$script:Pending[$posKey]
+  $len = [int64]0
+  try { $len = (Get-Item -LiteralPath $path -ErrorAction Stop).Length } catch { return }
+  if ($len -lt $pos) { $pos = [int64]0; $script:Pending[$posKey] = $pos }
+  if ($len -eq $pos) { return }
+  if ($null -eq $script:Pending[$encKey]) { $script:Pending[$encKey] = Get-StreamEncoding $path }
+  $enc = $script:Pending[$encKey]
+  if ($null -eq $enc) {
+    # UTF-16: keep the original full read so the line split stays correct.
+    $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
+    $shownKey = 'Shown' + $field
+    $shown = [int]$script:Pending[$shownKey]
+    for ($i = $shown; $i -lt $lines.Count; $i++) {
+      if ($lines[$i] -ne '') {
+        Log $lines[$i]
+        if ($lines[$i] -match 'clean block') { $script:Pending['SawClean'] = $true }
+      }
+    }
+    $script:Pending[$shownKey] = $lines.Count
+    $script:Pending[$posKey] = $len
+    return
+  }
+  $buf = $null; $read = 0
+  try {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      [void]$fs.Seek($pos, [IO.SeekOrigin]::Begin)
+      $n = [int]($len - $pos)
+      $buf = New-Object byte[] $n
+      while ($read -lt $n) {
+        $r = $fs.Read($buf, $read, $n - $read)
+        if ($r -le 0) { break }
+        $read += $r
+      }
+    } finally { $fs.Dispose() }
+  } catch { return }
+  if (-not $buf -or $read -le 0) { return }
+  $start = 0
+  if ($pos -eq 0) {
+    if ($read -ge 3 -and $buf[0] -eq 0xEF -and $buf[1] -eq 0xBB -and $buf[2] -eq 0xBF) { $start = 3 }
+  }
+  for ($i = $start; $i -lt $read; $i++) {
+    if ($buf[$i] -ne 10) { continue }
+    $lineLen = $i - $start
+    if ($lineLen -gt 0 -and $buf[$i - 1] -eq 13) { $lineLen-- }
+    if ($lineLen -gt 0) {
+      $line = $enc.GetString($buf, $start, $lineLen).TrimEnd("`r")
+      Log $line
+      if ($line -match 'clean block') { $script:Pending['SawClean'] = $true }
+    }
+    $start = $i + 1
+  }
+  $script:Pending[$posKey] = $pos + $start
+}
+
 function Emit-PendingLines {
   if (-not $script:Pending) { return }
   foreach ($fld in @('Out', 'Err')) {
     $f = $script:Pending[$fld]
-    if (-not (Test-Path $f)) { continue }
-    $lines = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)
-    $key = 'Shown' + $fld
-    $n = [int]$script:Pending[$key]
-    if ($lines.Count -gt $n) {
-      for ($i = $n; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -ne '') {
-          Log $lines[$i]
-          if ($lines[$i] -match 'clean block') { $script:Pending['SawClean'] = $true }
-        }
-      }
-      $script:Pending[$key] = $lines.Count
-    }
+    if (-not $f) { continue }
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    Emit-StreamTail $f $fld
   }
 }
 
@@ -3569,10 +3677,29 @@ function Get-WgcfMonitorMetrics {
 # One JSON line per minute (UTC ISO key + total/success/errors). The dashboard
 # only keeps a rolling hour, so without this file a gateway restart erases the
 # day's count - exactly when the free wall is closest.
+# The 3s status tick used to parse this file three times per tick: once for the
+# message meter, once for the quota forecast, once for the completion age. At
+# 2.5k rows that was ~1.4s per parse on the UI thread, so the panel spent most
+# of the tick inside ConvertFrom-Json - and it got worse every minute the ledger
+# grew. One parse is cached per (path, mtime, length); the writer below refreshes
+# the cache in place so its own rewrite never forces a re-read.
+$script:LedgerCache = @{ Path = ''; Mtime = [int64]0; Length = [int64]0; Rows = @{} }
+$script:LastCompletionAt = [int64]0
+$script:LastCompletionStamp = ''
+
 function Read-MessageLedger {
   param([string]$Path = $script:MessageLedgerFile)
+  $empty = @{}
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
+  $stamp = [int64]0; $len = [int64]0
+  try {
+    $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $stamp = $fi.LastWriteTimeUtc.Ticks
+    $len = [int64]$fi.Length
+  } catch { return $empty }
+  $c = $script:LedgerCache
+  if ($c -and $c.Path -eq $Path -and $c.Mtime -eq $stamp -and $c.Length -eq $len) { return $c.Rows }
   $rows = @{}
-  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $rows }
   foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
     if (-not $line) { continue }
     try { $j = $line | ConvertFrom-Json } catch { continue }
@@ -3584,24 +3711,32 @@ function Read-MessageLedger {
       errors = [int]$j.errors
     }
   }
+  $script:LedgerCache = @{ Path = $Path; Mtime = $stamp; Length = $len; Rows = $rows }
   return $rows
 }
 
 function Get-LastCompletionAge {
   param([string]$Path = $script:MessageLedgerFile, [int64]$Now = 0)
-  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
   if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
-  $best = [int64]0
-  foreach ($ln in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
-    try {
-      $o = $ln | ConvertFrom-Json
-      if (-not $o -or -not $o.minute -or [int]$o.success -le 0) { continue }
-      $u = [DateTimeOffset]::Parse([string]$o.minute).ToUniversalTime().ToUnixTimeSeconds()
+  $rows = Read-MessageLedger $Path
+  if (-not $rows -or $rows.Count -eq 0) { return $null }
+  # Derive the newest success from the shared cache instead of re-reading the
+  # file; the scan is memoised against the same (path, mtime, length) identity.
+  $c = $script:LedgerCache
+  $stamp = if ($c) { ('{0}|{1}|{2}' -f $c.Path, $c.Mtime, $c.Length) } else { '' }
+  if ($script:LastCompletionStamp -ne $stamp) {
+    $best = [int64]0
+    foreach ($k in @($rows.Keys)) {
+      $r = $rows[$k]
+      if (-not $r -or [int]$r.success -le 0) { continue }
+      try { $u = [DateTimeOffset]::Parse([string]$r.minute).ToUniversalTime().ToUnixTimeSeconds() } catch { continue }
       if ($u -gt $best) { $best = $u }
-    } catch {}
+    }
+    $script:LastCompletionAt = $best
+    $script:LastCompletionStamp = $stamp
   }
-  if ($best -le 0) { return $null }
-  return [int]($Now - $best)
+  if ([int64]$script:LastCompletionAt -le 0) { return $null }
+  return [int]($Now - [int64]$script:LastCompletionAt)
 }
 
 function Get-MessagesToday {
@@ -3652,6 +3787,11 @@ function Update-MessageLedgerFromMonitor {
       try { $stamp = [DateTimeOffset]::Parse([string]$rows[$k].minute) } catch { continue }
       if ($stamp -ge $cutoff) { $keep += $rows[$k] }
     }
+    # The cache handed back below must mirror the file, not the pre-filter
+    # dictionary: a dropped row left in it would reappear on the next read and
+    # inflate the meter.
+    $rows = @{}
+    foreach ($r in @($keep)) { $rows[[string]$r.minute] = $r }
     $obj = @($keep | Sort-Object { [DateTimeOffset]::Parse([string]$_.minute) } | ForEach-Object {
       [pscustomobject]@{ minute = $_.minute; total = $_.total; success = $_.success; errors = $_.errors }
     })
@@ -3664,6 +3804,12 @@ function Update-MessageLedgerFromMonitor {
     $tmp = "$Path.tmp"
     [IO.File]::WriteAllText($tmp, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $Path -Force
+    # Hand the rows we just wrote back to the cache with the new stamp, so the
+    # next tick reads memory instead of re-parsing the file it just produced.
+    try {
+      $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+      $script:LedgerCache = @{ Path = $Path; Mtime = $fi.LastWriteTimeUtc.Ticks; Length = [int64]$fi.Length; Rows = $rows }
+    } catch {}
     $script:MessageLedgerToday = Get-MessagesToday -Rows $rows -Now $Now
   } catch {
     Log ('message ledger: ' + $_.Exception.Message)
@@ -5305,29 +5451,31 @@ function Refresh-StatusCore {
   if ($null -ne $lane.Clean) { $cleanTxt = ('{0}/{1}' -f [int]$lane.Clean, [int]$script:WgcfCleanTarget) }
   $wgTxt = if ($tunnel -eq 'Running') { 'on' } else { 'off' }
   $usTxt = if ($usOn) { ('on {0}/{1} healthy' -f $usHealthy, $usTotal) } else { 'off' }
-  $laneLine = ('lanes  wgcf: {0} (clean {1})   usque: {2}   supervisor: {3}' -f $wgTxt, $cleanTxt, $usTxt, $sup)
+  $laneLine = ('lanes  wgcf: {0} (clean {1})   usque: {2}   supervisor: {3}   models {4}' -f $wgTxt, $cleanTxt, $usTxt, $sup, [int]$h.models.exposed)
   $dot.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
   $lblState.Text = 'Gateway: RUNNING'
   $lblState.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
   $mt = $script:MessageLedgerToday
   $msgLine = if ($mt) {
-    ('messages today: {0} ok / {1} total / {2} errors' -f [int]$mt.success, [int]$mt.total, [int]$mt.errors)
+    ('today {0} ok / {1} total / {2} errors' -f [int]$mt.success, [int]$mt.total, [int]$mt.errors)
   } else {
-    'messages today: -- (monitor warming up)'
+    'today -- (monitor warming up)'
   }
   try {
     $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity)
     if ($fc -and $fc.learned) {
-      $msgLine += ('  learned budget: {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
+      $msgLine += ('  budget {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
     }
   } catch {}
   try {
     $compAge = Get-LastCompletionAge
     if ($null -ne $compAge) {
-      $msgLine += ('  last completion: {0}m ago{1}' -f [int]($compAge / 60), $(if ($compAge -gt 3600) { ' [STALE]' } else { '' }))
+      $msgLine += ('  last {0}m ago{1}' -f [int]($compAge / 60), $(if ($compAge -gt 3600) { ' [STALE]' } else { '' }))
     }
   } catch {}
-  $lblInfo.Text = ("{0}`r`n{1}`r`n{2}`r`nModels exposed: {3}   Anonymous: {4}   API: http://127.0.0.1:8080/v1" -f $warpLine, $laneLine, $msgLine, $h.models.exposed, $h.keys.anonymous)
+  # Three lines fit the card: the old four-line string put the model counters
+  # outside the label height, so the last line was always clipped.
+  $lblInfo.Text = ("{0}   api :8080/v1   anon {1}`r`n{2}`r`n{3}" -f $warpLine, $h.keys.anonymous, $laneLine, $msgLine)
 }
 
 function Update-ElevationLabel {

@@ -1,3 +1,24 @@
+## v1.13.49 - 2026-11-20
+
+- Panel lag fix. The 3s status tick parsed `wgcf-accounts\message-ledger.jsonl`
+  three times per tick (message meter, quota forecast, completion age). At 2.5k
+  rows that was ~1.4s per parse on the UI thread. One parse is now cached per
+  `(path, mtime, length)`, the completion stamp is memoised against the same
+  identity, and the 30s ledger writer hands its rows back to the cache so its
+  own rewrite never forces a re-read. Measured: cold 1,150ms -> warm 15ms.
+- Output box: lines are buffered and flushed on a 120ms timer instead of one
+  `AppendText` + `ScrollToCaret` per line, with an immediate flush at 200 lines
+  and an 800-line cap (keeps the last 400). `Clear Output` drops the buffer too.
+- Command output is read incrementally: a byte-offset tail scan emits only
+  complete appended lines, so a long rotation no longer re-reads a few hundred
+  KB twice a second. UTF-16 streams fall back to the full read.
+- Status card header compacted to three lines (model counters folded into the
+  lanes line, `api :8080/v1` into line 1) so the message meter is no longer
+  clipped; `Force WARP` button added next to `Fresh WARP Block`, output box
+  grown 60 -> 72 px.
+- Tests: 457/0 Pester, panel layout 12/12, isolated perf harness 12/12,
+  safe-patch GATE PASS.
+
 ## v1.13.48 - 2026-11-20
 
 - Router chain now reads `models.txt` (the gateway-reconciled list) instead of a
