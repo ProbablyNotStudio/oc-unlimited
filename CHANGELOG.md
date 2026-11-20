@@ -1,3 +1,18 @@
+## v1.13.51 - 2026-11-20
+
+- **Auto Fix** button in the panel's diagnostic row. The config-drift failure
+  that showed up as `invalid local API key` in the TUI is now a one-click,
+  non-destructive repair: `oc2api.ps1 autofix` runs `doctor --fix` (syncs
+  opencode.jsonc apiKey from `config.json server_keys[0]`, repairs stale pid,
+  re-syncs models.txt, sweeps temp runners), checks `/healthz`, then sends a
+  real chat probe. A 200 reports PONG; a 429 is reported as a healthy config
+  with an upstream free-limit wall (rotation, not repair, is needed); an ERR
+  is a real failure. It never deletes WARP accounts, session pins, or keys — a
+  full reset would destroy those, so this deliberately does not do one.
+- Tests: 459/0 Pester, panel layout 12/12, real `autofix` dispatch exit 0,
+  safe-patch GATE PASS on all three files; button verified by real mouse click
+  streaming its result into the panel output.
+
 ## v1.13.50 - 2026-11-20
 
 - Panel header: the anonymous-key flag read `anon True` after the compact

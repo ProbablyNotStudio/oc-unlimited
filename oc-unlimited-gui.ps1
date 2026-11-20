@@ -1989,17 +1989,19 @@ $bSecrets.Add_Click({ Run-Mgr @('secrets-move') 'move wgcf secrets off OneDrive'
 New-Card 'Output' 20 808 900 140 $C.Blue | Out-Null
 $bDoctor = New-Btn 'Doctor' 40 820 110 32 $C.Green
 $bDoctor.Add_Click({ Run-Mgr @('doctor') 'doctor (read-only checks)' })
-$bSupport = New-Btn 'Support Bundle' 158 820 150 32
+$bAutoFix = New-Btn 'Auto Fix' 158 820 110 32 $C.Green
+$bAutoFix.Add_Click({ Run-Mgr @('autofix') 'auto fix (non-destructive config repair)' })
+$bSupport = New-Btn 'Support Bundle' 276 820 140 32
 $bSupport.Add_Click({ Run-Mgr @('support') 'support bundle' })
-$bRelaunchApp = New-Btn 'Relaunch App' 316 820 150 32 $C.Yellow
+$bRelaunchApp = New-Btn 'Relaunch App' 424 820 130 32 $C.Yellow
 $bRelaunchApp.Add_Click({ Restart-App })
-$bClear = New-Btn 'Clear Output' 720 820 180 32
-$bClear.Add_Click({ $box.Clear(); if ($script:OutBuf) { $script:OutBuf.Clear() } })
-$bCopyDiag = New-Btn 'Copy Diag' 592 820 120 32
-$bCopyDiag.Add_Click({ Copy-Diagnostics })
-$bCancel = New-Btn 'Cancel' 474 820 110 32
+$bCancel = New-Btn 'Cancel' 562 820 90 32
 $script:CancelBtn = $bCancel
 $bCancel.Add_Click({ Cancel-Pending })
+$bCopyDiag = New-Btn 'Copy Diag' 660 820 100 32
+$bCopyDiag.Add_Click({ Copy-Diagnostics })
+$bClear = New-Btn 'Clear Output' 768 820 132 32
+$bClear.Add_Click({ $box.Clear(); if ($script:OutBuf) { $script:OutBuf.Clear() } })
 $lblBusy = New-Object Windows.Forms.Label
 $lblBusy.Text = ''
 $lblBusy.Location = New-Object Drawing.Point(40, 850)

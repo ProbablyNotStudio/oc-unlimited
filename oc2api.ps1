@@ -6002,6 +6002,47 @@ function Show-Doctor {
   return ($remaining.Count -eq 0)
 }
 
+# ---- auto fix -------------------------------------------------------------
+# Non-destructive one-shot repair for the config-drift failures that surface as
+# "invalid local API key" in the TUI. Reuses the doctor's safe repairs (apiKey
+# sync from config.json server_keys[0], pid, models.txt, temp leftovers), then
+# verifies the gateway is healthy and a real chat probe answers. It never
+# deletes accounts, clears session state, or rewrites keys outside those files.
+function Invoke-AutoFix {
+  Write-Info 'auto fix: running safe config repairs (doctor --fix)...'
+  $docOk = $false
+  try { $docOk = [bool](Show-Doctor -Fix) } catch { Write-Warn ('auto fix: doctor failed: ' + $_.Exception.Message) }
+
+  # Confirm the gateway is up before probing; a down gateway is not a config
+  # problem and should not be reported as one.
+  $health = $null
+  try { $health = Get-Health | ConvertFrom-Json } catch {}
+  if (-not $health -or $health.ready -ne $true) {
+    Write-Err 'auto fix: gateway is not ready (start it or check /healthz)'
+    return $false
+  }
+  Write-Ok 'auto fix: gateway health ready=true'
+
+  # The config that broke this was opencode.jsonc drifting from config.json.
+  # Show-Doctor -Fix syncs the apiKey, so a live chat probe now exercises the
+  # gateway path. A 200 is a clean answer; a 429 still proves the key was
+  # accepted and the request reached upstream (only the free quota is spent),
+  # so config is healthy and rotation - not repair - is what is needed. An ERR
+  # means the request never reached upstream and is a real remaining failure.
+  $probe = Test-ChatRaw 'deepseek-v4.1-flash-free'
+  if ($probe -eq '429') {
+    Write-Warn 'auto fix: config healthy; upstream free limit reached - rotate the egress block to resume chat'
+  } elseif ($probe -ne '200') {
+    Write-Err ('auto fix: live chat probe failed (' + $probe + ') - gateway/egress did not answer')
+    return $false
+  } else {
+    Write-Ok 'auto fix: gateway healthy and chat probe answered PONG'
+  }
+  if (-not $docOk) { Write-Warn 'auto fix: some doctor checks still fail - run Doctor for detail' }
+  else { Write-Ok 'auto fix: config consistency checks pass' }
+  return $true
+}
+
 # ---- support bundle ------------------------------------------------------
 $queueUrl     = 'http://127.0.0.1:8082'
 $queuePidFile = Join-Path $root 'oc-queue.pid'
@@ -10037,6 +10078,7 @@ switch ($cmd) {
     } elseif (Show-Doctor -Fix:$df) { exit 0 } else { exit 1 }
   }
   'support' { if (New-SupportBundle) { exit 0 } else { exit 1 } }
+  'autofix' { if (Invoke-AutoFix) { exit 0 } else { exit 1 } }
   'doctor-schedule' {
     $a = if ($rest.Count -ge 1) { ([string]$rest[0]).ToLower() } else { 'status' }
     switch ($a) {

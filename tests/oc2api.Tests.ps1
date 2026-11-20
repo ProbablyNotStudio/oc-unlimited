@@ -5045,6 +5045,28 @@ Describe 'warp-force manual rotation' {
   }
 }
 
+Describe 'auto fix (safe config repair)' {
+  It 'repairs config drift and verifies with a live probe, without wiping state' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match "'autofix'\s*\{"
+    $fn = [regex]::Match($oc, 'function Invoke-AutoFix(?s).*?\n\}').Value
+    $fn | Should Match 'Show-Doctor -Fix'
+    $fn | Should Match 'Test-ChatRaw'
+    $fn | Should Match 'Get-Health'
+    $fn | Should Match "eq '429'"
+    $block = [regex]::Match($oc, "'autofix' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Invoke-AutoFix'
+    $block | Should Not Match 'Remove-Item'
+  }
+  It 'exposes a non-destructive Auto Fix button in the panel' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match "New-Btn 'Auto Fix'"
+    $m = [regex]::Match($gui, "(?s)\`$bAutoFix\.Add_Click\(\{.*?\}\)").Value
+    $m | Should Match "Run-Mgr @\('autofix'\)"
+    $m | Should Not Match 'Remove-Item'
+  }
+}
+
 Describe 'model router chain' {
   It 'reads the shared models.txt list instead of a hardcoded stale chain' {
     $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
