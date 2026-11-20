@@ -556,7 +556,7 @@ function ConvertFrom-TraceIp {
 }
 
 function Reset-WarpBlock {
-  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10)
+  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10, [switch]$Force)
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (-not (Test-Path $warp)) { Write-Err 'warp-cli not found'; return $false }
 
@@ -564,9 +564,9 @@ function Reset-WarpBlock {
   $ErrorActionPreference = 'Continue'
 
   # pre-flight: don't rotate for a model the client cannot test, and don't
-  # rotate at all when the current block is already clean.
+  # rotate at all when the current block is already clean - unless forced.
   $probe = Invoke-BlockProbe $Model
-  if ($probe.Code -eq '200') {
+  if ($probe.Code -eq '200' -and -not $Force) {
     Write-Ok ("current block is already clean for opencode/{0} - no rotation needed" -f $probe.Model)
     $ErrorActionPreference = $prev
     return $true
@@ -577,22 +577,33 @@ function Reset-WarpBlock {
     return $false
   }
   $Model = $probe.Model
-
-  # A wgcf WireGuard tunnel owns the default route while it is up, so warp-cli
-  # cannot change the egress until it is removed.
-  $st = Read-WgcfState
-  if ($st.method -eq 'wireguard' -or $st.method -eq 'wg-quick') {
-    Write-Info 'removing active wgcf tunnel so warp-cli can rotate the route...'
-    Stop-WgcfWireGuardTunnel
-    if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
-      & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
-    }
-    # Keep the recorded account so a later wgcf attempt can still restore it;
-    # `method='warp-cli'` already tells the panel not to auto-resume it.
-    Write-WgcfState $st.active 'warp-cli'
+  if ($Force -and $probe.Code -eq '200') {
+    Write-Info ("forced rotation: current block answers for {0}; rotating anyway" -f $Model)
   }
 
-  for ($i = 1; $i -le $MaxCycles; $i++) {
+  # Serialize with the wgcf/usque supervisors: a forced warp-cli cycle tears
+  # down a WireGuard tunnel if one is up, so it must never race a rotation.
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-force')) {
+    Write-Err 'wgcf tunnel is busy; not rotating the WARP registration'
+    $ErrorActionPreference = $prev
+    return $false
+  }
+  try {
+    # A wgcf WireGuard tunnel owns the default route while it is up, so warp-cli
+    # cannot change the egress until it is removed.
+    $st = Read-WgcfState
+    if ($st.method -eq 'wireguard' -or $st.method -eq 'wg-quick') {
+      Write-Info 'removing active wgcf tunnel so warp-cli can rotate the route...'
+      Stop-WgcfWireGuardTunnel
+      if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
+        & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+      }
+      # Keep the recorded account so a later wgcf attempt can still restore it;
+      # `method='warp-cli'` already tells the panel not to auto-resume it.
+      Write-WgcfState $st.active 'warp-cli'
+    }
+
+    for ($i = 1; $i -le $MaxCycles; $i++) {
     Write-Info ("cycle {0}/{1}: rotating WARP registration..." -f $i, $MaxCycles)
     & $warp --accept-tos registration delete *>$null
     # Delete is synchronous; only wait when the client still reports Connected.
@@ -631,6 +642,9 @@ function Reset-WarpBlock {
     Write-Warn ("  {0} on {1} - burned, rotating again" -f $code, $ip)
   }
 
+  } finally {
+    Exit-WgcfTunnelLock
+  }
   $ErrorActionPreference = $prev
   Write-Err ("no clean block after {0} cycles. WARP's pool may be saturated; try again later." -f $MaxCycles)
   return $false
@@ -9884,7 +9898,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
+$usqueOwnedCmds = @('fresh', 'warp-force', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -10066,6 +10080,14 @@ switch ($cmd) {
       Write-Warn 'WireGuard not installed - wgcf profiles cannot be activated; rotating warp-cli instead'
     }
     if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+  }
+  'warp-force' {
+    # Manual escape hatch for the system WARP lane: rotate regardless of the
+    # current block's probe result and keep going until a clean one answers.
+    # Bounded by MaxCycles (default 12) and refused while usque owns egress.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
+    if (Reset-WarpBlock -Model $m -MaxCycles $n -Force) { exit 0 } else { exit 3 }
   }
   'wgcf-download' { if (Wgcf-Download) { exit 0 } else { exit 1 } }
   'wgcf-register' {

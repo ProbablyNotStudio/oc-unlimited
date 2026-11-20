@@ -1,3 +1,13 @@
+## v1.13.47 - 2026-11-20
+
+- Added `warp-force [model] [cycles]` — manual WARP-lane escape hatch. It
+  bypasses the "current block is already clean" short circuit and keeps rotating
+  the system WARP registration until a clean block answers, bounded by `cycles`
+  (default 12). Holds the wgcf tunnel lock so it cannot race wgcf/usque, is
+  refused while usque owns egress, and exits `3` if no clean block is found.
+- `Reset-WarpBlock` now takes `-Force` and runs its loop under the tunnel lock.
+- Tests written first (3 RED observed): Pester green, doc-drift, safe-patch PASS.
+
 ## v1.13.46 - 2026-11-19
 
 Documentation cleanup from the council's user-value lens: removed the "Cold

@@ -5020,4 +5020,29 @@ Describe 'Tier 2 hardening' {
   }
 }
 
+Describe 'warp-force manual rotation' {
+  It 'Reset-WarpBlock accepts Force and skips the clean-block short circuit when forced' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $fn.Contains('[switch]$Force') | Should Be $true
+    $fn.Contains("if (`$probe.Code -eq '200' -and -not `$Force)") | Should Be $true
+    $fn.Contains('current block is already clean') | Should Be $true
+  }
+  It 'Reset-WarpBlock holds the tunnel lock around its rotation loop' {
+    $fn = [regex]::Match((Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw), 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $fn.Contains('Enter-WgcfTunnelLock') | Should Be $true
+    $fn.Contains('Exit-WgcfTunnelLock') | Should Be $true
+    $enter = $fn.IndexOf('Enter-WgcfTunnelLock')
+    $loop = $fn.IndexOf('for ($i = 1')
+    $enter | Should BeLessThan $loop
+  }
+  It 'warp-force dispatch forces rotation and is guarded by the usque ownership list' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-force' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Reset-WarpBlock -Model \$m -MaxCycles \$n -Force'
+    $block | Should Match 'MaxCycles'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-force'''
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
