@@ -5045,4 +5045,18 @@ Describe 'warp-force manual rotation' {
   }
 }
 
+Describe 'model router chain' {
+  It 'reads the shared models.txt list instead of a hardcoded stale chain' {
+    $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
+    $r | Should Match 'models\.txt'
+    $order = [regex]::Match($r, 'const ORDER = (?s).*?readModelList\(\)').Value
+    $order | Should Not Match 'glm-5\.3-flash-free'
+    $order | Should Not Match 'inkling-2-small-free'
+  }
+  It 'drops quarantine entries for models no longer in the chain' {
+    $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
+    $r | Should Match 'delete .+\.models\['
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

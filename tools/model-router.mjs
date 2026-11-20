@@ -86,7 +86,21 @@ const CHAIN = (process.env.OC_ROUTER_CHAIN || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean)
-const ORDER = CHAIN.length ? CHAIN : DEFAULT_CHAIN
+// models.txt is the shared free-model list reconciled with the live gateway by
+// models-sync. Reading it here keeps failover from walking into models the
+// gateway no longer exposes (a 400 protocol error ends the whole chain).
+function readModelList() {
+  try {
+    const file = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'models.txt')
+    const list = fs.readFileSync(file, 'utf8')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith('#'))
+    if (list.length) return list
+  } catch {}
+  return DEFAULT_CHAIN
+}
+const ORDER = CHAIN.length ? CHAIN : readModelList()
 
 // A cold start may have to walk past every exhausted model in the chain before
 // it finds an open one, so the default budget covers the whole list. Derive it
@@ -149,6 +163,9 @@ function loadState() {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
     sticky = typeof raw.sticky === 'string' ? raw.sticky : ''
     for (const [id, e] of Object.entries(raw.models || {})) {
+      // Drop entries for models that left the chain. Their stale cooldowns
+      // otherwise hide a model that may be healthy again after a sync.
+      if (!ORDER.includes(id)) { delete raw.models[id]; dirty = true; continue }
       health.set(id, {
         fails: Number(e.fails) || 0,
         until: Number(e.until) || 0,
@@ -157,6 +174,7 @@ function loadState() {
         lastKind: typeof e.lastKind === 'string' ? e.lastKind : ''
       })
     }
+    if (sticky && !ORDER.includes(sticky)) { sticky = ''; dirty = true }
   } catch {}
 }
 

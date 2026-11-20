@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 const BLOCKED = new Set(['alpha-free', 'beta-free', 'gamma-free'])
 const OPEN = ['delta-free', 'epsilon-free']
@@ -674,9 +675,11 @@ async function main() {
         const out = defRouter.getOutput()
         const mm = out.match(/models=(\d+)/)
         const tm = out.match(/tries=(\d+)/)
+        const fileList = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'models.txt'), 'utf8')
+          .split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'))
         check('try budget is derived from the whole default chain',
-          mm && tm && mm[1] === tm[1] && Number(mm[1]) === ids.length && Number(mm[1]) >= 13,
-          `models=${mm ? mm[1] : '?'} tries=${tm ? tm[1] : '?'} snapshot=${ids.length}`)
+          mm && tm && mm[1] === tm[1] && Number(mm[1]) === ids.length && Number(mm[1]) === fileList.length,
+          `models=${mm ? mm[1] : '?'} tries=${tm ? tm[1] : '?'} snapshot=${ids.length} file=${fileList.length}`)
       } finally {
         try { defRouter.kill() } catch {}
         try { defUp.server.close() } catch {}
