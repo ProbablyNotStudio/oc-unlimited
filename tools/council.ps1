@@ -40,6 +40,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Sweep key-bearing curl configs left by older council runs (they used to be
+# never deleted). Only *.curl.cfg under council-* temp dirs are removed; the
+# run artifacts (responses, logs) are kept for diagnosis.
+try {
+  Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'council-*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ChildItem $_.FullName -Filter '*.curl.cfg' -File -ErrorAction SilentlyContinue } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+} catch {}
+
 if (-not $OutDir) {
   $OutDir = Join-Path $env:TEMP ('council-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
@@ -198,13 +207,16 @@ function Start-Call {
   $argLine = '-sS --max-time {0} -K "{1}" --data-binary "@{2}" -o "{3}" {4}' -f $MaxTimeSec, $cfgPath, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
-  [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
+  [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Cfg = $cfgPath; Since = [Diagnostics.Stopwatch]::StartNew() }
 }
 
 function Read-Call {
   param($Call)
   try { $Call.Process.WaitForExit() } finally { $Call.Process.Dispose() }
   $Call.Since.Stop()
+  # The curl config holds the raw upstream bearer key in plaintext. Delete it
+  # the moment the call finishes; never leave credentials in %TEMP%.
+  if ($Call.Cfg) { Remove-Item -LiteralPath $Call.Cfg -Force -ErrorAction SilentlyContinue }
   $text = ''
   if (Test-Path -LiteralPath $Call.Resp) { $text = [IO.File]::ReadAllText($Call.Resp) }
   $err = ''

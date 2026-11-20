@@ -5309,6 +5309,12 @@ function Refresh-StatusCore {
     if ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$script:MessageLedgerLastAt) -ge 30) {
       $mm = Get-WgcfMonitorMetrics
       if ($null -ne $mm) { [void](Update-MessageLedgerFromMonitor -Metrics $mm) }
+      else {
+        # A non-2xx returns null without touching the down-until stamp (only
+        # the catch sets it). Arm it here too, or the blocking fetch below runs
+        # on every 3s tick while the dashboard is unhealthy.
+        $script:WgcfMonitorDownUntil = [DateTimeOffset]::Now.ToUnixTimeSeconds() + 30
+      }
     }
   } catch {}
   # The palette is built once at load; rebuild the status colors if a stale

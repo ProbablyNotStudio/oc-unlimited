@@ -2327,6 +2327,7 @@ function Record-AccountAttempt {
       catch [System.Threading.AbandonedMutexException] { $held = $true }
     } catch { $mutex = $null; $held = $false }
     try {
+      if (-not $held) { return }
       Add-Content $accountAttemptLog -Value $line -Encoding UTF8
       $cut = $ts - 604800
       $all = @(Get-Content $accountAttemptLog -ErrorAction SilentlyContinue)
@@ -2645,6 +2646,7 @@ function Add-WgcfRefillDebt {
     catch [System.Threading.AbandonedMutexException] { $held = $true }
   } catch { $mutex = $null; $held = $false }
   try {
+    if (-not $held) { return }
     $before = Read-WgcfRefillDebt
     $after = $before + [int64]$Count
     Write-WgcfRefillDebt $after
@@ -2673,6 +2675,9 @@ function Pay-WgcfRefillDebt {
     catch [System.Threading.AbandonedMutexException] { $held = $true }
   } catch { $mutex = $null; $held = $false }
   try {
+    # Do not subtract from a stale read when the lock timed out. Report the
+    # still-owed debt instead so the caller retries rather than double-paying.
+    if (-not $held) { return (Read-WgcfRefillDebt) }
     $before = Read-WgcfRefillDebt
     $left = [Math]::Max([int64]0, [int64]$before - [int64]$Count)
     Write-WgcfRefillDebt $left
@@ -3022,6 +3027,7 @@ function Record-AccountBurn {
       catch [System.Threading.AbandonedMutexException] { $held = $true }
     } catch { $mutex = $null; $held = $false }
     try {
+      if (-not $held) { return }
       Add-Content $accountBurnLog -Value ("$ts`t$Account`t$Model`t$Code") -Encoding UTF8
       # keep the file small: drop anything older than the retention window
       $cut = $ts - $script:BurnRetentionSec
@@ -5947,7 +5953,9 @@ function Show-Doctor {
     if ($ocJsonc -and $ocKey -and ($ocKey -ne $apiKey)) {
       try {
         $txt = [IO.File]::ReadAllText($ocJsonc)
-        $m = [regex]::Match($txt, '("apiKey"\s*:\s*")[^"]*(")')
+        # Anchor to the opencode-unlimited provider block. A global first-match
+        # would overwrite another provider's credential if the file is reordered.
+        $m = [regex]::Match($txt, '("opencode-unlimited"\s*:\s*\{.*?"apiKey"\s*:\s*")[^"]*(")', 'Singleline')
         if ($m.Success) {
           $newVal = $m.Groups[1].Value + $apiKey + $m.Groups[2].Value
           $txt2 = $txt.Remove($m.Index, $m.Length).Insert($m.Index, $newVal)
@@ -10110,7 +10118,7 @@ switch ($cmd) {
   'logs'    { Show-Logs; exit 0 }
   'fresh'   {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     # wgcf accounts need WireGuard; otherwise warp-cli is the only rotation path
     $mode = Get-WgcfActivationMode
@@ -10219,7 +10227,7 @@ switch ($cmd) {
       if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
     }
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
@@ -10250,7 +10258,7 @@ switch ($cmd) {
     # Proactive rotation: move to a different account even when the current
     # block is clean, so usage never reaches the upstream 429.
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
@@ -10458,21 +10466,6 @@ switch ($cmd) {
     # differs from its siblings. No gateway restart, no fleet drop.
     $p = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
     if (Invoke-UsqueExitReplace -Port $p) { exit 0 } else { exit 1 }
-  }
-  'usque-append' {
-    # Add a new exit at the tail of the fleet on a free port with a fresh /64,
-    # then reload the gateway. This is how the pool grows back after a block is
-    # burned instead of only recycling an existing slot.
-    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 1 }
-    if ($n -lt 1) { $n = 1 }
-    $added = 0
-    for ($i = 0; $i -lt $n; $i++) {
-      if (-not (Add-UsqueExit)) { break }
-      $added++
-    }
-    if ($added -gt 0) { Write-Ok ("usque append: added {0} exit(s)" -f $added); exit 0 }
-    Write-Err 'usque append: no exit was added'
-    exit 1
   }
   'usque-append' {
     # Add a working exit at the tail of the fleet on a free port, keeping the

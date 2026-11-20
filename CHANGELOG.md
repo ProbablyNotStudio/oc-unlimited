@@ -1,3 +1,25 @@
+## v1.13.52 - 2026-11-20
+
+Sift council findings, verified against source and fixed with TDD:
+
+- **HIGH — council left plaintext upstream API keys in `%TEMP%`.** `tools/council.ps1`
+  wrote `Authorization: Bearer <key>` into `<Tag>.curl.cfg` and never deleted
+  it; 338 cfg files (30 with real `ofm-P2` keys) were stranded. The cfg path is
+  now carried on the call object and deleted in `Read-Call`; a startup sweep
+  removes configs left by older runs. Live leftovers purged (338 -> 0).
+- Removed the duplicate `usque-append` dispatch case; the dead first clause
+  shadowed the documented `[target] [adds]` refill handler.
+- Scoped the `doctor --fix` apiKey rewrite to the `opencode-unlimited` block so
+  a reordered jsonc can no longer overwrite another provider's credential.
+  This hardens the Auto Fix button.
+- Ledger writers (attempt/burn logs, refill-debt add/pay) now bail when the 5s
+  mutex wait times out instead of doing an unlocked read-modify-write.
+- `fresh`/`wgcf-fresh` default cycles raised 10 -> 12 to match AGENTS/MEMORY.
+- Panel: arm the monitor down-until stamp on a null fetch so the blocking
+  dashboard probe no longer runs on every 3s tick while the WebUI is unhealthy.
+- Tests: 465/0 Pester, doc-drift 26/26, layout 12/12, safe-patch GATE PASS on
+  all four files, real `autofix` dispatch exit 0.
+
 ## v1.13.51 - 2026-11-20
 
 - **Auto Fix** button in the panel's diagnostic row. The config-drift failure

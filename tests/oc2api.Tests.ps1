@@ -5045,6 +5045,53 @@ Describe 'warp-force manual rotation' {
   }
 }
 
+Describe 'sift: council key config cleanup' {
+  It 'carries the curl cfg path on the call and deletes it after reading' {
+    $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw
+    $c | Should Match 'Cfg\s*=\s*\$cfgPath'
+    $c | Should Match 'Remove-Item[^\n]*\$Call\.Cfg'
+  }
+}
+
+Describe 'sift: dispatch and repair correctness' {
+  It 'has exactly one usque-append case using the refill helper' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $hits = @([regex]::Matches($oc, "'usque-append'\s*\{"))
+    $hits.Count | Should Be 1
+    $hits[0].Value | Should Not BeNullOrEmpty
+    $block = [regex]::Match($oc, "'usque-append' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Invoke-UsqueAppendRefill'
+    $block | Should Not Match 'Add-UsqueExit'
+  }
+  It 'scopes the doctor apiKey fix to the opencode-unlimited provider' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $m = [regex]::Match($oc, 'if \(\$ocJsonc -and \$ocKey(?s).*?key sync failed')
+    $m.Value | Should Match 'opencode-unlimited'
+    $m.Value | Should Not Match "[regex]::Match\(\$txt, '\(\`"apiKey\`""
+  }
+  It 'bails out of ledger critical sections when the mutex wait times out' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    # Four writers must check $held before entering the read-modify-write.
+    foreach ($id in @('Record-AccountAttempt','Record-AccountBurn','Add-WgcfRefillDebt','Pay-WgcfRefillDebt')) {
+      $fn = [regex]::Match($oc, ('function ' + $id + '(?s).*?\n\}')).Value
+      $fn | Should Match 'if \(-not \$held\)'
+    }
+  }
+  It 'defaults fresh and wgcf-fresh cycles to 12' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $hit = @([regex]::Matches($oc, '\$n = if \(\$rest\.Count -ge 2[^\n]*?else \{ 10 \}'))
+    $hit.Count | Should Be 0
+  }
+}
+
+Describe 'sift: panel monitor backoff' {
+  It 'arms the down-until stamp when the monitor fetch returns null' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $fn = [regex]::Match($gui, 'function Refresh-StatusCore(?s).*?\n\}').Value
+    $fn | Should Match 'WgcfMonitorDownUntil'
+  }
+}
+
 Describe 'auto fix (safe config repair)' {
   It 'repairs config drift and verifies with a live probe, without wiping state' {
     $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
