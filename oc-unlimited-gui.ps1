@@ -5475,7 +5475,7 @@ function Refresh-StatusCore {
   } catch {}
   # Three lines fit the card: the old four-line string put the model counters
   # outside the label height, so the last line was always clipped.
-  $lblInfo.Text = ("{0}   api :8080/v1   anon {1}`r`n{2}`r`n{3}" -f $warpLine, $h.keys.anonymous, $laneLine, $msgLine)
+  $lblInfo.Text = ("{0}   api :8080/v1   {1}`r`n{2}`r`n{3}" -f $warpLine, $(if ($h.keys.anonymous) { 'anon' } else { 'keyed' }), $laneLine, $msgLine)
 }
 
 function Update-ElevationLabel {

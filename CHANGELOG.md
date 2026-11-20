@@ -1,3 +1,8 @@
+## v1.13.50 - 2026-11-20
+
+- Panel header: the anonymous-key flag read `anon True` after the compact
+  header change; it now reads `anon` / `keyed`.
+
 ## v1.13.49 - 2026-11-20
 
 - Panel lag fix. The 3s status tick parsed `wgcf-accounts\message-ledger.jsonl`
