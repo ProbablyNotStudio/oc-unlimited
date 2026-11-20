@@ -1,3 +1,17 @@
+## v1.13.48 - 2026-11-20
+
+- Router chain now reads `models.txt` (the gateway-reconciled list) instead of a
+  hardcoded 13-model list. Stale quarantine entries for models outside the chain
+  are dropped on load, along with a stale sticky model.
+- This fixes `400 the model uses an upstream protocol that opencode2api does not
+  expose` when the router walked into `glm-5.3-flash-free`, `minimax-m3.1-flash-free`
+  or `inkling-2-small-free` — models the gateway no longer exposes.
+- Router selftest updated to derive its expected chain size from `models.txt`.
+- Tests written first (2 RED observed): 457/0 Pester, router selftest 55/0,
+  safe-patch GATE PASS. Restarted the router; cleared stale cooldowns from its
+  state file (backup at `%TEMP%\opencode\router-state.before-clear.json`).
+  DeepSeek now returns 200 in three consecutive router requests.
+
 ## v1.13.47 - 2026-11-20
 
 - Added `warp-force [model] [cycles]` — manual WARP-lane escape hatch. It
