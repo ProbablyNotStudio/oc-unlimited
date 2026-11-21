@@ -214,6 +214,36 @@ function Get-Models {
   return $list
 }
 
+function Get-UnlimitedModels {
+  # The gateway's list, labelled with its provider so the two pickers are
+  # unmistakable. Live /v1/models is the source of truth; models.txt is the
+  # offline fallback when the gateway is down.
+  $list = @()
+  try {
+    $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:8080/v1/models')
+    $req.Timeout = 3000
+    $req.Proxy = $null
+    $req.Headers.Add('Authorization', 'Bearer local-test-key')
+    $resp = $null
+    try { $resp = $req.GetResponse() }
+    catch [Net.WebException] { $resp = $_.Exception.Response }
+    if ($resp) {
+      $sr = New-Object IO.StreamReader($resp.GetResponseStream())
+      $body = $sr.ReadToEnd()
+      $sr.Dispose(); $resp.Close()
+      $j = $body | ConvertFrom-Json
+      $list = @($j.data | ForEach-Object { [string]$_.id } | Where-Object { $_ })
+    }
+  } catch {}
+  if ($list.Count -eq 0 -and (Test-Path -LiteralPath $modelsFile)) {
+    $list = @(Get-Content -LiteralPath $modelsFile -ErrorAction SilentlyContinue |
+      Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_.Trim() })
+  }
+  if ($list.Count -eq 0) { $list = @('deepseek-v4.1-flash-free') }
+  return @($list | ForEach-Object { ($_ -replace '^(opencode-unlimited|opencode)/', '') } |
+    Select-Object -Unique | ForEach-Object { 'opencode-unlimited/' + $_ })
+}
+
 $script:Runner = $null
 $script:BusyLabel = ''
 $script:BusyCmd = @()
@@ -332,9 +362,20 @@ function Test-DirectModel([string]$Model) {
   Start-Engine @('warp-test', $Model) "test opencode/$Model"
 }
 
+function Test-UnlimitedModel([string]$Model) {
+  if (-not $Model) { return }
+  if ($script:Runner) { [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP'); return }
+  Start-Engine @('test', $Model) "test opencode-unlimited/$Model"
+}
+
 function Get-SelectedModel {
-  if ($cmbModel.SelectedItem) { return [string]$cmbModel.SelectedItem }
-  return 'deepseek-v4.1-flash-free'
+  $m = if ($cmbModel.SelectedItem) { [string]$cmbModel.SelectedItem } else { 'opencode/deepseek-v4.1-flash-free' }
+  return ($m -replace '^opencode(-unlimited)?/', '')
+}
+
+function Get-SelectedUnlimitedModel {
+  $m = if ($cmbUnlimited.SelectedItem) { [string]$cmbUnlimited.SelectedItem } else { 'opencode-unlimited/deepseek-v4.1-flash-free' }
+  return ($m -replace '^opencode(-unlimited)?/', '')
 }
 
 function Register-HighSession([string]$SessionId, [int]$Port) {
@@ -415,6 +456,28 @@ function Start-OpenCode {
   } catch {
     Log "open failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
+  }
+}
+
+function Relaunch-App {
+  # A detached helper waits for this process to release the mutex, then starts
+  # the same entrypoint. The tray Exit path is reused via ReallyExit so the
+  # runner/probe are torn down before the new panel takes over.
+  try {
+    $entry = Join-Path $root 'OpenCode Unlimited WARP.cmd'
+    $helper = Join-Path $env:TEMP ('oc-warp-relaunch-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $q = [char]34
+    $body = "Wait-Process -Id $PID -ErrorAction SilentlyContinue`r`n" +
+            "Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c $q$entry$q') -WorkingDirectory '$root' -WindowStyle Hidden`r`n"
+    [IO.File]::WriteAllText($helper, $body, (Get-AnsiEncoding))
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $helper + '"')) -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    Log 'relaunching panel'
+    $script:ReallyExit = $true
+    $notifyIcon.Visible = $false
+    $form.Close()
+  } catch {
+    Log "relaunch failed: $($_.Exception.Message)"
+    [Windows.Forms.MessageBox]::Show("Could not relaunch: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
   }
 }
 
@@ -621,48 +684,62 @@ function New-Btn([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H) {
   $form.Controls.Add($b); return $b
 }
 
-New-Lbl 'MODEL (direct opencode provider)' 20 16 320 20 | Out-Null
+New-Lbl 'MODEL (direct opencode provider)' 20 12 320 20 | Out-Null
 $cmbModel = New-Object System.Windows.Forms.ComboBox
-$cmbModel.Left = 20; $cmbModel.Top = 38; $cmbModel.Width = 320; $cmbModel.DropDownStyle = 'DropDownList'
+$cmbModel.Left = 20; $cmbModel.Top = 32; $cmbModel.Width = 320; $cmbModel.DropDownStyle = 'DropDownList'
 $cmbModel.Anchor = 'Top,Left'
-foreach ($m in @(Get-Models)) { [void]$cmbModel.Items.Add($m) }
+foreach ($m in @(Get-Models)) { [void]$cmbModel.Items.Add('opencode/' + $m) }
 $cmbModel.SelectedIndex = 0
 $form.Controls.Add($cmbModel)
 
-$bTest = New-Btn 'Test Model' 352 36 130 26
+$bTest = New-Btn 'Test Model' 352 30 130 26
 $bTest.Add_Click({ Test-DirectModel (Get-SelectedModel) })
 
-$bOpen = New-Btn 'Open OpenCode (direct)' 492 36 190 26
+$bOpen = New-Btn 'Open OpenCode (direct)' 492 30 190 26
 $bOpen.Anchor = 'Top,Right'
 $bOpen.Add_Click({ Start-OpenCode })
 
-New-Lbl 'WARP CONNECTION' 20 82 320 20 | Out-Null
-$bFresh = New-Btn 'Fresh WARP Block' 20 106 160 30
+New-Lbl 'MODEL (unlimited WARP gateway)' 20 64 320 20 | Out-Null
+$cmbUnlimited = New-Object System.Windows.Forms.ComboBox
+$cmbUnlimited.Left = 20; $cmbUnlimited.Top = 84; $cmbUnlimited.Width = 320; $cmbUnlimited.DropDownStyle = 'DropDownList'
+$cmbUnlimited.Anchor = 'Top,Left'
+foreach ($m in @(Get-UnlimitedModels)) { [void]$cmbUnlimited.Items.Add($m) }
+$cmbUnlimited.SelectedIndex = 0
+$form.Controls.Add($cmbUnlimited)
+
+$bTestUnlimited = New-Btn 'Test Model' 352 82 130 26
+$bTestUnlimited.Add_Click({ Test-UnlimitedModel (Get-SelectedUnlimitedModel) })
+
+New-Lbl 'WARP CONNECTION' 20 118 320 20 | Out-Null
+$bFresh = New-Btn 'Fresh WARP Block' 20 142 160 30
 $bFresh.Add_Click({ Start-Engine @('warp-fresh', (Get-SelectedModel)) 'fresh WARP block' })
-$bForce = New-Btn 'Force WARP (12)' 188 106 160 30
+$bForce = New-Btn 'Force WARP (12)' 188 142 160 30
 $bForce.Add_Click({ Start-Engine @('warp-force', (Get-SelectedModel), '12') 'force WARP rotation' })
-$bWgcfFresh = New-Btn 'wgcf Fresh' 356 106 150 30
+$bWgcfFresh = New-Btn 'wgcf Fresh' 356 142 150 30
 $bWgcfFresh.Add_Click({ Start-Engine @('wgcf-fresh', (Get-SelectedModel)) 'wgcf fresh block' })
-$bWgcfReg = New-Btn 'wgcf Register' 514 106 150 30
+$bWgcfReg = New-Btn 'wgcf Register' 514 142 150 30
 $bWgcfReg.Add_Click({ Start-Engine @('wgcf-register', '10') 'register wgcf accounts' })
 
-$bConnectWarp = New-Btn 'Connect WARP' 20 144 160 30
+$bConnectWarp = New-Btn 'Connect WARP' 20 180 160 30
 $bConnectWarp.Add_Click({ Start-Engine @('lane-connect', 'warp', '-AppOnly') 'connect WARP' })
-$bConnectWgcf = New-Btn 'Connect wgcf' 188 144 160 30
+$bConnectWgcf = New-Btn 'Connect wgcf' 188 180 160 30
 $bConnectWgcf.Add_Click({ Start-Engine @('lane-connect', 'wgcf') 'connect wgcf' })
-$bWgcfUse = New-Btn 'wgcf Use (auto)' 356 144 150 30
+$bWgcfUse = New-Btn 'wgcf Use (auto)' 356 180 150 30
 $bWgcfUse.Add_Click({ Start-Engine @('wgcf-use') 'pick clean wgcf account' })
-$bDiag = New-Btn 'WARP Diag' 514 144 150 30
+$bDiag = New-Btn 'WARP Diag' 514 180 150 30
 $bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
 
-$bDisconnect = New-Btn 'Disconnect' 140 182 110 28
+$bDisconnect = New-Btn 'Disconnect' 140 218 110 28
 $bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
 
+$bRelaunch = New-Btn 'Relaunch' 270 218 110 28
+$bRelaunch.Add_Click({ Relaunch-App })
+
 # Cancel stays clickable while a command runs; everything else greys out.
-$script:ActionButtons = @($bTest, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
+$script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
                           $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect)
 
-$bCancel = New-Btn 'Cancel' 20 182 100 28
+$bCancel = New-Btn 'Cancel' 20 218 100 28
 $bCancel.Add_Click({
   if ($script:Runner) {
     $label = [string]$script:BusyLabel
@@ -677,9 +754,9 @@ $bCancel.Add_Click({
   }
 })
 
-$lblStatus = New-Lbl 'WARP: checking...' 20 220 720 22
+$lblStatus = New-Lbl 'WARP: checking...' 20 256 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
-$lblHint = New-Lbl 'Direct provider only. Lane connects are app-only; the panel never changes the system route.' 20 244 720 20
+$lblHint = New-Lbl 'Direct provider only. Lane connects are app-only; the panel never changes the system route.' 20 280 720 20
 $lblHint.Anchor = 'Top,Left,Right'
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor
@@ -702,7 +779,7 @@ function Update-BusyUi {
 
 $txtOutput = New-Object System.Windows.Forms.TextBox
 $txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
-$txtOutput.Left = 20; $txtOutput.Top = 272; $txtOutput.Width = 720; $txtOutput.Height = 250
+$txtOutput.Left = 20; $txtOutput.Top = 308; $txtOutput.Width = 720; $txtOutput.Height = 214
 $txtOutput.Anchor = 'Top,Bottom,Left,Right'
 $txtOutput.BackColor = [System.Drawing.Color]::FromArgb(16, 18, 20)
 $txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(210, 216, 224)

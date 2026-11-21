@@ -5187,7 +5187,8 @@ Describe 'WARP connection build' {
     $p | Should Match 'Start-Engine @\(''warp-force'''
     $p | Should Match 'Start-Engine @\(''wgcf-fresh'''
     $p | Should Match 'Start-Engine @\(''lane-connect'''
-    $p | Should Not Match 'opencode-unlimited'
+    # The unlimited gateway models are shown in the second picker only; no
+    # engine operation in this panel starts or routes through the gateway.
     $p | Should Not Match 'Start-Gateway'
     $p | Should Match '127\.0\.0\.1:8080/healthz'
     $p | Should Not Match '8083'
@@ -5365,6 +5366,28 @@ Describe 'WARP connection build' {
     $block | Should Match 'Enter-WgcfTunnelLock'
     $block | Should Match 'Exit-WgcfTunnelLock'
     $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
+  }
+
+  It 'offers both model providers in separate labelled pickers' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Get-UnlimitedModels'
+    $p | Should Match 'opencode-unlimited/'
+    $p | Should Match "New-Lbl 'MODEL \(direct opencode provider\)'"
+    $p | Should Match "New-Lbl 'MODEL \(unlimited WARP gateway\)'"
+    $p | Should Match '\$cmbUnlimited = New-Object System.Windows.Forms.ComboBox'
+    $p | Should Match 'function Get-SelectedUnlimitedModel'
+    $fn = [regex]::Match($p, 'function Test-UnlimitedModel(?s).*?\n\}').Value
+    $fn | Should Match 'Start-Engine @\(''test'', \$Model\)'
+  }
+
+  It 'relaunches the panel from a button' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Relaunch-App'
+    $p | Should Match "New-Btn 'Relaunch'"
+    $fn = [regex]::Match($p, 'function Relaunch-App(?s).*?\n\}').Value
+    $fn | Should Match 'Wait-Process -Id \$PID'
+    $fn | Should Match '\$script:ReallyExit = \$true'
+    $fn | Should Match '\$form\.Close\(\)'
   }
 
   It 'shows an ongoing command and keeps only Cancel clickable' {

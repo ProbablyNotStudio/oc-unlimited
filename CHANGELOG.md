@@ -1,3 +1,9 @@
+## v1.13.65 - 2026-11-22
+
+- **Two labelled model pickers.** Row 1 is `MODEL (direct opencode provider)` with `opencode/<model>` items and its Test Model button; row 2 is `MODEL (unlimited WARP gateway)` with `opencode-unlimited/<model>` items and a second Test Model button that runs the engine's gateway `test` command. The gateway list comes from live `/v1/models`, falling back to `models.txt`; provider prefixes make the two unmistakable. Connection buttons below stay on the direct model.
+- **Relaunch button** next to Cancel. A detached helper waits for the current PID to release the mutex, then starts the same entrypoint; the panel exits through the normal tray-exit cleanup. Verified by a real click: old PID 7632 -> new PID 16044, one instance.
+- Real UI: 2 Test Model buttons present; second click logged `test opencode-unlimited/beam-free` and finished exit 0. Tests: 507/0 Pester, doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.64 - 2026-11-22
 
 - **Bounded the block probe so Force WARP cannot hang on one cycle.** `Test-SystemBlock` used `opencode run ... | Out-String` with no timeout; a stuck probe wedged rotation at cycle 1 indefinitely. It now uses a redirected `Start-Process`, waits at most 60s, tree-kills on timeout and returns `ERR` so the cycle rotates. No more silent multi-minute stalls.
