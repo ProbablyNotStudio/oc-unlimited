@@ -11,6 +11,7 @@ $manager = Join-Path $root 'oc2api.ps1'
 $modelsFile = Join-Path $root 'models.txt'
 $wgcfStateFile = Join-Path $root 'wgcf-accounts\state.json'
 $panelStateFile = Join-Path $root 'wgcf-accounts\panel-state.json'
+$script:IdentityFile = Join-Path $root 'wgcf-accounts\app-identity.json'
 $logFile = Join-Path $root 'oc-unlimited-warp.log'
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\warp-show.request'
 
@@ -62,7 +63,9 @@ function New-Runner([string[]]$CmdArgs, [string]$ScriptPath = '') {
   # The wrapper records the child's real exit code for the panel and exits with
   # it so wscript.exe can pass it on. %ERRORLEVEL% is captured before anything
   # else runs, and the done file carries it in case the launcher is gone.
+  $hwid = if (Get-Command Get-AppIdentity -ErrorAction SilentlyContinue) { Get-AppIdentity } else { 'warpid_boot' }
   $body = "@echo off`r`n" +
+    "set OC_WARP_HWID=$hwid`r`n" +
     (($line -replace '%', '%%')) + "`r`n" +
     "set RC=%ERRORLEVEL%`r`n" +
     ('(echo done %RC%)> "' + $done + '"') + "`r`n" +
@@ -247,6 +250,34 @@ function Get-UnlimitedModels {
 $script:Runner = $null
 $script:BusyLabel = ''
 $script:BusyCmd = @()
+$script:EgressIp = ''
+
+function Get-AppIdentity {
+  # Synthetic, process-local identity for the app-only lane. It changes when
+  # the observed egress IP changes and is never written to the system.
+  $ip = [string]$script:EgressIp
+  $old = $null
+  try { if (Test-Path -LiteralPath $script:IdentityFile) { $old = Get-Content -LiteralPath $script:IdentityFile -Raw | ConvertFrom-Json } } catch {}
+  if ($old -and $ip -and ([string]$old.ip -eq $ip) -and ([string]$old.id -match '^warpid_[0-9a-f]{16}$')) {
+    return [string]$old.id
+  }
+  $id = 'warpid_' + ([guid]::NewGuid().ToString('N').Substring(0, 16))
+  $obj = [pscustomobject]@{ id = $id; ip = $ip; at = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  try {
+    $dir = Split-Path -Parent $script:IdentityFile
+    if (-not (Test-Path -LiteralPath $dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
+    $tmp = $script:IdentityFile + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $script:IdentityFile -Force
+  } catch {}
+  Log "app identity rotated for ip '$ip': $id"
+  return $id
+}
+
+function Clear-AppIdentity {
+  try { Remove-Item -LiteralPath $script:IdentityFile -Force -ErrorAction SilentlyContinue } catch {}
+  Log 'app identity cleared; next launch regenerates it'
+}
 
 function Stop-TunnelCleanup {
   # taskkill /F gives a rotation no chance to run its own teardown; restore the
@@ -530,7 +561,12 @@ function Start-StatusProbe {
         } catch { $gw = 'down' }
       }
     } catch {}
-    [pscustomobject]@{ warp = $warp; wgcf = $wgcf; active = $active; gateway = $gw }
+    $ip = ''
+    try {
+      $trace = & curl.exe -s --noproxy '*' --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+      foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
+    } catch {}
+    [pscustomobject]@{ warp = $warp; wgcf = $wgcf; active = $active; gateway = $gw; ip = $ip }
   })
   $null = $ps.AddArgument($cli)
   $null = $ps.AddArgument($stateFile)
@@ -547,7 +583,18 @@ function Poll-StatusProbe {
     if ($res.Count -gt 0 -and $res[0]) {
       $r = $res[0]
       $script:GatewayState = [string]$r.gateway
-      $lblStatus.Text = "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)"
+      $newIp = [string]$r.ip
+      if ($newIp -and $newIp -ne $script:EgressIp) {
+        $script:EgressIp = $newIp
+        Get-AppIdentity | Out-Null
+      }
+      $idShort = ''
+      try {
+        if (Test-Path -LiteralPath $script:IdentityFile) {
+          $idShort = ([string](Get-Content -LiteralPath $script:IdentityFile -Raw | ConvertFrom-Json).id) -replace '^warpid_', ''
+        }
+      } catch {}
+      $lblStatus.Text = "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)    ID: $idShort"
     }
   } catch {
     Log "status probe failed: $($_.Exception.Message)"
@@ -735,9 +782,15 @@ $bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
 $bRelaunch = New-Btn 'Relaunch' 270 218 110 28
 $bRelaunch.Add_Click({ Relaunch-App })
 
+$bNewId = New-Btn 'New ID' 390 218 110 28
+$bNewId.Add_Click({
+  Clear-AppIdentity
+  Start-Engine @('warp-fresh', (Get-SelectedModel)) 'rotate identity and block'
+})
+
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
-                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect)
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId)
 
 $bCancel = New-Btn 'Cancel' 20 218 100 28
 $bCancel.Add_Click({

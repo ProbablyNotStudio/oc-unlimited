@@ -487,7 +487,10 @@ function Test-SystemBlock([string]$model) {
   # probe from being routed through the user's long-running background service
   # (which would ignore our env and use the real DB anyway).
   $probeDir = Join-Path ([IO.Path]::GetTempPath()) 'oc-unlimited-probe'
-  $probeDb = Join-Path $probeDir 'probe.db'
+  # A synthetic app-only identity is carried in from the panel and isolates
+  # the throwaway CLI state. It is never written to the system or shared DB.
+  $hwid = [string]$env:OC_WARP_HWID
+  $probeDb = if ($hwid -match '^[\w-]{1,64}$') { Join-Path $probeDir ('probe-' + $hwid + '.db') } else { Join-Path $probeDir 'probe.db' }
   $oldDb = $env:OPENCODE_DB
   $o = ''
   $dropProbeDb = {
@@ -515,12 +518,26 @@ function Test-SystemBlock([string]$model) {
     $stem = Join-Path $env:TEMP ('oc-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
     $outF = $stem + '.out'
     $errF = $stem + '.err'
+    # Direct egress: when WARP is in SOCKS proxy mode the plain CLI would go
+    # out on the host route and fail. Hand the child process the loopback proxy
+    # via env only - never set a system-wide proxy.
+    $oldHttp = $env:HTTP_PROXY
+    $oldHttps = $env:HTTPS_PROXY
+    $oldNo = $env:NO_PROXY
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 6
+    if ("$settings" -match '(?im)Mode:\s*\S*Proxy') {
+      # WARP's loopback port accepts HTTP CONNECT as well as SOCKS5; the opencode
+      # CLI (Bun/undici) only understands the HTTP form.
+      $env:HTTP_PROXY = 'http://127.0.0.1:40000'
+      $env:HTTPS_PROXY = 'http://127.0.0.1:40000'
+      $env:NO_PROXY = ''
+    }
     try {
       $p = Start-Process -FilePath $exe -ArgumentList @('run', '--standalone', '--archived', '-m', ("opencode/" + $model), '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $outF -RedirectStandardError $errF
-      if (-not $p.WaitForExit(60000)) {
+      if (-not $p.WaitForExit(120000)) {
         try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
-        Write-Warn 'probe timed out after 60s; rotating the block'
+        Write-Warn 'probe timed out after 120s; rotating the block'
         $o = ''
       } else {
         $o = ''
@@ -530,6 +547,9 @@ function Test-SystemBlock([string]$model) {
       }
     } finally {
       try { Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue } catch {}
+      if ($null -eq $oldHttp) { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $oldHttp }
+      if ($null -eq $oldHttps) { Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $oldHttps }
+      if ($null -eq $oldNo) { Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue } else { $env:NO_PROXY = $oldNo }
     }
   } catch {} finally {
     if ($null -eq $oldDb) { Remove-Item Env:\OPENCODE_DB -ErrorAction SilentlyContinue }

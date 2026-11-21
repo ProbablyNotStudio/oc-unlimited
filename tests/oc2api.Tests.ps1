@@ -5380,6 +5380,24 @@ Describe 'WARP connection build' {
     $fn | Should Match 'Start-Engine @\(''test'', \$Model\)'
   }
 
+  It 'rotates a synthetic app-only identity with the egress IP' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'app-identity\.json'
+    $p | Should Match 'function Get-AppIdentity'
+    $p | Should Match 'function Clear-AppIdentity'
+    $p | Should Match 'warpid_'
+    $runner = [regex]::Match($p, 'function New-Runner(?s).*?\n\}').Value
+    $runner | Should Match 'set OC_WARP_HWID='
+    $p | Should Match '\^ip=\(\.\+\)\$'
+    $p | Should Match '\$script:EgressIp'
+    $p | Should Match "New-Btn 'New ID'"
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Test-SystemBlock(?s).*?\n\}').Value
+    $fn | Should Match '\$env:OC_WARP_HWID'
+    $fn | Should Match 'probe-'
+    $fn | Should Match '\$hwid'
+  }
+
   It 'relaunches the panel from a button' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Relaunch-App'
@@ -5409,10 +5427,14 @@ Describe 'WARP connection build' {
   It 'bounds the block probe so rotation cannot hang on one cycle' {
     $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
     $fn = [regex]::Match($oc, 'function Test-SystemBlock(?s).*?\n\}').Value
-    $fn | Should Match 'WaitForExit\(60000\)'
+    $fn | Should Match 'WaitForExit\(120000\)'
     $fn | Should Match 'taskkill\.exe /T /F'
-    $fn | Should Match 'probe timed out after 60s'
+    $fn | Should Match 'probe timed out after 120s'
     $fn | Should Not Match '2>&1 \| Out-String'
+    # Direct CLI egress follows the app-only WARP proxy without system changes.
+    $fn | Should Match "'http://127\.0\.0\.1:40000'"
+    $fn | Should Match '\$env:HTTPS_PROXY = ' 
+    $fn | Should Match '\$oldHttps = \$env:HTTPS_PROXY'
   }
 
   It 'holds the route supervisor down after an explicit disconnect' {

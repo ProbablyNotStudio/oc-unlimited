@@ -1,3 +1,9 @@
+## v1.13.66 - 2026-11-22
+
+- **Synthetic app-only identity that follows the egress IP.** The panel stores `wgcf-accounts/app-identity.json` with a `warpid_<16hex>` value regenerated whenever the observed egress IP changes; every engine child gets `OC_WARP_HWID=<id>` via its wrapper, and the engine uses it to isolate the throwaway probe DB. Nothing is written to the registry or system. A `New ID` button clears the identity and rotates the WARP block. The status line now shows `ID: <short>`.
+- **Fixed direct egress.** With WARP in SOCKS proxy mode the direct `opencode` CLI was going out on the host route (or failing with `UnsupportedProxyProtocol` when handed `socks5h://`). The probe now detects proxy mode and passes `http://127.0.0.1:40000` to the child via env only — WARP's loopback port accepts HTTP CONNECT and Bun/undici understands it. `warp-test deepseek-v4.1-flash-free` now returns `429` in ~7s instead of `ERR` in ~86s. Probe timeout raised to 120s so a slow but real answer is not killed.
+- Tests: 508/0 Pester, doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.65 - 2026-11-22
 
 - **Two labelled model pickers.** Row 1 is `MODEL (direct opencode provider)` with `opencode/<model>` items and its Test Model button; row 2 is `MODEL (unlimited WARP gateway)` with `opencode-unlimited/<model>` items and a second Test Model button that runs the engine's gateway `test` command. The gateway list comes from live `/v1/models`, falling back to `models.txt`; provider prefixes make the two unmistakable. Connection buttons below stay on the direct model.
