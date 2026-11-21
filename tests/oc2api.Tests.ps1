@@ -5198,6 +5198,51 @@ Describe 'WARP connection build' {
     $c | Should Match 'oc-unlimited-warp\.ps1'
     $c | Should Match '-WindowStyle Hidden'
   }
+
+  It 'kills the whole process tree on cancel and exit' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'taskkill\.exe /T /F /PID'
+    $p | Should Not Match 'Stop-Process -Id \$r\.Proc\.Id'
+  }
+
+  It 'throttles the status probe instead of polling every tick' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '\$script:StatusIntervalSec'
+    $fn = [regex]::Match($p, 'function Update-Status(?s).*?\n\}').Value
+    $fn | Should Match 'StatusIntervalSec'
+    $fn | Should Match 'warp-cli'
+  }
+
+  It 'uses the engine direct-probe command instead of inline command quoting' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $start = $p.IndexOf('function Test-DirectModel')
+    $next = $p.IndexOf('function Get-SelectedModel', $start)
+    $fn = $p.Substring($start, $next - $start)
+    $fn.Contains("Start-Engine @('warp-test', " + '$Model)') | Should Be $true
+    ($fn -match '\-Command') | Should Be $false
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-test' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Invoke-BlockProbe'
+  }
+
+  It 'uses a narrow error detector' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Not Match '\(\?i\)error\|failed\|429\|not available'
+    $p | Should Match '"type":"error"'
+  }
+
+  It 'does not clean a marker it never writes' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Remove-Runner(?s).*?\n\}').Value
+    $fn | Should Not Match "'\.start'"
+  }
+
+  It 'reports a crashed or failed launcher instead of calling it finished' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $fn | Should Match 'ExitCode'
+    $fn | Should Match 'finished with an error'
+  }
 }
 
 Describe 'direct lane drain and WARP key fallback' {

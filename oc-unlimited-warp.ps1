@@ -88,8 +88,15 @@ function New-Runner([string[]]$CmdArgs) {
 
 function Remove-Runner($r) {
   if (-not $r) { return }
-  try { if (-not $r.Proc.HasExited) { Stop-Process -Id $r.Proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
-  foreach ($p in @($r.Wrapper, $r.Launcher, $r.Out, $r.Err, $r.Done, ($r.Wrapper + '.start'))) {
+  # The tracked process is wscript.exe. Killing it alone leaves the cmd.exe and
+  # powershell.exe children alive, so a cancelled rotation keeps swapping the
+  # tunnel. /T kills the entire tree.
+  try {
+    if (-not $r.Proc.HasExited) {
+      & taskkill.exe /T /F /PID $r.Proc.Id 2>$null | Out-Null
+    }
+  } catch {}
+  foreach ($p in @($r.Wrapper, $r.Launcher, $r.Out, $r.Err, $r.Done)) {
     if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
   }
 }
@@ -119,17 +126,25 @@ function Finish-Runner {
   if (-not $script:Runner) { return }
   $r = $script:Runner
   $msg = 'finished'
+  $bad = $false
+  try {
+    $code = $r.Proc.ExitCode
+    if ($code -ne 0) { $bad = $true }
+  } catch { $bad = $true }
   try {
     if (Test-Path -LiteralPath $r.Out) {
       $text = Get-Content -LiteralPath $r.Out -Raw -ErrorAction SilentlyContinue
       if ($text) { $txtOutput.AppendText($text); if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $txtOutput.AppendText("`r`n") } }
-      if ($text -match '(?i)error|failed|429|not available') { $msg = 'finished with an error' }
+      # Narrow markers only. A rotation log that mentions a burned account is
+      # not a failure; a JSON error object or an explicit engine error is.
+      if ($text -match '"type":"error"|Free usage limit reached|all upstream attempts failed|rotation exhausted|no clean block after|not available to the opencode client') { $bad = $true }
     }
     if (Test-Path -LiteralPath $r.Err) {
       $e = Get-Content -LiteralPath $r.Err -Raw -ErrorAction SilentlyContinue
-      if ($e) { $txtOutput.AppendText($e) }
+      if ($e -and $e.Trim()) { $txtOutput.AppendText($e); $bad = $true }
     }
-  } catch {}
+  } catch { $bad = $true }
+  if ($bad) { $msg = 'finished with an error' }
   $txtOutput.AppendText("--- $($script:BusyLabel): $msg ---`r`n")
   Log ("$($script:BusyLabel): $msg")
   Remove-Runner $r
@@ -140,27 +155,10 @@ function Finish-Runner {
 function Test-DirectModel([string]$Model) {
   if (-not $Model) { return }
   if ($script:Runner) { [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP'); return }
-  $exe = Get-DirectExe
-  $id = [guid]::NewGuid().ToString('N')
-  $out = Join-Path $env:TEMP ('oc-warp-test-' + $id + '.out')
-  $err = Join-Path $env:TEMP ('oc-warp-test-' + $id + '.err')
-  $done = Join-Path $env:TEMP ('oc-warp-test-' + $id + '.done')
-  $args = @('-NoProfile','-ExecutionPolicy','Bypass','-Command',
-    ('& "{0}" run --standalone --archived -m "opencode/{1}" --format json "ping"; if ($LASTEXITCODE -eq 0) {{ "OK" }} else {{ "FAIL" }}' -f $exe, $Model))
-  $line = 'powershell.exe ' + (($args | ForEach-Object { '"' + ([string]$_).Replace('"','""') + '"' }) -join ' ') +
-    ' 1> "' + $out + '" 2> "' + $err + '"' + "`r`n" + ('echo done> "' + $done + '"') + "`r`n"
-  $wrapper = Join-Path $env:TEMP ('oc-warp-test-' + $id + '.cmd')
-  [IO.File]::WriteAllText($wrapper, $line, (Get-AnsiEncoding))
-  $launcher = New-HiddenLauncher $wrapper
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = 'wscript.exe'; $psi.Arguments = '"' + $launcher + '"'
-  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-  $proc = [System.Diagnostics.Process]::Start($psi)
-  $script:Runner = [pscustomobject]@{ Proc = $proc; Wrapper = $wrapper; Launcher = $launcher; Out = $out; Err = $err; Done = $done }
-  $script:BusyLabel = "test opencode/$Model"
-  $txtOutput.Clear() | Out-Null
-  $txtOutput.AppendText("testing direct provider opencode/$Model ...`r`n")
-  Log "test: opencode/$Model"
+  # The engine owns the direct probe (warp-test -> Invoke-BlockProbe ->
+  # opencode run --standalone -m opencode/<model>). Reusing New-Runner avoids
+  # inline quoted commands, which cmd.exe corrupts on Windows PowerShell 5.1.
+  Start-Engine @('warp-test', $Model) "test opencode/$Model"
 }
 
 function Get-SelectedModel {
@@ -168,7 +166,13 @@ function Get-SelectedModel {
   return 'deepseek-v4.1-flash-free'
 }
 
+$script:StatusLastAt = [DateTimeOffset]::MinValue.ToUnixTimeSeconds()
+$script:StatusIntervalSec = 5
+
 function Update-Status {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($now -lt ($script:StatusLastAt + $script:StatusIntervalSec)) { return }
+  $script:StatusLastAt = $now
   $warp = 'unknown'
   try {
     $cli = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'

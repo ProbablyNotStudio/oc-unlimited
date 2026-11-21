@@ -10162,6 +10162,15 @@ switch ($cmd) {
     exit 0
   }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'warp-test' {
+    # Direct-provider probe: no gateway, no router. Used by the WARP
+    # Connection edition so its Test Model button exercises opencode/<model>.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $p = Invoke-BlockProbe $m
+    if ($p.Code -eq '200') { Write-Ok ("clean block for opencode/{0}" -f $p.Model); exit 0 }
+    Write-Err ("probe for opencode/{0}: {1}" -f $p.Model, $p.Code)
+    exit 3
+  }
   'desktop-unlock' {
     # Clear the OpenCode Desktop LOCAL free-limit lock (drafts.sqlite state
     # rows). That lock outlives the real upstream wall; this is UI state

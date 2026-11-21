@@ -1,3 +1,8 @@
+## v1.13.58 - 2026-11-21
+
+- **WARP Connection build hardened.** Cancel and window-close now use `taskkill /T /F` so the cmd/PowerShell children die with the launcher — a cancelled rotation can no longer keep swapping the tunnel. Status probing is throttled to 5s instead of spawning `warp-cli` every tick. The Test Model button uses the new engine `warp-test` command (`Invoke-BlockProbe` -> `opencode run --standalone -m opencode/<model>`) instead of inline quoted commands, which cmd.exe corrupted on PowerShell 5.1. Error detection is narrowed to real failure markers, the crashed-launcher exit code is reported, and the dead `.start` cleanup is gone. The `.cmd` entrypoint is CRLF.
+- Tests: 489/0 Pester (6 new), doc-drift 26/26, safe-patch GATE PASS. Engine `warp-test deepseek-v4.1-flash-free` returned `probe ... 429` exit 3 as expected; panel window zero stderr.
+
 ## v1.13.57 - 2026-11-21
 
 - **New WARP Connection edition (`OpenCode Unlimited WARP.cmd` -> `oc-unlimited-warp.ps1`).** A thin, connection-only panel that never starts the gateway, router, or gateway-hosted provider. Model list comes from `models.txt`; Test Model probes `opencode/<model>` directly, and Open OpenCode launches the direct provider. Connection controls cover Fresh WARP Block, Force WARP, wgcf Fresh/Register/Use, Connect WARP/wgcf, and WARP Diag.
