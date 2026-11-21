@@ -4802,7 +4802,9 @@ function Complete-FreeUsageResume {
   try {
     if ($script:FreeUsageResumeOut -and (Test-Path -LiteralPath $script:FreeUsageResumeOut)) {
       Copy-Item -LiteralPath $script:FreeUsageResumeOut -Destination (Join-Path $script:Root 'free-usage-resume-last.json') -Force -ErrorAction SilentlyContinue
-      if (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"error"','free usage limit','all upstream attempts failed' -Quiet -ErrorAction SilentlyContinue) {
+      if (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"skip"' -Quiet -ErrorAction SilentlyContinue) {
+        $summary = 'skipped (session is open in a client)'
+      } elseif (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"error"','free usage limit','all upstream attempts failed' -Quiet -ErrorAction SilentlyContinue) {
         $summary = 'finished with an error'
       } elseif (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern 'TASK DONE' -Quiet -ErrorAction SilentlyContinue) {
         $summary = 'finished (TASK DONE)'

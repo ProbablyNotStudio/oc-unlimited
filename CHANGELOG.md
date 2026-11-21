@@ -1,3 +1,9 @@
+## v1.13.54 - 2026-11-21
+
+- **The free-usage resume typed into whatever opencode window the user had open.** `Invoke-SessionResume` ran `opencode run -s <id> --auto --format json "<prompt>"` **without `--standalone`**, so the CLI attached to the shared background service instead of a private server. That is the same transport every interactive client uses, so the injected "Continue the task from where it stopped..." landed in the live session and was rendered in the user's own terminal. The repo already required `--standalone` for every scripted run (it is why the block probes are isolated); the resume was the one caller that skipped it. The args are now built by `New-SessionResumeArgs` and always include `--standalone`.
+- **A session an interactive client is holding is never resumed.** `Test-SessionHeldByInteractiveClient` reads the `opencode.exe` command lines and treats an explicitly attached client (`--server <url> -s ses_...`) as owning that session; servers (`serve`) and headless runs (`run`) are ignored. A held session is skipped before the gateway probe, costs no start, and reports `{"type":"skip",...}` on stdout so the panel logs `skipped (session is open in a client)` instead of a false "finished".
+- Tests: 471/0 Pester (5 new), doc-drift 26/26, safe-patch GATE PASS on all three files, live probe on this host detects the attached TUI session and ignores an unattached one.
+
 ## v1.13.53 - 2026-11-21
 
 - **Automatic rotation was a permanent no-op when the gateway rode the system WARP client.** `Get-RotationScope` only recognized a loopback app lane or an active wgcf tunnel. With app-only lanes on, `config.json.proxies = ["direct"]` and a connected WARP client it returned `none`, so every scheduler `wgcf-next`, `wgcf-fresh` and `warp-reset` printed "rotation skipped" and exited 0. The message-budget wall could never clear and egress recovery ended in a 300s timeout.

@@ -5134,4 +5134,49 @@ Describe 'model router chain' {
   }
 }
 
+Describe 'session resume isolation' {
+  It 'runs the resume on a private server, never the shared background service' {
+    $a = @(New-SessionResumeArgs -SessionId 'ses_abc123' -Message 'hello')
+    ($a -contains 'run') | Should Be $true
+    ($a -contains '--standalone') | Should Be $true
+    ($a -contains '-s') | Should Be $true
+    ($a -contains 'ses_abc123') | Should Be $true
+    ($a -contains '--auto') | Should Be $true
+    ($a -join ' ') | Should Match '--format json'
+    $a[$a.Count - 1] | Should Be 'hello'
+  }
+  It 'treats a session named on an interactive client command line as held' {
+    $lines = @(
+      '"C:\x\opencode.exe" serve --port 28895',
+      '"C:\x\opencode.exe" run --standalone -s ses_abc123 --auto --format json go',
+      '"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_abc123'
+    )
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines $lines | Should Be $true
+  }
+  It 'does not treat servers or headless runs as holding the session' {
+    $lines = @(
+      '"C:\x\opencode.exe" serve --port 28895 -s ses_abc123',
+      '"C:\x\opencode.exe" run --standalone -s ses_abc123 --auto'
+    )
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines $lines | Should Be $false
+  }
+  It 'ignores clients attached to a different session and empty input' {
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines @('"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_zzz') | Should Be $false
+    Test-SessionHeldByInteractiveClient -SessionId '' -CommandLines @('"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_abc123') | Should Be $false
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines @() | Should Be $false
+  }
+  It 'refuses a held session before probing the gateway and never calls opencode' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Invoke-SessionResume(?s).*?\n\}').Value
+    $fn | Should Match 'Test-SessionHeldByInteractiveClient'
+    $fn | Should Match 'New-SessionResumeArgs'
+    $fn | Should Not Match '& \$oc run'
+    $held = $fn.IndexOf('Test-SessionHeldByInteractiveClient -SessionId')
+    $gate = $fn.IndexOf('Start-Gateway')
+    $held | Should BeGreaterThan -1
+    $gate | Should BeGreaterThan -1
+    ($held -lt $gate) | Should Be $true
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

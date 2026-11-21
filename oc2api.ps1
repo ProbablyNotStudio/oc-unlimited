@@ -6460,6 +6460,48 @@ function Set-RouterBaseUrl([int]$Port) {
 # supplies the directory and id straight from the session DB. --auto clears
 # permissions that were not explicitly denied; --standalone is deliberately
 # omitted so the real session is continued instead of a throwaway probe DB.
+# A resume runs headless, but opencode's default transport is the shared
+# background service - the same one every interactive client is attached to. A
+# run without --standalone therefore lands in the live session and is rendered
+# in the user's own terminal as if they had typed it. Keep the resume on a
+# private server so it can only ever touch the database.
+function New-SessionResumeArgs {
+  param([string]$SessionId, [string]$Message)
+  return @('run', '--standalone', '-s', $SessionId, '--auto', '--format', 'json', $Message)
+}
+
+# Every opencode.exe command line on the box, so the caller can tell a client
+# holding a session from a server or a headless run.
+function Get-InteractiveClientCommandLines {
+  $lines = New-Object System.Collections.Generic.List[string]
+  try {
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction Stop)) {
+      $cl = [string]$p.CommandLine
+      if ($cl) { [void]$lines.Add($cl) }
+    }
+  } catch {}
+  return @($lines.ToArray())
+}
+
+# A session an interactive client is holding belongs to the user: the resumed
+# prompt would surface the moment they look at it, and the client is already
+# able to finish the turn itself. Only an explicitly attached client names the
+# session on its command line, so that is the whole signal. `serve` and `run`
+# are the server and headless paths - never a client.
+function Test-SessionHeldByInteractiveClient {
+  param([string]$SessionId, [string[]]$CommandLines)
+  if (-not $SessionId) { return $false }
+  $needle = [regex]::Escape($SessionId)
+  foreach ($cl in @($CommandLines)) {
+    if (-not $cl) { continue }
+    if ($cl -notmatch '(?i)opencode') { continue }
+    if ($cl -match '(?i)(^|[\s"])serve([\s"]|$)') { continue }
+    if ($cl -match '(?i)(^|[\s"])run([\s"]|$)') { continue }
+    if ($cl -match $needle) { return $true }
+  }
+  return $false
+}
+
 function Invoke-SessionResume {
   param([string]$Directory, [string]$SessionID, [string]$Message)
   if (-not $SessionID -or $SessionID -notmatch '^ses_[A-Za-z0-9_-]+$') {
@@ -6473,6 +6515,15 @@ function Invoke-SessionResume {
   if (-not $Message) {
     $Message = 'Continue the task from where it stopped. If it is not finished, keep working without asking questions. When it is done, give the final results of the task, then finish with exactly this line: TASK DONE'
   }
+  # Leave a session the user has open alone. The check runs before the gateway
+  # probe so a skip never costs a start.
+  if (Test-SessionHeldByInteractiveClient -SessionId $SessionID -CommandLines @(Get-InteractiveClientCommandLines)) {
+    Write-Info ("session {0} is open in an interactive client - not resuming" -f $SessionID)
+    # Console.Out bypasses the PowerShell pipeline, so the redirected stdout
+    # still carries the marker without polluting the return value.
+    [Console]::Out.WriteLine('{"type":"skip","reason":"session open in an interactive client"}')
+    return 0
+  }
   if (-not (Start-Gateway)) {
     Write-Err 'gateway is not ready; not resuming'
     return 1
@@ -6483,7 +6534,8 @@ function Invoke-SessionResume {
   $code = 1
   Push-Location -LiteralPath $Directory
   try {
-    & $oc run -s $SessionID --auto --format json $Message 2>&1 | Out-Host
+    $resumeArgs = New-SessionResumeArgs -SessionId $SessionID -Message $Message
+    & $oc @resumeArgs 2>&1 | Out-Host
     $code = [int]$LASTEXITCODE
   } finally { Pop-Location }
   if ($code -eq 0) { Write-Ok 'session resume finished' }
