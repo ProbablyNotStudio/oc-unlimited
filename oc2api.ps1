@@ -510,7 +510,27 @@ function Test-SystemBlock([string]$model) {
     }
     if (-not $reuse) { & $dropProbeDb }
     $env:OPENCODE_DB = $probeDb
-    $o = (& $exe run --standalone --archived -m ("opencode/" + $model) --format json 'a' 2>&1 | Out-String)
+    # Bound the probe. A hung `opencode run` used to wedge a whole rotation for
+    # minutes on cycle 1 with no further output and no way to advance.
+    $stem = Join-Path $env:TEMP ('oc-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+    $outF = $stem + '.out'
+    $errF = $stem + '.err'
+    try {
+      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--standalone', '--archived', '-m', ("opencode/" + $model), '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError $errF
+      if (-not $p.WaitForExit(60000)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+        Write-Warn 'probe timed out after 60s; rotating the block'
+        $o = ''
+      } else {
+        $o = ''
+        foreach ($f in @($outF, $errF)) {
+          try { $o += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {}
+        }
+      }
+    } finally {
+      try { Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue } catch {}
+    }
   } catch {} finally {
     if ($null -eq $oldDb) { Remove-Item Env:\OPENCODE_DB -ErrorAction SilentlyContinue }
     else { $env:OPENCODE_DB = $oldDb }
@@ -10244,6 +10264,10 @@ switch ($cmd) {
   }
   'warp-diag' { Show-WarpDiag; exit 0 }
   'lane-connect' {
+    # A disconnect hold means "stay down until I reconnect". Any explicit
+    # connect clears it so the route supervisor can work again.
+    $hold = Join-Path $wgcfDir 'disconnect-hold.json'
+    if (Test-Path -LiteralPath $hold) { Remove-Item -LiteralPath $hold -Force -ErrorAction SilentlyContinue }
     # Optional first arg picks the lane; default is the system WARP client.
     # -SystemImpact is the explicit opt-in for touching the whole system
     # (WireGuard route, warp-cli mode, CloudflareWARP service).
@@ -10345,6 +10369,11 @@ switch ($cmd) {
       }
       Stop-WgcfWireGuardTunnel
       Write-WgcfState '' $method
+      # Hold the route supervisor off until the user explicitly reconnects;
+      # otherwise it sees the lost egress and reconnects WARP behind our back.
+      $hold = Join-Path $wgcfDir 'disconnect-hold.json'
+      $holdObj = [pscustomobject]@{ enabled = $true; expiresAt = ([DateTimeOffset]::Now.ToUnixTimeSeconds() + 1800) }
+      [IO.File]::WriteAllText($hold, ($holdObj | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
       $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
       if (Test-Path $warp) { & $warp --accept-tos disconnect *>$null 2>&1 }
       Write-Ok 'disconnected: app lane stopped, wgcf tunnel removed, WARP client disconnected'

@@ -111,6 +111,20 @@ function Test-WgcfLaneActive {
   } catch { return $false }
 }
 
+# The panel's Disconnect button writes this hold so the supervisor does not
+# immediately restore WARP after an explicit teardown. It expires on its own
+# and is removed by any Connect command.
+function Test-DisconnectHold {
+  $p = Join-Path $Root 'wgcf-accounts\disconnect-hold.json'
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try {
+    $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not [bool]$j.enabled) { return $false }
+    if ($j.expiresAt -and ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -ge [int64]$j.expiresAt) { return $false }
+    return $true
+  } catch { return $false }
+}
+
 # The usque lane needs CloudflareWARP stopped (its WFP filter blocks MASQUE
 # sockets). While it owns egress the supervisor must not reconnect WARP; a
 # missing state file, disabled flag, or any dead exit means "not active".
@@ -895,6 +909,16 @@ try {
       continue
     }
     $script:RotationLogAt = $null
+
+    if (Test-DisconnectHold) {
+      if (-not $script:DisconnectHoldLogAt -or ((Get-Date) - $script:DisconnectHoldLogAt).TotalSeconds -ge 60) {
+        Write-RouteLog 'disconnect hold active; route supervisor staying down'
+        $script:DisconnectHoldLogAt = Get-Date
+      }
+      Start-Sleep -Seconds $PollSeconds
+      continue
+    }
+    $script:DisconnectHoldLogAt = $null
 
     # Explicit wgcf handoff: CloudflareWARP was deliberately stopped so its WFP
     # filter cannot block the WireGuard peers. Do not reconnect behind it.

@@ -1,3 +1,10 @@
+## v1.13.64 - 2026-11-22
+
+- **Bounded the block probe so Force WARP cannot hang on one cycle.** `Test-SystemBlock` used `opencode run ... | Out-String` with no timeout; a stuck probe wedged rotation at cycle 1 indefinitely. It now uses a redirected `Start-Process`, waits at most 60s, tree-kills on timeout and returns `ERR` so the cycle rotates. No more silent multi-minute stalls.
+- **Disconnect stays disconnected.** `disconnect` now writes `wgcf-accounts/disconnect-hold.json` (30-minute expiry); `warp-failover.ps1` sees the hold and stops restoring WARP behind the button's back. Any `lane-connect` clears the hold. Verified live: after disconnect with the refreshed supervisor, WARP stayed Disconnected past the 3-strike (~30s) window and the route log showed `disconnect hold active`.
+- Tests: 505/0 Pester, doc-drift 26/26, safe-patch syntax/encoding check PASS. The full gate hook's models-selftest step hung after promote again on this host; Pester/library steps passed first.
+- Note: the route supervisor must be restarted once to load the new hold check; an already-running copy keeps reconnecting.
+
 ## v1.13.63 - 2026-11-22
 
 - **Open OpenCode reuses the OC Unlimited TUI instead of forking a new one.** If an `opencode --server ... -s ses_...` client with a window is already running, the button restores and focuses that window and creates no new session. If none is open, it attaches a fresh session to the same High service from `high-service.json` (starting the service if needed), registers the session in `high-sessions.json`, and launches the TUI with `--server ... -s <sid>`. No private service per click.

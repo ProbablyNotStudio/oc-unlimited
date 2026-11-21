@@ -5383,6 +5383,28 @@ Describe 'WARP connection build' {
     $p | Should Match 'Update-BusyUi'
   }
 
+  It 'bounds the block probe so rotation cannot hang on one cycle' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Test-SystemBlock(?s).*?\n\}').Value
+    $fn | Should Match 'WaitForExit\(60000\)'
+    $fn | Should Match 'taskkill\.exe /T /F'
+    $fn | Should Match 'probe timed out after 60s'
+    $fn | Should Not Match '2>&1 \| Out-String'
+  }
+
+  It 'holds the route supervisor down after an explicit disconnect' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $disc = [regex]::Match($oc, "'disconnect' \{(?s).*?\n  \}").Value
+    $disc | Should Match 'disconnect-hold\.json'
+    $disc | Should Match 'expiresAt'
+    $lane = [regex]::Match($oc, "'lane-connect' \{(?s).*?\n  \}").Value
+    $lane | Should Match 'disconnect-hold\.json'
+    $lane | Should Match 'Remove-Item'
+    $wf = Get-Content -LiteralPath (Join-Path $script:repoRoot 'warp-failover.ps1') -Raw
+    $wf | Should Match 'function Test-DisconnectHold'
+    $wf | Should Match 'disconnect hold active; route supervisor staying down'
+  }
+
   It 'disconnects every lane from one button' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match "New-Btn 'Disconnect'"
