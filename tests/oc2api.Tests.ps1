@@ -5298,13 +5298,14 @@ Describe 'WARP connection build' {
     $p | Should Match 'function Test-Admin'
     $p | Should Match '-Verb RunAs'
     $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
-    # opencode v2 only accepts -m/--model on the run and mini subcommands;
-    # the old bare `opencode -m` printed help and exited, opening nothing.
-    $fn | Should Match 'Start-Process -FilePath \$exe -ArgumentList @\(''mini'', ''-m'''
+    # Plain `opencode` opens the full TUI. v2 has no top-level model flag;
+    # the model is chosen in the TUI, not on the command line.
+    $fn | Should Match 'Start-Process -FilePath \$exe -WorkingDirectory \$folder -PassThru'
+    $fn | Should Not Match '-ArgumentList'
+    $fn | Should Not Match "'mini'"
     $fn | Should Match 'Test-Admin'
     $fn | Should Not Match 'explorer\.exe'
     $fn | Should Not Match 'oc-warp-open-'
-    $fn | Should Not Match '"\$exe`" -m'
   }
 
   It 'survives an abandoned mutex from a crashed panel' {

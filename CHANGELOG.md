@@ -1,3 +1,7 @@
+## v1.13.62 - 2026-11-22
+
+- **Open OpenCode (direct) now opens the full TUI.** It launches plain `opencode` in its own elevated console window (window title `OpenCode`) instead of `opencode mini -m ...`. opencode v2 has no top-level model flag, so the model is picked inside the TUI; Test Model still uses the combo selection. Verified by a real button click: child parent = panel PID, `elevated=True`, no CLI flags.
+
 ## v1.13.61 - 2026-11-22
 
 - **Ongoing work is visible.** A `WORKING: <label> | Ns | N output lines` line replaces the hint while a command runs; all action buttons grey out and only Cancel stays clickable. The line is driven by the existing 1s timer and reverts to the hint when the runner finishes or is cancelled.

@@ -340,15 +340,14 @@ function Get-SelectedModel {
 function Start-OpenCode {
   $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
   $exe = Get-DirectExe
-  $model = Get-SelectedModel
   # The panel already self-elevates, so this child inherits the High token.
-  # opencode v2 only accepts -m on the run/mini subcommands; bare `opencode -m`
-  # printed help and exited, which is why the button appeared to do nothing.
+  # Plain `opencode` opens the full TUI; v2 has no top-level model flag, so the
+  # model is chosen inside the TUI (Test Model still uses the combo selection).
   try {
     if (-not (Test-Admin)) { throw 'panel is not elevated; relaunch OpenCode Unlimited WARP as administrator' }
     if ($exe -ne 'opencode' -and -not (Test-Path -LiteralPath $exe)) { throw "opencode.exe not found: $exe" }
-    $proc = Start-Process -FilePath $exe -ArgumentList @('mini', '-m', "opencode/$model") -WorkingDirectory $folder -PassThru -ErrorAction Stop
-    Log "open opencode/$model (mini, elevated pid $($proc.Id))"
+    $proc = Start-Process -FilePath $exe -WorkingDirectory $folder -PassThru -ErrorAction Stop
+    Log "open opencode (full TUI, elevated pid $($proc.Id))"
   } catch {
     Log "open failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
