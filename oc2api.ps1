@@ -3159,6 +3159,14 @@ function Wgcf-TestAccount {
   $totalAttempts = $maxAttempts + $rerollBudget
 
   for ($attempt = 0; $attempt -lt $totalAttempts; $attempt++) {
+    # A rotation can run for minutes across many accounts and port retries. The
+    # start-of-sweep drain cannot see a turn the user begins halfway through, so
+    # re-check right before every tunnel install. Returning BUSY (not ACT/NET)
+    # keeps the account's strike history intact and lets the caller defer.
+    if (Test-DirectCliBusy) {
+      Write-Warn ("  ${name}: direct CLI mid-turn - deferring tunnel install")
+      return [pscustomobject]@{ Code = 'BUSY'; Method = $mode }
+    }
     $endpoint = Get-WgcfRetryEndpoint -PeerHost $hostPart -Attempt $attempt -Ports $ports
     $activated = $false
     $actSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3595,6 +3603,7 @@ function Reset-WarpBlockWgcf {
       Record-AccountAttempt $preName $code $pfx
       if ($code -eq '200') { $success = $true; break }
       if ($code -eq 'MODEL') { $stop = $true; break }
+      if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
       if ($code -eq '429') {
         Record-AccountBurn $preName $Model $code
         $burned[$preName] = $true
@@ -3701,6 +3710,7 @@ function Reset-WarpBlockWgcf {
     if ($code -eq '200') { $success = $true; break }
     if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
     if ($code -eq 'MODEL') { $stop = $true; break }
+    if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
     if ($code -eq '429') {
       Record-AccountBurn $d.Name $Model $code
       $burned[$d.Name] = $true
@@ -3796,6 +3806,7 @@ function Reset-WarpBlockWgcf {
         if ($code -eq '200') { $success = $true; break }
         if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
         if ($code -eq 'MODEL') { $stop = $true; break }
+        if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
         if ($code -eq '429') {
       Record-AccountBurn $d.Name $Model $code
       $burned[$d.Name] = $true
@@ -4825,6 +4836,7 @@ function Wgcf-Audit {
       elseif ($code -eq 'NET') { $dead++; $netAccounts += $d.Name }
       elseif ($code -eq 'ACT') { $dead++ }
       elseif ($code -eq 'MODEL') { Write-Warn 'audit: model unavailable - stopping'; break }
+      elseif ($code -eq 'BUSY') { Write-Warn 'audit: direct CLI mid-turn - stopping'; break }
     } finally { Exit-WgcfTunnelLock }
   }
 

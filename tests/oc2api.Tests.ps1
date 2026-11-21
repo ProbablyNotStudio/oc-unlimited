@@ -1861,6 +1861,23 @@ Describe 'gateway lane-drain gate' {
     $rot | Should Match "eq 'direct-busy'"
     $rot | Should Match 'direct CLI mid-turn'
   }
+  It 're-checks the direct CLI before every tunnel install' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wgcf-TestAccount(?s).*?\n\}').Value
+    $fn | Should Match 'Test-DirectCliBusy'
+    $fn | Should Match 'direct CLI mid-turn'
+    $fn | Should Match "Code = 'BUSY'"
+    # The guard must sit inside the per-attempt loop, not just at function entry.
+    $loop = [regex]::Match($fn, 'for \(\$attempt = 0;(?s).*?\n  \}').Value
+    $loop | Should Match 'Test-DirectCliBusy'
+  }
+  It 'treats BUSY as a defer signal in every Wgcf-TestAccount caller' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $busy = ([regex]::Matches($oc, "code -eq 'BUSY'")).Count
+    # pre-pass, serial scan, grow batch, audit
+    $busy | Should BeGreaterThan 2
+    $oc | Should Match "BUSY.*deferring"
+  }
   It 'never resets WARP keys while the direct CLI is mid-turn' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
     $warp = [regex]::Match($oc, 'function Reset-WarpBlock(?s).*?\n\}').Value
@@ -5157,6 +5174,29 @@ Describe 'model router chain' {
   It 'drops quarantine entries for models no longer in the chain' {
     $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
     $r | Should Match 'delete .+\.models\['
+  }
+}
+
+Describe 'WARP connection build' {
+  It 'uses the direct opencode provider and never the gateway' {
+    $root = Join-Path $script:repoRoot 'oc-unlimited-warp.ps1'
+    Test-Path $root | Should Be $true
+    $p = Get-Content -LiteralPath $root -Raw
+    $p | Should Match 'opencode/\$Model|opencode/'' \+'
+    $p | Should Match 'Start-Engine @\(''fresh'', \(Get-SelectedModel\)'
+    $p | Should Match 'Start-Engine @\(''warp-force'''
+    $p | Should Match 'Start-Engine @\(''wgcf-next'''
+    $p | Should Match 'Start-Engine @\(''lane-connect'''
+    $p | Should Not Match 'opencode-unlimited'
+    $p | Should Not Match 'Start-Gateway'
+    $p | Should Not Match '8080|8083'
+  }
+  It 'has a hidden entrypoint' {
+    $cmd = Join-Path $script:repoRoot 'OpenCode Unlimited WARP.cmd'
+    Test-Path $cmd | Should Be $true
+    $c = Get-Content -LiteralPath $cmd -Raw
+    $c | Should Match 'oc-unlimited-warp\.ps1'
+    $c | Should Match '-WindowStyle Hidden'
   }
 }
 

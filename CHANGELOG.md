@@ -1,3 +1,9 @@
+## v1.13.57 - 2026-11-21
+
+- **New WARP Connection edition (`OpenCode Unlimited WARP.cmd` -> `oc-unlimited-warp.ps1`).** A thin, connection-only panel that never starts the gateway, router, or gateway-hosted provider. Model list comes from `models.txt`; Test Model probes `opencode/<model>` directly, and Open OpenCode launches the direct provider. Connection controls cover Fresh WARP Block, Force WARP, wgcf Fresh/Register/Use, Connect WARP/wgcf, and WARP Diag.
+- **Rotation now re-checks the direct CLI before every tunnel install.** v1.13.56 checked only at sweep start; a turn begun mid-rotation was still cut. `Wgcf-TestAccount` returns `BUSY` before each install, and all four callers treat it as defer rather than account failure. Combined with the existing start-of-sweep drain and the WARP key-reset guard, no tunnel swap or key reset can cut a live direct turn.
+- Tests: 483/0 Pester (3 new), doc-drift 26/26, safe-patch GATE PASS. Real-window check: 760x560, all 13 controls exposed, zero stderr; direct Test Model click logged and finished cleanly.
+
 ## v1.13.56 - 2026-11-21
 
 - **Rotation no longer cuts the direct `opencode` CLI mid-turn.** The gateway monitor cannot see a direct client, so the idle gate used to call a lane busy with a streaming TUI idle. `tools/direct-cli-busy.py` reads `opencode.db` read-only and reports unfinished assistant rows (or queued user turns) on provider `opencode`. `Wait-LaneIdle` now polls it, returns a distinct `direct-busy`, and `Reset-WarpBlockWgcf` / `Reset-WarpBlock` both defer the tunnel swap and the WARP key reset while that turn is live — including forced rotations. No more `ECONNRESET` when a clean block activates.
