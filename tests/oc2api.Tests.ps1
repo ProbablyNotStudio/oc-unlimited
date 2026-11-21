@@ -5298,10 +5298,15 @@ Describe 'WARP connection build' {
     $p | Should Match 'function Test-Admin'
     $p | Should Match '-Verb RunAs'
     $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
-    # Plain `opencode` opens the full TUI. v2 has no top-level model flag;
-    # the model is chosen in the TUI, not on the command line.
-    $fn | Should Match 'Start-Process -FilePath \$exe -WorkingDirectory \$folder -PassThru'
-    $fn | Should Not Match '-ArgumentList'
+    # Reuse the OC Unlimited TUI when one is open; otherwise attach to the
+    # same High service with a fresh session instead of forking a new server.
+    $fn | Should Match 'Get-CimInstance Win32_Process -Filter "Name=''opencode.exe''"'
+    $fn | Should Match '-s\\s\+ses_'
+    $fn | Should Match '\[WarpTrayWin32\]::ShowWindow'
+    $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'
+    $fn | Should Match 'high-service\.json'
+    $fn | Should Match 'Register-HighSession'
+    $fn | Should Match "-ArgumentList @\('--server'"
     $fn | Should Not Match "'mini'"
     $fn | Should Match 'Test-Admin'
     $fn | Should Not Match 'explorer\.exe'

@@ -1,3 +1,8 @@
+## v1.13.63 - 2026-11-22
+
+- **Open OpenCode reuses the OC Unlimited TUI instead of forking a new one.** If an `opencode --server ... -s ses_...` client with a window is already running, the button restores and focuses that window and creates no new session. If none is open, it attaches a fresh session to the same High service from `high-service.json` (starting the service if needed), registers the session in `high-sessions.json`, and launches the TUI with `--server ... -s <sid>`. No private service per click.
+- Tests: 503/0 Pester, doc-drift 26/26, safe-patch GATE PASS. Real click with an existing visible TUI: logged `reuse existing OpenCode window`, zero new clients. Fresh click with no visible window: opened `ses_85f1d345fe48` on shared port 28895.
+
 ## v1.13.62 - 2026-11-22
 
 - **Open OpenCode (direct) now opens the full TUI.** It launches plain `opencode` in its own elevated console window (window title `OpenCode`) instead of `opencode mini -m ...`. opencode v2 has no top-level model flag, so the model is picked inside the TUI; Test Model still uses the combo selection. Verified by a real button click: child parent = panel PID, `elevated=True`, no CLI flags.

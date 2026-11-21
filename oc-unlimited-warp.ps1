@@ -337,17 +337,81 @@ function Get-SelectedModel {
   return 'deepseek-v4.1-flash-free'
 }
 
+function Register-HighSession([string]$SessionId, [int]$Port) {
+  # Same map the OC Unlimited panel writes, so the phone bridge can post into
+  # a TUI this panel opens as well as one the main panel opens.
+  $dir = Join-Path $env:LOCALAPPDATA 'oc-unlimited'
+  $path = Join-Path $dir 'high-sessions.json'
+  $map = @{}
+  try {
+    if (Test-Path -LiteralPath $path) {
+      foreach ($p in (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).PSObject.Properties) { $map[$p.Name] = $p.Value }
+    }
+  } catch {}
+  $map[$SessionId] = [pscustomobject]@{ port = $Port; at = [DateTime]::UtcNow.ToString('o') }
+  $cutoff = [DateTime]::UtcNow.AddDays(-7)
+  foreach ($k in @($map.Keys)) {
+    $at = $null
+    try { $at = [datetime]::Parse([string]$map[$k].at).ToUniversalTime() } catch {}
+    if (-not $at -or $at -lt $cutoff) { $map.Remove($k) }
+  }
+  try {
+    [IO.Directory]::CreateDirectory($dir) | Out-Null
+    [IO.File]::WriteAllText($path, ($map | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
 function Start-OpenCode {
   $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
   $exe = Get-DirectExe
-  # The panel already self-elevates, so this child inherits the High token.
-  # Plain `opencode` opens the full TUI; v2 has no top-level model flag, so the
-  # model is chosen inside the TUI (Test Model still uses the combo selection).
   try {
     if (-not (Test-Admin)) { throw 'panel is not elevated; relaunch OpenCode Unlimited WARP as administrator' }
     if ($exe -ne 'opencode' -and -not (Test-Path -LiteralPath $exe)) { throw "opencode.exe not found: $exe" }
-    $proc = Start-Process -FilePath $exe -WorkingDirectory $folder -PassThru -ErrorAction Stop
-    Log "open opencode (full TUI, elevated pid $($proc.Id))"
+
+    # Reuse the OC Unlimited TUI if one is already open. It is attached to the
+    # shared High service and its session; a second window would fork a new
+    # session and make the two panels disagree about what is running.
+    $clients = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" | Where-Object {
+      $_.CommandLine -match '--server' -and $_.CommandLine -match '-s\s+ses_'
+    })
+    foreach ($c in $clients) {
+      $existing = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
+      if ($existing -and $existing.MainWindowHandle -ne [IntPtr]::Zero) {
+        [void][WarpTrayWin32]::ShowWindow($existing.MainWindowHandle, 9)
+        [void][WarpTrayWin32]::SetForegroundWindow($existing.MainWindowHandle)
+        try { Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::AppActivate([int]$c.ProcessId) } catch {}
+        Log "reuse existing OpenCode window (pid $($c.ProcessId)); no new session"
+        return
+      }
+    }
+
+    # No live window: open a new one on the same High service OC Unlimited uses.
+    $cfgPath = Join-Path $env:LOCALAPPDATA 'oc-unlimited\high-service.json'
+    $cfg = $null
+    try { if (Test-Path -LiteralPath $cfgPath) { $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json } } catch {}
+    $port = if ($cfg -and $cfg.port) { [int]$cfg.port } else { 0 }
+    if (-not $port) { throw 'OC Unlimited high-service.json has no port; run the main panel once' }
+    $alive = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+    if (-not $alive) {
+      $old = $env:OPENCODE_PASSWORD
+      $env:OPENCODE_PASSWORD = [string]$cfg.password
+      try {
+        Start-Process -FilePath $exe -ArgumentList @('serve', '--port', ([string]$port)) -WindowStyle Hidden -WorkingDirectory $folder -ErrorAction Stop | Out-Null
+        for ($i = 0; $i -lt 40 -and -not $alive; $i++) {
+          Start-Sleep -Milliseconds 250
+          $alive = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+        }
+      } finally { $env:OPENCODE_PASSWORD = $old }
+      if (-not $alive) { throw "OC Unlimited High service did not start on port $port" }
+    }
+    $sid = 'ses_' + ([guid]::NewGuid().ToString('N').Substring(0, 12))
+    Register-HighSession $sid $port
+    $old = $env:OPENCODE_PASSWORD
+    $env:OPENCODE_PASSWORD = [string]$cfg.password
+    try {
+      $proc = Start-Process -FilePath $exe -ArgumentList @('--server', ("http://127.0.0.1:$port"), '-s', $sid) -WorkingDirectory $folder -PassThru -ErrorAction Stop
+    } finally { $env:OPENCODE_PASSWORD = $old }
+    Log "open opencode/$sid on shared High service :$port (elevated pid $($proc.Id))"
   } catch {
     Log "open failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
