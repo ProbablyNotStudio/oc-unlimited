@@ -5293,12 +5293,18 @@ Describe 'WARP connection build' {
     $p | Should Match 'models\.txt'
   }
 
-  It 'self-elevates the panel and opens the TUI de-elevated' {
+  It 'self-elevates the panel and opens the TUI on the same elevated token' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Test-Admin'
     $p | Should Match '-Verb RunAs'
-    $p | Should Match 'explorer\.exe'
-    $p | Should Match 'oc-warp-open-'
+    $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
+    # opencode v2 only accepts -m/--model on the run and mini subcommands;
+    # the old bare `opencode -m` printed help and exited, opening nothing.
+    $fn | Should Match 'Start-Process -FilePath \$exe -ArgumentList @\(''mini'', ''-m'''
+    $fn | Should Match 'Test-Admin'
+    $fn | Should Not Match 'explorer\.exe'
+    $fn | Should Not Match 'oc-warp-open-'
+    $fn | Should Not Match '"\$exe`" -m'
   }
 
   It 'survives an abandoned mutex from a crashed panel' {

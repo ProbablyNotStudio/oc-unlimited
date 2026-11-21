@@ -337,14 +337,14 @@ function Start-OpenCode {
   $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
   $exe = Get-DirectExe
   $model = Get-SelectedModel
-  # The panel is elevated for tunnel work. Explorer starts the TUI with the
-  # logged-on user's medium token, so OpenCode never runs as admin.
+  # The panel already self-elevates, so this child inherits the High token.
+  # opencode v2 only accepts -m on the run/mini subcommands; bare `opencode -m`
+  # printed help and exited, which is why the button appeared to do nothing.
   try {
-    $shim = Join-Path $env:TEMP ('oc-warp-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
-    $body = "@echo off`r`ncd /d `"$folder`"`r`n`"$exe`" -m `"opencode/$model`"`r`n(goto) 2>nul & del `"%~f0`"`r`n"
-    [IO.File]::WriteAllText($shim, $body, (Get-AnsiEncoding))
-    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $shim + '"') -ErrorAction Stop
-    Log "open opencode/$model (de-elevated)"
+    if (-not (Test-Admin)) { throw 'panel is not elevated; relaunch OpenCode Unlimited WARP as administrator' }
+    if ($exe -ne 'opencode' -and -not (Test-Path -LiteralPath $exe)) { throw "opencode.exe not found: $exe" }
+    $proc = Start-Process -FilePath $exe -ArgumentList @('mini', '-m', "opencode/$model") -WorkingDirectory $folder -PassThru -ErrorAction Stop
+    Log "open opencode/$model (mini, elevated pid $($proc.Id))"
   } catch {
     Log "open failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')

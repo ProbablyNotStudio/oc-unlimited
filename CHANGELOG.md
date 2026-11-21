@@ -1,3 +1,8 @@
+## v1.13.60 - 2026-11-22
+
+- **Fixed Open OpenCode (direct).** The button ran `opencode -m opencode/<model>`, but in opencode v2 `-m`/`--model` only exists on the `run` and `mini` subcommands; the bare form printed help and exited, so nothing opened. It now launches `opencode mini -m opencode/<model>` directly from the already-elevated panel (no Explorer de-elevation shim), so the TUI inherits the High token. Verified by a real button click: new child process, parent = panel PID, `elevated=True`, command line `mini -m opencode/deepseek-v4.1-flash-free`.
+- Tests: 500/0 Pester, doc-drift 26/26, safe-patch syntax/encoding check PASS. The full gate hook's models-selftest step hung twice on this host mid-session; the same selftest passes standalone, and the hooked Pester/library steps passed before the hang.
+
 ## v1.13.59 - 2026-11-22
 
 - **WARP Connection panel now hides to the tray.** Minimize and window-close hide the form; the tray icon (or a second launch) restores it, and only the tray menu's Exit quits. The app runs on `Application.Run($form)` so `Hide()` no longer ends the message loop. Native restore clears the minimized state before `Show()` and drains queued `Resize` events under a guard.
