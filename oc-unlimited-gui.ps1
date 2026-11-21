@@ -317,11 +317,10 @@ $script:WgcfSchedLastRotate = [int64]0
 $script:WgcfHttpClient = $null
 $script:WgcfHttpBase = $null
 $script:WgcfMonitorDownUntil = [int64]0
-# Proactive rotation budget: rotate when UNCACHED prompt tokens reach the cap,
+# Proactive rotation budget: rotate at the learned message-budget threshold,
 # when the account has been live for the max age, or as a reactive 429 backstop.
-# A request count is deliberately NOT a trigger: a still-clean account should
-# never be rotated just because it has served a lot of small requests.
-$script:WgcfTokThreshold = [int64]170000
+# A fixed token count is deliberately NOT a trigger: context windows differ per
+# model (hy4 1m, deepseek 250k), so tokens cannot stand in for the quota meter.
 $script:WgcfMaxAgeSec = 1500
 $script:WgcfEvalSec = 10
 $script:WgcfMinRotateGapSec = 120
@@ -339,9 +338,9 @@ $script:AutoScaleRefillGapSec = 120
 # older than the freshness window is stale, not dead, so it does not count.
 $script:WgcfCleanTarget = 1
 $script:WgcfCleanLowWater = 0
-# Pre-warm: at 70% of the live block's budget (tokens or age) verify one clean
-# spare so the rotation at 100% swaps instantly instead of hunting. Gapped so a
-# busy block does not re-run the sweep every evaluation.
+# Pre-warm: at 70% of the live block's age verify one clean spare so the
+# rotation at 100% swaps instantly instead of hunting. Gapped so a busy block
+# does not re-run the sweep every evaluation.
 $script:WgcfPreWarmLastAt = [int64]0
 $script:WgcfPreWarmGapSec = 120
 $script:WgcfCleanFreshSec = 900
@@ -1133,7 +1132,7 @@ $bAutoRotate.Add_Click({
   if ($script:WgcfSchedOn) {
     $script:WgcfSchedLastEval = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     $script:WgcfSchedLastRotate = $script:WgcfSchedLastEval
-    Log 'auto-rotate started (rotate at 170k tokens / 25 min, idle-only)'
+    Log 'auto-rotate started (rotate at learned budget / 25 min, idle-only)'
   } else { Log 'auto-rotate stopped' }
 })
 $bForceRotate = New-Btn 'Force Rotate' 600 510 140 32 $C.Green
@@ -4049,8 +4048,6 @@ function Maybe-WgcfSched {
     $due = $true; $why = 'recent 429 on direct lane'
   } elseif ($quotaWarm) {
     $due = $true; $why = ('learned message budget {0}% ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
-  } elseif ($epoch -gt 0 -and $u.tokens -ge $script:WgcfTokThreshold) {
-    $due = $true; $why = ('{0:N0} prompt tokens' -f $u.tokens)
   } elseif ($epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
     $due = $true; $why = ('{0} min old' -f [int](($now - $epoch) / 60))
   }
@@ -4061,14 +4058,13 @@ function Maybe-WgcfSched {
   # unless it has to. The learned-budget rotation above uses the same spare;
   # at 80% it goes straight to the idle-gated swap instead of waiting.
   if (-not $due -and -not $reactive -and $epoch -gt 0) {
-    $tok70 = [int64][Math]::Floor($script:WgcfTokThreshold * 0.70)
     $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
-    if (([int64]$u.tokens -ge $tok70 -or ($now - $epoch) -ge $age70) -and
+    if (($now - $epoch) -ge $age70 -and
         (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
       if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
         $script:WgcfPreWarmLastAt = $now
-        $pct = [int][Math]::Floor(($u.tokens / [Math]::Max(1, [int64]$script:WgcfTokThreshold)) * 100)
-        Log ('scheduler: pre-warm at ~{0}% of the block budget ({1:N0} tokens) - verifying one clean spare' -f $pct, $u.tokens)
+        $pct = [int][Math]::Floor((($now - $epoch) / [Math]::Max(1, [int64]$script:WgcfMaxAgeSec)) * 100)
+        Log ('scheduler: pre-warm at ~{0}% of the block age ({1} min) - verifying one clean spare' -f $pct, [int](($now - $epoch) / 60))
         Run-Mgr @('autoscale') 'pre-warm: verify one clean spare' -Background -Owner 'sched'
       }
     }

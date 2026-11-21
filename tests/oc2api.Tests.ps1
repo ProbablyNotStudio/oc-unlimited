@@ -2809,6 +2809,16 @@ Describe 'panel learned quota' {
     $gui | Should Match 'WgcfIdleStreak -lt 2'
     $gui | Should Match 'budget \{0\}/\{1\}'
   }
+
+  It 'does not rotate on a fixed token count' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Not Match '\$script:WgcfTokThreshold'
+    $gui | Should Not Match '\$u\.tokens -ge'
+    $gui | Should Not Match '\$tok70'
+    $gui | Should Not Match '170k tokens'
+    $gui | Should Match '\$epoch -gt 0 -and \(\$now - \$epoch\) -ge \$script:WgcfMaxAgeSec'
+    $gui | Should Match '\$age70 = \[int64\]\[Math\]::Floor\(\$script:WgcfMaxAgeSec \* 0\.70\)'
+  }
 }
 
 Describe 'app-only lane scope' {

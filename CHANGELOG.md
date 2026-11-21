@@ -1,3 +1,9 @@
+## v1.13.55 - 2026-11-21
+
+- **Removed the fixed 170k-prompt-token rotation trigger.** It assumed every model has the same context window; hy4 is 1m and deepseek 250k, so a raw token count says nothing about the quota meter that actually walls the lane. `$script:WgcfTokThreshold` is gone. The scheduler now rotates on a recent 429, 80% of the learned message budget, or 25 min age (`oc-unlimited-gui.ps1:4042-4055`).
+- **Pre-warm is age-only now.** The old 70% branch fired on tokens OR age; it now fires at 70% of the 25 min age and logs the block age instead of a token percentage (`:4054-4070`). The toggle label no longer says 170k tokens.
+- Tests: 472/0 Pester (1 new regression asserting no token trigger), doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.54 - 2026-11-21
 
 - **The free-usage resume typed into whatever opencode window the user had open.** `Invoke-SessionResume` ran `opencode run -s <id> --auto --format json "<prompt>"` **without `--standalone`**, so the CLI attached to the shared background service instead of a private server. That is the same transport every interactive client uses, so the injected "Continue the task from where it stopped..." landed in the live session and was rendered in the user's own terminal. The repo already required `--standalone` for every scripted run (it is why the block probes are isolated); the resume was the one caller that skipped it. The args are now built by `New-SessionResumeArgs` and always include `--standalone`.
