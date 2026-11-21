@@ -2,41 +2,31 @@
 # Connection-only panel. No gateway, no router, no gateway-hosted provider.
 # All model operations use the direct `opencode/<model>` provider.
 [CmdletBinding()]
-param()
+param([switch]$SelfTest)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
 
 $root = $PSScriptRoot
 $manager = Join-Path $root 'oc2api.ps1'
 $modelsFile = Join-Path $root 'models.txt'
 $wgcfStateFile = Join-Path $root 'wgcf-accounts\state.json'
+$panelStateFile = Join-Path $root 'wgcf-accounts\panel-state.json'
 $logFile = Join-Path $root 'oc-unlimited-warp.log'
-
-$mutexName = 'Local\OpenCodeUnlimitedWARP'
-$mutex = New-Object System.Threading.Mutex($false, $mutexName)
-if (-not $mutex.WaitOne(0)) {
-  [Windows.Forms.MessageBox]::Show('OpenCode Unlimited WARP is already running.', 'OpenCode Unlimited WARP')
-  exit 0
-}
+$script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\warp-show.request'
 
 function Log([string]$m) {
   try {
+    if ((Test-Path -LiteralPath $logFile) -and ((Get-Item -LiteralPath $logFile).Length -gt 4MB)) {
+      Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force -ErrorAction SilentlyContinue
+    }
     $line = '[{0}] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $m
     Add-Content -LiteralPath $logFile -Value $line -ErrorAction SilentlyContinue
   } catch {}
 }
 
-function Get-Models {
-  $list = @('deepseek-v4.1-flash-free')
-  if (Test-Path -LiteralPath $modelsFile) {
-    $fromFile = @(Get-Content -LiteralPath $modelsFile -ErrorAction SilentlyContinue |
-      Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_.Trim() })
-    if ($fromFile.Count -gt 0) { $list = $fromFile }
-  }
-  if ($list -notcontains 'deepseek-v4.1-flash-free') { $list = @('deepseek-v4.1-flash-free') + $list }
-  return $list
+function Get-AnsiEncoding {
+  try { return [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }
+  catch { return [Text.Encoding]::Default }
 }
 
 function Get-DirectExe {
@@ -48,33 +38,35 @@ function Get-DirectExe {
   return 'opencode'
 }
 
-function Get-AnsiEncoding {
-  try { return [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }
-  catch { return [Text.Encoding]::Default }
-}
-
 function New-HiddenLauncher([string]$Wrapper) {
   $vbs = [IO.Path]::ChangeExtension($Wrapper, '.vbs')
   # WScript.Shell.Run takes one string: cmd.exe /d /c "<wrapper>". VBScript
-  # escapes the inner quotes by doubling them; no concatenation operators.
-  $body = 'CreateObject("WScript.Shell").Run "cmd.exe /d /c ""' + $Wrapper.Replace('"','""') + '""", 0, True' + "`r`n"
+  # escapes the inner quotes by doubling them. Run's return value is the
+  # wrapper's exit code, so wscript.exe exits with the real status instead of 0.
+  $body = 'rc = CreateObject("WScript.Shell").Run("cmd.exe /d /c ""' + $Wrapper.Replace('"','""') + '""", 0, True)' + "`r`n" +
+    'WScript.Quit rc' + "`r`n"
   [IO.File]::WriteAllText($vbs, $body, (Get-AnsiEncoding))
   return $vbs
 }
 
-function New-Runner([string[]]$CmdArgs) {
+function New-Runner([string[]]$CmdArgs, [string]$ScriptPath = '') {
+  if (-not $ScriptPath) { $ScriptPath = $manager }
   $id = [guid]::NewGuid().ToString('N')
   $wrapper = Join-Path $env:TEMP ('oc-warp-run-' + $id + '.cmd')
   $out = Join-Path $env:TEMP ('oc-warp-run-' + $id + '.out')
   $err = Join-Path $env:TEMP ('oc-warp-run-' + $id + '.err')
   $done = $wrapper + '.done'
-  $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $manager + '"'))
+  $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $ScriptPath + '"'))
   foreach ($a in $CmdArgs) { $argv += ('"' + ([string]$a).Replace('"', '""') + '"') }
   $line = 'powershell.exe ' + ($argv -join ' ') + ' 1> "' + $out + '" 2> "' + $err + '"'
+  # The wrapper records the child's real exit code for the panel and exits with
+  # it so wscript.exe can pass it on. %ERRORLEVEL% is captured before anything
+  # else runs, and the done file carries it in case the launcher is gone.
   $body = "@echo off`r`n" +
     (($line -replace '%', '%%')) + "`r`n" +
-    ('echo done> "' + $done + '"') + "`r`n" +
-    "exit /b 0`r`n"
+    "set RC=%ERRORLEVEL%`r`n" +
+    ('(echo done %RC%)> "' + $done + '"') + "`r`n" +
+    "exit /b %RC%`r`n"
   [IO.File]::WriteAllText($wrapper, $body, (Get-AnsiEncoding))
   $launcher = New-HiddenLauncher $wrapper
   $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -83,7 +75,11 @@ function New-Runner([string[]]$CmdArgs) {
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $proc = [System.Diagnostics.Process]::Start($psi)
-  return [pscustomobject]@{ Proc = $proc; Wrapper = $wrapper; Launcher = $launcher; Out = $out; Err = $err; Done = $done }
+  return [pscustomobject]@{
+    Proc = $proc; Wrapper = $wrapper; Launcher = $launcher
+    Out = $out; Err = $err; Done = $done
+    OutPos = [int64]0; ErrPos = [int64]0; Text = ''
+  }
 }
 
 function Remove-Runner($r) {
@@ -101,17 +97,158 @@ function Remove-Runner($r) {
   }
 }
 
+function Get-RunnerExit($r) {
+  if (-not $r) { return $null }
+  if ($r.Done -and (Test-Path -LiteralPath $r.Done)) {
+    try {
+      $txt = Get-Content -LiteralPath $r.Done -Raw -ErrorAction SilentlyContinue
+      if ($txt -match 'done\s+(-?\d+)') { return [int]$Matches[1] }
+    } catch {}
+  }
+  try { if ($r.Proc.HasExited) { return [int]$r.Proc.ExitCode } } catch {}
+  return $null
+}
+
+if ($SelfTest) {
+  # Proves wrapper -> VBS -> caller exit-code propagation without touching any
+  # tunnel. A temp script exits 7; both the done file and wscript.exe must say 7.
+  $probe = Join-Path $env:TEMP ('oc-warp-selftest-' + [guid]::NewGuid().ToString('N') + '.ps1')
+  $r = $null
+  $ok = $false
+  $detail = ''
+  try {
+    [IO.File]::WriteAllText($probe, "exit 7`r`n", (Get-AnsiEncoding))
+    $r = New-Runner @() -ScriptPath $probe
+    [void]$r.Proc.WaitForExit(30000)
+    $code = Get-RunnerExit $r
+    $doneOk = Test-Path -LiteralPath $r.Done
+    $procCode = $null
+    try { $procCode = [int]$r.Proc.ExitCode } catch {}
+    if ($code -eq 7 -and $procCode -eq 7 -and $doneOk) { $ok = $true }
+    else { $detail = "done=$code proc=$procCode file=$doneOk" }
+  } catch {
+    $detail = $_.Exception.Message
+  } finally {
+    if ($r) { Remove-Runner $r }
+    Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+  }
+  if ($ok) { Write-Output 'SELFTEST ok exit=7'; exit 0 }
+  Write-Output ("SELFTEST failed {0}" -f $detail)
+  exit 1
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WarpTrayWin32 {
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+'@
+[Windows.Forms.Application]::EnableVisualStyles()
+
+function Test-Admin {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch { return $false }
+}
+
+if (-not (Test-Admin)) {
+  # Tunnel work needs an elevated token. Relaunch this script elevated once
+  # instead of failing every wgcf/WireGuard command with a permission error.
+  try {
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $PSCommandPath + '"'))
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList
+    exit 0
+  } catch {
+    [Windows.Forms.MessageBox]::Show('OpenCode Unlimited WARP needs administrator rights to manage WARP and WireGuard tunnels.', 'OpenCode Unlimited WARP')
+    exit 1
+  }
+}
+
+$mutexName = 'Local\OpenCodeUnlimitedWARP'
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
+$script:HaveMutex = $false
+try { $script:HaveMutex = $mutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] {
+  # The previous panel died without releasing; the abandoned mutex is ours now.
+  $script:HaveMutex = $true
+}
+if (-not $script:HaveMutex) {
+  # A second launch cannot take the mutex; ask the running panel to come back
+  # from the tray instead of telling the user to hunt for the icon.
+  try {
+    $dir = Split-Path -Parent $script:ShowRequest
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-Content -LiteralPath $script:ShowRequest -Value ([DateTimeOffset]::Now.ToUnixTimeMilliseconds()) -Encoding ASCII
+  } catch {
+    [Windows.Forms.MessageBox]::Show('OpenCode Unlimited WARP is already running.', 'OpenCode Unlimited WARP')
+  }
+  exit 0
+}
+
+function Get-Models {
+  $list = @()
+  try {
+    $exe = Get-DirectExe
+    $out = @(& $exe models 2>$null)
+    if ($LASTEXITCODE -eq 0) {
+      $list = @($out | ForEach-Object { ([string]$_).Trim() } |
+        Where-Object { $_ -like 'opencode/*' } |
+        ForEach-Object { $_ -replace '^opencode/', '' } |
+        Select-Object -Unique)
+    }
+  } catch {}
+  if ($list.Count -eq 0 -and (Test-Path -LiteralPath $modelsFile)) {
+    $list = @(Get-Content -LiteralPath $modelsFile -ErrorAction SilentlyContinue |
+      Where-Object { $_ -and $_ -notmatch '^\s*#' } |
+      ForEach-Object { $_.Trim() } | Select-Object -Unique)
+  }
+  if ($list.Count -eq 0) { $list = @('deepseek-v4.1-flash-free') }
+  # The panel's default probe model stays first even when the CLI lists it later.
+  $list = @($list | Where-Object { $_ -ne 'deepseek-v4.1-flash-free' })
+  $list = @('deepseek-v4.1-flash-free') + $list
+  return $list
+}
+
 $script:Runner = $null
 $script:BusyLabel = ''
+$script:BusyCmd = @()
 
-function Start-Engine([string[]]$CmdArgs, [string]$Label) {
+function Stop-TunnelCleanup {
+  # taskkill /F gives a rotation no chance to run its own teardown; restore the
+  # route so a cancelled rotation cannot strand a WireGuard tunnel or leave
+  # warp-cli disconnected.
+  try {
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $manager + '"'), 'wgcf-cleanup')
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    Log 'cleanup: wgcf-cleanup started'
+  } catch {
+    Log "cleanup failed: $($_.Exception.Message)"
+  }
+}
+
+function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput) {
   if ($script:Runner) {
     [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP')
     return
   }
-  $script:BusyLabel = $Label
-  $script:Runner = New-Runner $CmdArgs
-  $txtOutput.Clear() | Out-Null
+  try {
+    $script:BusyLabel = $Label
+    $script:BusyCmd = @($CmdArgs)
+    $script:Runner = New-Runner $CmdArgs
+  } catch {
+    $script:Runner = $null
+    $script:BusyLabel = ''
+    $script:BusyCmd = @()
+    Log "launch failed: $($_.Exception.Message)"
+    [Windows.Forms.MessageBox]::Show("Could not start '$Label': $($_.Exception.Message)", 'OpenCode Unlimited WARP')
+    return
+  }
+  if (-not $KeepOutput) { $txtOutput.Clear() | Out-Null }
   $txtOutput.AppendText("running: $Label`r`n")
   Log "start: $Label"
 }
@@ -122,34 +259,64 @@ function Runner-Done {
   try { return [bool]$script:Runner.Proc.HasExited } catch { return $true }
 }
 
+function Add-RunnerText([string]$Path, [string]$PosKey) {
+  if (-not $script:Runner) { return }
+  $r = $script:Runner
+  $pos = [int64]$r.$PosKey
+  $len = [int64]0
+  try { $len = (Get-Item -LiteralPath $Path -ErrorAction Stop).Length } catch { return }
+  if ($len -le $pos) { return }
+  try {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      [void]$fs.Seek($pos, [IO.SeekOrigin]::Begin)
+      $n = [int]($len - $pos)
+      $buf = New-Object byte[] $n
+      $read = $fs.Read($buf, 0, $n)
+      if ($read -le 0) { return }
+      $chunk = [Text.Encoding]::Default.GetString($buf, 0, $read)
+      $txtOutput.AppendText($chunk)
+      # Keep only the tail: the fallback decision reads the last wall message.
+      $r.Text = [string]$r.Text + $chunk
+      if ($r.Text.Length -gt 65536) { $r.Text = $r.Text.Substring($r.Text.Length - 65536) }
+      $r.$PosKey = $pos + $read
+    } finally { $fs.Dispose() }
+  } catch {}
+}
+
 function Finish-Runner {
   if (-not $script:Runner) { return }
   $r = $script:Runner
-  $msg = 'finished'
+  Add-RunnerText $r.Out 'OutPos'
+  Add-RunnerText $r.Err 'ErrPos'
+  $code = Get-RunnerExit $r
   $bad = $false
-  try {
-    $code = $r.Proc.ExitCode
-    if ($code -ne 0) { $bad = $true }
-  } catch { $bad = $true }
-  try {
-    if (Test-Path -LiteralPath $r.Out) {
-      $text = Get-Content -LiteralPath $r.Out -Raw -ErrorAction SilentlyContinue
-      if ($text) { $txtOutput.AppendText($text); if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $txtOutput.AppendText("`r`n") } }
-      # Narrow markers only. A rotation log that mentions a burned account is
-      # not a failure; a JSON error object or an explicit engine error is.
-      if ($text -match '"type":"error"|Free usage limit reached|all upstream attempts failed|rotation exhausted|no clean block after|not available to the opencode client') { $bad = $true }
+  if ($null -eq $code -or [int]$code -ne 0) { $bad = $true }
+  if ([int64]$r.ErrPos -gt 0) { $bad = $true }
+  $msg = if (-not $bad) { 'finished (exit 0)' }
+    elseif ($null -eq $code) { 'finished with an error (exit unknown)' }
+    else { "finished with an error (exit $code)" }
+  # Traffic+DNS rotation with registration resets ran out of blocks: the
+  # Traffic+DNS (UDP) fallback is the last resort. Deferral/busy exits do not
+  # print these markers, so they never trigger a mode change.
+  $fallback = $false
+  if ($bad -and $script:BusyCmd.Count -gt 0) {
+    $first = [string]$script:BusyCmd[0]
+    if (($first -eq 'fresh' -or $first -eq 'warp-force') -and
+        ([string]$r.Text -match 'no clean block after|rotation exhausted after three WARP key resets')) {
+      $fallback = $true
     }
-    if (Test-Path -LiteralPath $r.Err) {
-      $e = Get-Content -LiteralPath $r.Err -Raw -ErrorAction SilentlyContinue
-      if ($e -and $e.Trim()) { $txtOutput.AppendText($e); $bad = $true }
-    }
-  } catch { $bad = $true }
-  if ($bad) { $msg = 'finished with an error' }
+  }
   $txtOutput.AppendText("--- $($script:BusyLabel): $msg ---`r`n")
   Log ("$($script:BusyLabel): $msg")
   Remove-Runner $r
   $script:Runner = $null
   $script:BusyLabel = ''
+  $script:BusyCmd = @()
+  if ($fallback) {
+    Log 'primary WARP rotation failed; starting traffic+DNS (UDP) fallback'
+    Start-Engine @('warp-udp') 'traffic+DNS (UDP) fallback' -KeepOutput
+  }
 }
 
 function Test-DirectModel([string]$Model) {
@@ -166,42 +333,211 @@ function Get-SelectedModel {
   return 'deepseek-v4.1-flash-free'
 }
 
-$script:StatusLastAt = [DateTimeOffset]::MinValue.ToUnixTimeSeconds()
-$script:StatusIntervalSec = 5
+function Start-OpenCode {
+  $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
+  $exe = Get-DirectExe
+  $model = Get-SelectedModel
+  # The panel is elevated for tunnel work. Explorer starts the TUI with the
+  # logged-on user's medium token, so OpenCode never runs as admin.
+  try {
+    $shim = Join-Path $env:TEMP ('oc-warp-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
+    $body = "@echo off`r`ncd /d `"$folder`"`r`n`"$exe`" -m `"opencode/$model`"`r`n(goto) 2>nul & del `"%~f0`"`r`n"
+    [IO.File]::WriteAllText($shim, $body, (Get-AnsiEncoding))
+    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $shim + '"') -ErrorAction Stop
+    Log "open opencode/$model (de-elevated)"
+  } catch {
+    Log "open failed: $($_.Exception.Message)"
+    [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
+  }
+}
 
-function Update-Status {
-  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-  if ($now -lt ($script:StatusLastAt + $script:StatusIntervalSec)) { return }
-  $script:StatusLastAt = $now
-  $warp = 'unknown'
-  try {
-    $cli = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
+$script:StatusLastAt = [int64]0
+$script:StatusIntervalSec = 5
+$script:GatewayState = ''
+$script:Probe = $null
+
+function Start-StatusProbe {
+  if ($script:Probe) { return }
+  $cli = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
+  $stateFile = $wgcfStateFile
+  $ps = [System.Management.Automation.PowerShell]::Create()
+  $null = $ps.AddScript({
+    param($cli, $stateFile)
+    $warp = 'unknown'
     if (Test-Path -LiteralPath $cli) {
-      $s = (& $cli --accept-tos status 2>&1 | Out-String)
-      if ($s -match 'Status update:\s*Connected') { $warp = 'Connected' } else { $warp = 'Disconnected' }
+      try {
+        $s = (& $cli --accept-tos status 2>&1 | Out-String)
+        if ($s -match 'Status update:\s*Connected') { $warp = 'Connected' } else { $warp = 'Disconnected' }
+      } catch { $warp = 'error' }
     } else { $warp = 'not installed' }
-  } catch {}
-  $wgcf = 'Stopped'
-  $active = ''
+    $wgcf = 'Stopped'
+    $active = ''
+    try {
+      $svc = Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction SilentlyContinue
+      if ($svc -and $svc.Status -eq 'Running') { $wgcf = 'Running' }
+      if (Test-Path -LiteralPath $stateFile) {
+        $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        $active = [string]$st.active
+      }
+    } catch {}
+    # Parse the health body even on 503: exhausted exits still return valid JSON.
+    $gw = 'down'
+    try {
+      $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:8080/healthz')
+      $req.Timeout = 2000
+      $req.Proxy = $null
+      $resp = $null
+      try { $resp = $req.GetResponse() }
+      catch [Net.WebException] { $resp = $_.Exception.Response }
+      if ($resp) {
+        $sr = New-Object IO.StreamReader($resp.GetResponseStream())
+        $bodyText = $sr.ReadToEnd()
+        $sr.Dispose()
+        $resp.Close()
+        try {
+          $j = $bodyText | ConvertFrom-Json
+          if ($j.ready) { $gw = 'up' } else { $gw = 'not ready' }
+        } catch { $gw = 'down' }
+      }
+    } catch {}
+    [pscustomobject]@{ warp = $warp; wgcf = $wgcf; active = $active; gateway = $gw }
+  })
+  $null = $ps.AddArgument($cli)
+  $null = $ps.AddArgument($stateFile)
+  $script:Probe = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+}
+
+function Poll-StatusProbe {
+  if (-not $script:Probe) { return }
+  $p = $script:Probe
+  if (-not $p.Handle.IsCompleted) { return }
+  $script:Probe = $null
   try {
-    $svc = Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -eq 'Running') { $wgcf = 'Running' }
-    if (Test-Path -LiteralPath $wgcfStateFile) {
-      $st = Get-Content -LiteralPath $wgcfStateFile -Raw | ConvertFrom-Json
-      $active = [string]$st.active
+    $res = @($p.PS.EndInvoke($p.Handle))
+    if ($res.Count -gt 0 -and $res[0]) {
+      $r = $res[0]
+      $script:GatewayState = [string]$r.gateway
+      $lblStatus.Text = "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)"
     }
+  } catch {
+    Log "status probe failed: $($_.Exception.Message)"
+  } finally {
+    try { $p.PS.Dispose() } catch {}
+  }
+}
+
+function Test-MainPanelRunning {
+  $m = $null
+  try {
+    $m = New-Object System.Threading.Mutex($false, 'Local\OpenCodeUnlimited_GUI')
+    $got = $false
+    try { $got = $m.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $got = $true }
+    if ($got) { try { $m.ReleaseMutex() } catch {} }
+    return -not $got
+  } catch { return $false } finally { if ($m) { $m.Dispose() } }
+}
+
+function Write-PanelState {
+  # The main panel owns panel-state.json while it runs; do not overwrite its
+  # scheduler/pending view from this edition.
+  if (Test-MainPanelRunning) { return }
+  $pending = [pscustomobject]@{ state = 'idle'; label = ''; cmd = '' }
+  if ($script:Runner) {
+    $pending.state = 'running-background'
+    $pending.label = [string]$script:BusyLabel
+    $pending.cmd = (@($script:BusyCmd) -join ' ')
+  }
+  $win = if (-not $form.Visible) { 'hidden' } elseif ($form.WindowState -eq 'Minimized') { 'minimized' } else { 'visible' }
+  $obj = [pscustomobject]@{
+    ts      = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    pid     = $PID
+    edition = 'warp'
+    pending = $pending
+    window  = $win
+  }
+  try {
+    $dir = Split-Path -Parent $panelStateFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$panelStateFile.tmp"
+    ($obj | ConvertTo-Json -Compress -Depth 3) | Set-Content -LiteralPath $tmp -Encoding ASCII -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $panelStateFile -Force -ErrorAction Stop
   } catch {}
-  $lblStatus.Text = "WARP: $warp    wgcf tunnel: $wgcf    active: $active"
+}
+
+function Remove-PanelState {
+  try {
+    if (-not (Test-Path -LiteralPath $panelStateFile)) { return }
+    $obj = Get-Content -LiteralPath $panelStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ([int]$obj.pid -eq $PID) { Remove-Item -LiteralPath $panelStateFile -Force -ErrorAction SilentlyContinue }
+  } catch {}
 }
 
 # ---- window -----------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'OpenCode Unlimited - WARP Connection'
 $form.StartPosition = 'CenterScreen'
+$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$form.AutoScaleMode = 'Dpi'
 $form.Size = New-Object System.Drawing.Size(760, 560)
 $form.MinimumSize = $form.Size
 $form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 30)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+
+# system tray: minimize and close hide the panel; the tray icon restores it.
+$trayIconImg = $null
+try {
+  $exe = Get-DirectExe
+  if (Test-Path -LiteralPath $exe) { $trayIconImg = [Drawing.Icon]::ExtractAssociatedIcon($exe) }
+} catch {}
+if (-not $trayIconImg) { $trayIconImg = [Drawing.SystemIcons]::Application }
+$form.Icon = $trayIconImg
+$notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$notifyIcon.Icon = $trayIconImg
+$notifyIcon.Text = 'OpenCode Unlimited WARP'
+$notifyIcon.Visible = $true
+$script:ReallyExit = $false
+$script:Restoring = $false
+
+function Show-App {
+  # Clear the native minimized state before Show(); a queued Resize would hide
+  # the form again otherwise. Drain events while the guard is up.
+  $script:Restoring = $true
+  $form.Show()
+  $form.WindowState = 'Normal'
+  [void][WarpTrayWin32]::ShowWindow($form.Handle, 9)
+  $form.BringToFront()
+  [void][WarpTrayWin32]::SetForegroundWindow($form.Handle)
+  $form.Activate()
+  [Windows.Forms.Application]::DoEvents()
+  $script:Restoring = $false
+  Write-PanelState
+}
+
+function Check-ShowRequest {
+  try {
+    if (-not (Test-Path -LiteralPath $script:ShowRequest)) { return }
+    Remove-Item -LiteralPath $script:ShowRequest -Force -ErrorAction SilentlyContinue
+    Show-App
+  } catch {}
+}
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$tmiRestore = New-Object System.Windows.Forms.ToolStripMenuItem('Restore')
+$tmiRestore.Add_Click({ Show-App })
+$tmiExit = New-Object System.Windows.Forms.ToolStripMenuItem('Exit')
+$tmiExit.Add_Click({
+  $script:ReallyExit = $true
+  $notifyIcon.Visible = $false
+  $form.Close()
+})
+$trayMenu.Items.AddRange(@($tmiRestore, $tmiExit))
+$notifyIcon.ContextMenuStrip = $trayMenu
+$notifyIcon.Add_MouseClick({
+  param($sender, $evt)
+  if ($evt.Button -eq [Windows.Forms.MouseButtons]::Left) { Show-App }
+})
+$notifyIcon.Add_DoubleClick({ Show-App })
 
 function New-Lbl([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H) {
   $l = New-Object System.Windows.Forms.Label
@@ -221,6 +557,7 @@ function New-Btn([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H) {
 New-Lbl 'MODEL (direct opencode provider)' 20 16 320 20 | Out-Null
 $cmbModel = New-Object System.Windows.Forms.ComboBox
 $cmbModel.Left = 20; $cmbModel.Top = 38; $cmbModel.Width = 320; $cmbModel.DropDownStyle = 'DropDownList'
+$cmbModel.Anchor = 'Top,Left'
 foreach ($m in @(Get-Models)) { [void]$cmbModel.Items.Add($m) }
 $cmbModel.SelectedIndex = 0
 $form.Controls.Add($cmbModel)
@@ -229,10 +566,8 @@ $bTest = New-Btn 'Test Model' 352 36 130 26
 $bTest.Add_Click({ Test-DirectModel (Get-SelectedModel) })
 
 $bOpen = New-Btn 'Open OpenCode (direct)' 492 36 190 26
-$bOpen.Add_Click({
-  $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
-  Start-Process -FilePath (Get-DirectExe) -ArgumentList @('-m', ('opencode/' + (Get-SelectedModel))) -WorkingDirectory $folder
-})
+$bOpen.Anchor = 'Top,Right'
+$bOpen.Add_Click({ Start-OpenCode })
 
 New-Lbl 'WARP CONNECTION' 20 82 320 20 | Out-Null
 $bFresh = New-Btn 'Fresh WARP Block' 20 106 160 30
@@ -240,14 +575,14 @@ $bFresh.Add_Click({ Start-Engine @('fresh', (Get-SelectedModel)) 'fresh WARP blo
 $bForce = New-Btn 'Force WARP (12)' 188 106 160 30
 $bForce.Add_Click({ Start-Engine @('warp-force', (Get-SelectedModel), '12') 'force WARP rotation' })
 $bWgcfFresh = New-Btn 'wgcf Fresh' 356 106 150 30
-$bWgcfFresh.Add_Click({ Start-Engine @('wgcf-next', (Get-SelectedModel)) 'wgcf fresh block' })
+$bWgcfFresh.Add_Click({ Start-Engine @('wgcf-fresh', (Get-SelectedModel)) 'wgcf fresh block' })
 $bWgcfReg = New-Btn 'wgcf Register' 514 106 150 30
 $bWgcfReg.Add_Click({ Start-Engine @('wgcf-register', '10') 'register wgcf accounts' })
 
 $bConnectWarp = New-Btn 'Connect WARP' 20 144 160 30
-$bConnectWarp.Add_Click({ Start-Engine @('lane-connect', 'warp') 'connect WARP' })
+$bConnectWarp.Add_Click({ Start-Engine @('lane-connect', 'warp', '-AppOnly') 'connect WARP' })
 $bConnectWgcf = New-Btn 'Connect wgcf' 188 144 160 30
-$bConnectWgcf.Add_Click({ Start-Engine @('lane-connect', 'wgcf', '-SystemImpact') 'connect wgcf' })
+$bConnectWgcf.Add_Click({ Start-Engine @('lane-connect', 'wgcf') 'connect wgcf' })
 $bWgcfUse = New-Btn 'wgcf Use (auto)' 356 144 150 30
 $bWgcfUse.Add_Click({ Start-Engine @('wgcf-use') 'pick clean wgcf account' })
 $bDiag = New-Btn 'WARP Diag' 514 144 150 30
@@ -255,33 +590,92 @@ $bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
 
 $bCancel = New-Btn 'Cancel' 20 182 100 28
 $bCancel.Add_Click({
-  if ($script:Runner) { Remove-Runner $script:Runner; $script:Runner = $null; $script:BusyLabel = ''; $txtOutput.AppendText("--- cancelled ---`r`n") }
+  if ($script:Runner) {
+    $label = [string]$script:BusyLabel
+    Remove-Runner $script:Runner
+    $script:Runner = $null
+    $script:BusyLabel = ''
+    $script:BusyCmd = @()
+    $txtOutput.AppendText("--- cancelled ---`r`n")
+    Log "cancelled: $label"
+    if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
+  }
 })
 
-$lblStatus = New-Lbl '' 20 220 720 22
-$lblHint = New-Lbl 'Direct provider only - no gateway, no router, no gateway-hosted models.' 20 244 720 20 | Out-Null
+$lblStatus = New-Lbl 'WARP: checking...' 20 220 720 22
+$lblStatus.Anchor = 'Top,Left,Right'
+$lblHint = New-Lbl 'Direct provider only. Lane connects are app-only; the panel never changes the system route.' 20 244 720 20
+$lblHint.Anchor = 'Top,Left,Right'
 
 $txtOutput = New-Object System.Windows.Forms.TextBox
 $txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
 $txtOutput.Left = 20; $txtOutput.Top = 272; $txtOutput.Width = 720; $txtOutput.Height = 250
+$txtOutput.Anchor = 'Top,Bottom,Left,Right'
 $txtOutput.BackColor = [System.Drawing.Color]::FromArgb(16, 18, 20)
 $txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(210, 216, 224)
 $txtOutput.Font = New-Object System.Drawing.Font('Consolas', 9)
 $form.Controls.Add($txtOutput)
 
+$script:PanelStateAt = [int64]0
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1000
 $timer.Add_Tick({
-  if ($script:Runner -and (Runner-Done)) { Finish-Runner }
-  Update-Status
+  Check-ShowRequest
+  if ($script:Runner) {
+    Add-RunnerText $script:Runner.Out 'OutPos'
+    Add-RunnerText $script:Runner.Err 'ErrPos'
+    if (Runner-Done) { Finish-Runner }
+  }
+  Poll-StatusProbe
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($now -ge ($script:StatusLastAt + $script:StatusIntervalSec)) {
+    $script:StatusLastAt = $now
+    Start-StatusProbe
+  }
+  if ($now -ge ($script:PanelStateAt + 3)) {
+    $script:PanelStateAt = $now
+    Write-PanelState
+  }
 })
 $timer.Start()
 
+$form.Add_Resize({
+  # Minimize goes to the tray, not the taskbar. The guard stops the Resize that
+  # Show-App provokes from hiding the form again.
+  if ($script:Restoring) { return }
+  if ($form.WindowState -eq 'Minimized') { $form.Hide(); Write-PanelState }
+})
+
 $form.Add_FormClosing({
+  param($sender, $e)
+  if (-not $script:ReallyExit) {
+    # Close hides to the tray; Exit on the tray menu is the only real quit.
+    $e.Cancel = $true
+    $form.Hide()
+    Write-PanelState
+    return
+  }
   $timer.Stop()
-  if ($script:Runner) { Remove-Runner $script:Runner }
-  try { $mutex.ReleaseMutex() } catch {}
+  if ($script:Runner) {
+    $label = [string]$script:BusyLabel
+    Remove-Runner $script:Runner
+    $script:Runner = $null
+    $script:BusyLabel = ''
+    $script:BusyCmd = @()
+    if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
+  }
+  if ($script:Probe) {
+    try { $script:Probe.PS.Stop() } catch {}
+    try { $script:Probe.PS.Dispose() } catch {}
+    $script:Probe = $null
+  }
+  Remove-PanelState
+  try { $notifyIcon.Visible = $false; $notifyIcon.Dispose() } catch {}
+  try { Remove-Item -LiteralPath $script:ShowRequest -Force -ErrorAction SilentlyContinue } catch {}
+  try { if ($script:HaveMutex) { $mutex.ReleaseMutex() } } catch {}
 })
 $txtOutput.AppendText("WARP Connection edition ready. Model provider: opencode/<model>`r`n")
-Update-Status
-[void]$form.ShowDialog()
+Start-StatusProbe
+# Application.Run keeps the message loop alive after Hide(); ShowDialog would
+# return as soon as the form is hidden and take the whole panel down with it.
+[Windows.Forms.Application]::Run($form)

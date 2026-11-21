@@ -1,3 +1,10 @@
+## v1.13.59 - 2026-11-22
+
+- **WARP Connection panel now hides to the tray.** Minimize and window-close hide the form; the tray icon (or a second launch) restores it, and only the tray menu's Exit quits. The app runs on `Application.Run($form)` so `Hide()` no longer ends the message loop. Native restore clears the minimized state before `Show()` and drains queued `Resize` events under a guard.
+- **Connect WARP is one click.** The engine starts the gateway when it is down and puts the WARP client into SOCKS proxy mode when it is not already there. The panel no longer blocks with a "start it first: oc2api.ps1 start" message. The earlier "WARP is not in proxy mode - run warp-cli set-mode warp-proxy first" dead end is gone.
+- **Last-resort rotation fallback is traffic+DNS over UDP, not DNS-only HTTPS.** New `oc2api.ps1 warp-udp` switches to `mode warp` (tunnel with normal UDP DNS proxying) after `fresh`/`warp-force` exhaust traffic+DNS (HTTPS) blocks with registration resets. Busy/defer exits do not trigger it; only the wall markers do.
+- Tests: 500/0 Pester (3 new), doc-drift 26/26, safe-patch GATE PASS. Real UI: 3/3 close-and-restore cycles hide the form, keep the same PID, and republish `window=hidden`/`window=visible`. `warp-udp` live: exit 0, `Mode: Warp`, Connected. `lane-connect warp -AppOnly` from a stopped gateway: engine logged "gateway is not running; starting it" then "gateway ready".
+
 ## v1.13.58 - 2026-11-21
 
 - **WARP Connection build hardened.** Cancel and window-close now use `taskkill /T /F` so the cmd/PowerShell children die with the launcher — a cancelled rotation can no longer keep swapping the tunnel. Status probing is throttled to 5s instead of spawning `warp-cli` every tick. The Test Model button uses the new engine `warp-test` command (`Invoke-BlockProbe` -> `opencode run --standalone -m opencode/<model>`) instead of inline quoted commands, which cmd.exe corrupted on PowerShell 5.1. Error detection is narrowed to real failure markers, the crashed-launcher exit code is reported, and the dead `.start` cleanup is gone. The `.cmd` entrypoint is CRLF.

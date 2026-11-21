@@ -9079,8 +9079,15 @@ function Connect-WarpAppLane {
   if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'app lane: warp-cli.exe not found'; return $null }
   $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
   if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
-    Write-Err 'app lane: WARP is not in proxy mode - run "warp-cli set-mode warp-proxy" first, or use -SystemImpact'
-    return $null
+    # The panel's Connect WARP button must be one click: put the client into
+    # SOCKS proxy mode here instead of asking the user to run warp-cli by hand.
+    Write-Info 'app lane: WARP is not in proxy mode; switching to SOCKS proxy mode'
+    [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+      Write-Err 'app lane: WARP did not enter proxy mode'
+      return $null
+    }
   }
   $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
   if ("$st" -notmatch 'Status update:\s*Connected') {
@@ -10122,7 +10129,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'warp-force', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
+$usqueOwnedCmds = @('fresh', 'warp-force', 'warp-udp', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -10243,6 +10250,12 @@ switch ($cmd) {
     $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
     $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
     $appOnly = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?app(-?only)?$' }).Count -gt 0
+    # The panel's Connect buttons are one click: bring the gateway up when it
+    # is down so the proxy-list reload is not blocked by a stale status guard.
+    if (-not (Get-GatewayPid)) {
+      Write-Info 'gateway is not running; starting it for the app lane'
+      if (-not (Start-Gateway)) { Write-Err 'gateway did not start; lane connect aborted'; exit 1 }
+    }
     if ($lane -eq 'warp' -and -not $appOnly) {
       # Connecting WARP is a system-client action: release the wgcf hold and
       # replay the saved WARP config if one exists. -AppOnly forces the
@@ -10322,6 +10335,27 @@ switch ($cmd) {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
     $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     if (Reset-WarpBlock -Model $m -MaxCycles $n -Force) { exit 0 } else { exit 3 }
+  }
+  'warp-udp' {
+    # Last-resort fallback: traffic+DNS (HTTPS) rotation with registration
+    # resets could not find a clean block. Switch to traffic+DNS over UDP -
+    # a tunnel with normal UDP DNS proxying - and verify the client comes back.
+    $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+    if (-not (Test-Path $warp)) { Write-Err 'warp-cli not found'; exit 3 }
+    if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-udp')) {
+      Write-Err 'another wgcf rotation or tunnel transition is in progress; UDP fallback skipped'
+      exit 3
+    }
+    try {
+      & $warp --accept-tos mode warp *>$null
+      & $warp --accept-tos connect *>$null
+      $ok = Wait-Until {
+        ((& $warp --accept-tos status 2>&1 | Out-String) -match 'Status update:\s*Connected')
+      }.GetNewClosure() 15 500
+      if (-not $ok) { Write-Err 'traffic+DNS (UDP) fallback: warp-cli did not come back'; exit 3 }
+      Write-Ok 'traffic+DNS (UDP) fallback active: tunnel with UDP DNS proxying'
+      exit 0
+    } finally { Exit-WgcfTunnelLock }
   }
   'wgcf-download' { if (Wgcf-Download) { exit 0 } else { exit 1 } }
   'wgcf-register' {

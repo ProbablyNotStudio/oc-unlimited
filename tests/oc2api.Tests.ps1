@@ -2888,7 +2888,7 @@ Describe 'app-only lane scope' {
   }
   It 'app-only warp binds the gateway to the WARP client proxy' {
     $oc | Should Match 'socks5h://127\.0\.0\.1:40000'
-    $oc | Should Match 'warp-cli set-mode warp-proxy'
+    $oc | Should Match "'mode', 'proxy'"
   }
   It 'exposes lane-app-stop to restore the original proxy list' {
     $oc | Should Match "'lane-app-stop' \{"
@@ -5185,11 +5185,12 @@ Describe 'WARP connection build' {
     $p | Should Match 'opencode/\$Model|opencode/'' \+'
     $p | Should Match 'Start-Engine @\(''fresh'', \(Get-SelectedModel\)'
     $p | Should Match 'Start-Engine @\(''warp-force'''
-    $p | Should Match 'Start-Engine @\(''wgcf-next'''
+    $p | Should Match 'Start-Engine @\(''wgcf-fresh'''
     $p | Should Match 'Start-Engine @\(''lane-connect'''
     $p | Should Not Match 'opencode-unlimited'
     $p | Should Not Match 'Start-Gateway'
-    $p | Should Not Match '8080|8083'
+    $p | Should Match '127\.0\.0\.1:8080/healthz'
+    $p | Should Not Match '8083'
   }
   It 'has a hidden entrypoint' {
     $cmd = Join-Path $script:repoRoot 'OpenCode Unlimited WARP.cmd'
@@ -5205,12 +5206,14 @@ Describe 'WARP connection build' {
     $p | Should Not Match 'Stop-Process -Id \$r\.Proc\.Id'
   }
 
-  It 'throttles the status probe instead of polling every tick' {
+  It 'runs the status probe off the UI thread and throttles it' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match '\$script:StatusIntervalSec'
-    $fn = [regex]::Match($p, 'function Update-Status(?s).*?\n\}').Value
-    $fn | Should Match 'StatusIntervalSec'
-    $fn | Should Match 'warp-cli'
+    $p | Should Match 'function Start-StatusProbe'
+    $p | Should Match 'function Poll-StatusProbe'
+    $p | Should Match 'BeginInvoke'
+    $p | Should Match 'warp-cli'
+    $p | Should Match 'healthz'
   }
 
   It 'uses the engine direct-probe command instead of inline command quoting' {
@@ -5225,10 +5228,21 @@ Describe 'WARP connection build' {
     $block | Should Match 'Invoke-BlockProbe'
   }
 
-  It 'uses a narrow error detector' {
+  It 'propagates the engine exit code through the wrapper and launcher' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
-    $p | Should Not Match '\(\?i\)error\|failed\|429\|not available'
-    $p | Should Match '"type":"error"'
+    $p | Should Match 'set RC=%ERRORLEVEL%'
+    $p | Should Match 'exit /b %RC%'
+    $p | Should Match 'WScript\.Quit rc'
+    $p | Should Match 'echo done %RC%'
+    $p | Should Match 'Get-RunnerExit'
+    # A 429 is a non-zero exit (warp-test exits 3), not a text pattern.
+    $p | Should Not Match '"type":"error"'
+  }
+
+  It 'propagates a non-zero exit code end to end' {
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -SelfTest 2>&1
+    $LASTEXITCODE | Should Be 0
+    ($out -join "`n") | Should Match 'SELFTEST ok'
   }
 
   It 'does not clean a marker it never writes' {
@@ -5240,8 +5254,119 @@ Describe 'WARP connection build' {
   It 'reports a crashed or failed launcher instead of calling it finished' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
-    $fn | Should Match 'ExitCode'
+    $fn | Should Match 'Get-RunnerExit'
+    $fn | Should Match 'exit unknown'
     $fn | Should Match 'finished with an error'
+  }
+
+  It 'streams output while the command runs' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Add-RunnerText'
+    $p | Should Match 'Add-RunnerText \$script:Runner\.Out'
+    $p | Should Match 'Add-RunnerText \$script:Runner\.Err'
+    $p | Should Match 'OutPos'
+    $p | Should Match 'FileShare\]::ReadWrite'
+  }
+
+  It 'cleans up a stranded tunnel after cancel and close' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Stop-TunnelCleanup'
+    $p | Should Match 'wgcf-cleanup'
+    $cancel = [regex]::Match($p, '(?s)\$bCancel\.Add_Click\(\{.*?\n\}\)').Value
+    $cancel | Should Match 'Stop-TunnelCleanup'
+    $close = [regex]::Match($p, '(?s)\$form\.Add_FormClosing\(\{.*?\n\}\)').Value
+    $close | Should Match 'Stop-TunnelCleanup'
+    $close | Should Match 'Remove-Runner'
+  }
+
+  It 'connects lanes app-only' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "lane-connect', 'warp', '-AppOnly'"
+    $p | Should Match "lane-connect', 'wgcf'"
+    $p | Should Not Match '-SystemImpact'
+  }
+
+  It 'loads the model list from the direct CLI' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '& \$exe models'
+    $p | Should Match 'opencode/\*'
+    $p | Should Match 'models\.txt'
+  }
+
+  It 'self-elevates the panel and opens the TUI de-elevated' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Test-Admin'
+    $p | Should Match '-Verb RunAs'
+    $p | Should Match 'explorer\.exe'
+    $p | Should Match 'oc-warp-open-'
+  }
+
+  It 'survives an abandoned mutex from a crashed panel' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'AbandonedMutexException'
+    $p | Should Match '\$script:HaveMutex = \$true'
+  }
+
+  It 'publishes panel state without clobbering the main panel' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'panel-state\.json'
+    $p | Should Match 'function Write-PanelState'
+    $p | Should Match 'Local\\OpenCodeUnlimited_GUI'
+    $p | Should Match 'running-background'
+  }
+
+  It 'hides to the system tray instead of exiting on minimize and close' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'New-Object System\.Windows\.Forms\.NotifyIcon'
+    $p | Should Match 'function Show-App'
+    $p | Should Match '\$script:ReallyExit'
+    $p | Should Match '\$script:Restoring'
+    $p | Should Match 'Add_Resize'
+    $p | Should Match 'Add_FormClosing'
+    $p | Should Match 'New-Object System\.Windows\.Forms\.ToolStripMenuItem\(''Exit''\)'
+    # Close cancels and hides unless the tray Exit item asked for a real quit.
+    $close = [regex]::Match($p, '(?s)\$form\.Add_FormClosing\(\{.*?\n\}\)').Value
+    $close | Should Match 'if \(-not \$script:ReallyExit\)'
+    $close | Should Match '\$e\.Cancel = \$true'
+    $close | Should Match '\$form\.Hide\(\)'
+    # A second launch asks the running panel to come back from the tray.
+    $p | Should Match 'warp-show\.request'
+    $p | Should Match 'function Check-ShowRequest'
+    $p | Should Match 'Check-ShowRequest'
+    # Hide() must not end the message loop: ShowDialog would exit the process.
+    $p | Should Match '\[Windows\.Forms\.Application\]::Run\(\$form\)'
+    $p | Should Not Match 'ShowDialog\(\)'
+  }
+
+  It 'falls back to traffic+DNS over UDP when HTTPS rotation is exhausted' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'Start-Engine @\(''warp-udp''\)'
+    $p | Should Match 'no clean block after\|rotation exhausted after three WARP key resets'
+    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    # Only a failed fresh/warp-force starts the fallback, and only on the wall text.
+    $fn | Should Match '\$first -eq ''fresh'' -or \$first -eq ''warp-force'''
+    $fn | Should Match 'fallback'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-udp' \{(?s).*?\n  \}").Value
+    $block | Should Match 'mode warp'
+    $block | Should Not Match 'mode doh'
+    $block | Should Match 'Enter-WgcfTunnelLock'
+    $block | Should Match 'Exit-WgcfTunnelLock'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
+  }
+
+  It 'starts the gateway and puts WARP in proxy mode on a one-click connect' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $lane = [regex]::Match($oc, "'lane-connect' \{(?s).*?\n  \}").Value
+    $lane | Should Match "-not \(Get-GatewayPid\)"
+    $lane | Should Match 'Start-Gateway'
+    $fn = [regex]::Match($oc, 'function Connect-WarpAppLane(?s).*?\n\}').Value
+    $fn | Should Match "'mode', 'proxy'"
+    $fn | Should Not Match 'run "warp-cli set-mode warp-proxy" first'
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Not Match 'Confirm-Gateway'
+    $p | Should Not Match 'The gateway is not running'
+    $p | Should Match 'Start-Engine @\(''lane-connect'', ''warp'', ''-AppOnly''\)'
   }
 }
 
