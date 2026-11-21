@@ -2705,6 +2705,12 @@ Describe 'WARP / wgcf lane handoff' {
     ([regex]::Matches($oc, '\$scope = Get-RotationScope')).Count | Should BeGreaterThan 1
   }
 
+  It 'treats a connected system WARP client on a direct gateway proxy as an owned egress lane' {
+    $oc | Should Match 'function Test-SystemWarpOwnsEgress'
+    $oc | Should Match 'Status update:\\s\*Connected'
+    $oc | Should Match 'function Get-RotationScope(?s).{0,400}Test-SystemWarpOwnsEgress'
+  }
+
   It 'keeps app-only dispatch reachable and guards the system rotations' {
     $oc | Should Match '\$appOnly = @\(\$rest'
     $oc | Should Match 'and -not \$appOnly'

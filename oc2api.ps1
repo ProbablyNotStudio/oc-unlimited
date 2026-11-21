@@ -9201,12 +9201,31 @@ function Test-SystemWgcfOwnsEgress {
   try { return (Test-WgcfTunnelActive (Get-WgcfActivationMode)) } catch { return $false }
 }
 
+# App-only mode still rides the system WARP client's global filter whenever the
+# gateway proxy list is "direct" (no loopback lane, no wgcf tunnel). The client
+# then owns the wire, so a system rotation is the only lever that clears a wall;
+# reporting 'none' here would make every automatic rotation a silent no-op.
+function Test-SystemWarpOwnsEgress {
+  $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 5
+  if (-not $st -or $st -notmatch 'Status update:\s*Connected') { return $false }
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    foreach ($p in @($cfg.proxies)) {
+      # A loopback proxy is an app lane (checked before this); any other explicit
+      # proxy routes traffic around the WARP filter, so neither is this wire.
+      if ([string]$p -match '127\.0\.0\.1' -or -not ([string]$p -match '^\s*direct\s*$')) { return $false }
+    }
+  } catch { return $false }
+  return $true
+}
+
 # 'app' | 'system' | 'none' - none means nobody owns the wire, so a rotation
 # would be pure churn and must not run at all.
 function Get-RotationScope {
   if (-not (Test-AppOnlyLane)) { return 'system' }
   if (Test-AppLaneOwnsEgress) { return 'app' }
   if (Test-SystemWgcfOwnsEgress) { return 'system' }
+  if (Test-SystemWarpOwnsEgress) { return 'system' }
   return 'none'
 }
 

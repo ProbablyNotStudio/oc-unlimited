@@ -1,3 +1,8 @@
+## v1.13.53 - 2026-11-21
+
+- **Automatic rotation was a permanent no-op when the gateway rode the system WARP client.** `Get-RotationScope` only recognized a loopback app lane or an active wgcf tunnel. With app-only lanes on, `config.json.proxies = ["direct"]` and a connected WARP client it returned `none`, so every scheduler `wgcf-next`, `wgcf-fresh` and `warp-reset` printed "rotation skipped" and exited 0. The message-budget wall could never clear and egress recovery ended in a 300s timeout.
+- Added `Test-SystemWarpOwnsEgress`: a connected `warp-cli` plus a direct (or absent) gateway proxy list now resolves to `system`, so the owning WARP client is rotated. Loopback or explicit external proxies still fall through, preserving app-lane detection and the no-op guard.
+- Tests: 466/0 Pester, doc-drift 26/26, safe-patch GATE PASS on both files, four-case live scope probe (direct+connected -> system; loopback/external/disconnected -> none).
 ## v1.13.52 - 2026-11-20
 
 Sift council findings, verified against source and fixed with TDD:
