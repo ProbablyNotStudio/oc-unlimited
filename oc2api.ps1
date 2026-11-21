@@ -10129,7 +10129,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'warp-force', 'warp-udp', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
+$usqueOwnedCmds = @('fresh', 'warp-fresh', 'warp-force', 'warp-udp', 'disconnect', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -10326,6 +10326,36 @@ switch ($cmd) {
     } elseif ($mode -eq 'warp-cli') {
       Write-Warn 'WireGuard not installed - wgcf profiles cannot be activated; rotating warp-cli instead'
     }
+    if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+  }
+  'disconnect' {
+    # Tear down every connection the panel can make, regardless of which lane
+    # owns egress: app-lane proxy, wgcf tunnel, and the WARP client. Unlike
+    # wgcf-cleanup this deliberately does NOT reconnect warp-cli afterwards.
+    if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'disconnect')) {
+      Write-Err 'another wgcf rotation or tunnel transition is in progress; disconnect skipped'
+      exit 3
+    }
+    try {
+      [void](Stop-WgcfAppLane)
+      $state = Read-WgcfState
+      $method = [string]$state.method
+      if ($method -eq 'wg-quick' -and (Get-Command wg-quick.exe -ErrorAction SilentlyContinue)) {
+        & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+      }
+      Stop-WgcfWireGuardTunnel
+      Write-WgcfState '' $method
+      $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+      if (Test-Path $warp) { & $warp --accept-tos disconnect *>$null 2>&1 }
+      Write-Ok 'disconnected: app lane stopped, wgcf tunnel removed, WARP client disconnected'
+      exit 0
+    } finally { Exit-WgcfTunnelLock }
+  }
+  'warp-fresh' {
+    # WARP-client-only rotation. 'fresh' tries the wgcf pool first when
+    # WireGuard is installed; this command keeps that lane separate.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
   }
   'warp-force' {

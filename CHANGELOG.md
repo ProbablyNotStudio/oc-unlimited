@@ -1,3 +1,10 @@
+## v1.13.61 - 2026-11-22
+
+- **Ongoing work is visible.** A `WORKING: <label> | Ns | N output lines` line replaces the hint while a command runs; all action buttons grey out and only Cancel stays clickable. The line is driven by the existing 1s timer and reverts to the hint when the runner finishes or is cancelled.
+- **Fresh WARP Block is WARP-only now.** It calls the new `oc2api.ps1 warp-fresh`, which runs `Reset-WarpBlock` without touching the wgcf pool. The old `fresh` command still tries wgcf multi-account rotation first when WireGuard is installed — that is why the button previously connected wgcf; wgcf now stays on its own buttons.
+- **New Disconnect button.** `oc2api.ps1 disconnect` stops the app lane, removes the wgcf WireGuard tunnel, clears wgcf state, and disconnects warp-cli without reconnecting it (unlike `wgcf-cleanup`). Holds the tunnel lock and is refused while usque owns egress.
+- Tests: 503/0 Pester, doc-drift 26/26, safe-patch GATE PASS. Real UI: 3/3 cycles showed the WORKING line, action buttons disabled, Cancel enabled, and full restore on completion. Live disconnect: wgcf tunnel removed, state cleared, WARP Disconnected, gateway still healthy; connection restored afterwards.
+
 ## v1.13.60 - 2026-11-22
 
 - **Fixed Open OpenCode (direct).** The button ran `opencode -m opencode/<model>`, but in opencode v2 `-m`/`--model` only exists on the `run` and `mini` subcommands; the bare form printed help and exited, so nothing opened. It now launches `opencode mini -m opencode/<model>` directly from the already-elevated panel (no Explorer de-elevation shim), so the TUI inherits the High token. Verified by a real button click: new child process, parent = panel PID, `elevated=True`, command line `mini -m opencode/deepseek-v4.1-flash-free`.

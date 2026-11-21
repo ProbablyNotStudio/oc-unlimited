@@ -236,6 +236,7 @@ function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput) {
     [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP')
     return
   }
+  if (-not $KeepOutput) { $script:BusySince = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   try {
     $script:BusyLabel = $Label
     $script:BusyCmd = @($CmdArgs)
@@ -244,6 +245,7 @@ function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput) {
     $script:Runner = $null
     $script:BusyLabel = ''
     $script:BusyCmd = @()
+    Update-BusyUi
     Log "launch failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not start '$Label': $($_.Exception.Message)", 'OpenCode Unlimited WARP')
     return
@@ -251,6 +253,7 @@ function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput) {
   if (-not $KeepOutput) { $txtOutput.Clear() | Out-Null }
   $txtOutput.AppendText("running: $Label`r`n")
   Log "start: $Label"
+  Update-BusyUi
 }
 
 function Runner-Done {
@@ -302,7 +305,7 @@ function Finish-Runner {
   $fallback = $false
   if ($bad -and $script:BusyCmd.Count -gt 0) {
     $first = [string]$script:BusyCmd[0]
-    if (($first -eq 'fresh' -or $first -eq 'warp-force') -and
+    if (($first -eq 'fresh' -or $first -eq 'warp-fresh' -or $first -eq 'warp-force') -and
         ([string]$r.Text -match 'no clean block after|rotation exhausted after three WARP key resets')) {
       $fallback = $true
     }
@@ -313,6 +316,7 @@ function Finish-Runner {
   $script:Runner = $null
   $script:BusyLabel = ''
   $script:BusyCmd = @()
+  Update-BusyUi
   if ($fallback) {
     Log 'primary WARP rotation failed; starting traffic+DNS (UDP) fallback'
     Start-Engine @('warp-udp') 'traffic+DNS (UDP) fallback' -KeepOutput
@@ -571,7 +575,7 @@ $bOpen.Add_Click({ Start-OpenCode })
 
 New-Lbl 'WARP CONNECTION' 20 82 320 20 | Out-Null
 $bFresh = New-Btn 'Fresh WARP Block' 20 106 160 30
-$bFresh.Add_Click({ Start-Engine @('fresh', (Get-SelectedModel)) 'fresh WARP block' })
+$bFresh.Add_Click({ Start-Engine @('warp-fresh', (Get-SelectedModel)) 'fresh WARP block' })
 $bForce = New-Btn 'Force WARP (12)' 188 106 160 30
 $bForce.Add_Click({ Start-Engine @('warp-force', (Get-SelectedModel), '12') 'force WARP rotation' })
 $bWgcfFresh = New-Btn 'wgcf Fresh' 356 106 150 30
@@ -588,6 +592,13 @@ $bWgcfUse.Add_Click({ Start-Engine @('wgcf-use') 'pick clean wgcf account' })
 $bDiag = New-Btn 'WARP Diag' 514 144 150 30
 $bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
 
+$bDisconnect = New-Btn 'Disconnect' 140 182 110 28
+$bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
+
+# Cancel stays clickable while a command runs; everything else greys out.
+$script:ActionButtons = @($bTest, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect)
+
 $bCancel = New-Btn 'Cancel' 20 182 100 28
 $bCancel.Add_Click({
   if ($script:Runner) {
@@ -599,6 +610,7 @@ $bCancel.Add_Click({
     $txtOutput.AppendText("--- cancelled ---`r`n")
     Log "cancelled: $label"
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
+    Update-BusyUi
   }
 })
 
@@ -606,6 +618,24 @@ $lblStatus = New-Lbl 'WARP: checking...' 20 220 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
 $lblHint = New-Lbl 'Direct provider only. Lane connects are app-only; the panel never changes the system route.' 20 244 720 20
 $lblHint.Anchor = 'Top,Left,Right'
+$script:HintIdle = $lblHint.Text
+$script:HintColor = $lblHint.ForeColor
+$script:BusySince = [int64]0
+
+function Update-BusyUi {
+  if (-not $script:Runner) {
+    $lblHint.Text = $script:HintIdle
+    $lblHint.ForeColor = $script:HintColor
+    foreach ($b in $script:ActionButtons) { $b.Enabled = $true }
+    return
+  }
+  $elapsed = [int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() - $script:BusySince)
+  $text = [string]$script:Runner.Text
+  $lines = if ($text) { ([regex]::Matches($text, '\r?\n')).Count + 1 } else { 0 }
+  $lblHint.Text = "WORKING: $($script:BusyLabel)  |  ${elapsed}s  |  $lines output lines"
+  $lblHint.ForeColor = [Drawing.Color]::FromArgb(255, 190, 90)
+  foreach ($b in $script:ActionButtons) { $b.Enabled = $false }
+}
 
 $txtOutput = New-Object System.Windows.Forms.TextBox
 $txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
@@ -624,7 +654,7 @@ $timer.Add_Tick({
   if ($script:Runner) {
     Add-RunnerText $script:Runner.Out 'OutPos'
     Add-RunnerText $script:Runner.Err 'ErrPos'
-    if (Runner-Done) { Finish-Runner }
+    if (Runner-Done) { Finish-Runner } else { Update-BusyUi }
   }
   Poll-StatusProbe
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()

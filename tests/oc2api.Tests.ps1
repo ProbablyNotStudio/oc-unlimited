@@ -5183,7 +5183,7 @@ Describe 'WARP connection build' {
     Test-Path $root | Should Be $true
     $p = Get-Content -LiteralPath $root -Raw
     $p | Should Match 'opencode/\$Model|opencode/'' \+'
-    $p | Should Match 'Start-Engine @\(''fresh'', \(Get-SelectedModel\)'
+    $p | Should Match 'Start-Engine @\(''warp-fresh'', \(Get-SelectedModel\)'
     $p | Should Match 'Start-Engine @\(''warp-force'''
     $p | Should Match 'Start-Engine @\(''wgcf-fresh'''
     $p | Should Match 'Start-Engine @\(''lane-connect'''
@@ -5350,7 +5350,7 @@ Describe 'WARP connection build' {
     $p | Should Match 'no clean block after\|rotation exhausted after three WARP key resets'
     $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
     # Only a failed fresh/warp-force starts the fallback, and only on the wall text.
-    $fn | Should Match '\$first -eq ''fresh'' -or \$first -eq ''warp-force'''
+    $fn | Should Match '\$first -eq ''fresh'' -or \$first -eq ''warp-fresh'' -or \$first -eq ''warp-force'''
     $fn | Should Match 'fallback'
     $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
     $block = [regex]::Match($oc, "'warp-udp' \{(?s).*?\n  \}").Value
@@ -5359,6 +5359,44 @@ Describe 'WARP connection build' {
     $block | Should Match 'Enter-WgcfTunnelLock'
     $block | Should Match 'Exit-WgcfTunnelLock'
     $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
+  }
+
+  It 'shows an ongoing command and keeps only Cancel clickable' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Update-BusyUi'
+    $p | Should Match 'WORKING: \$\(\$script:BusyLabel\)'
+    $p | Should Match '\$\{elapsed\}s'
+    $p | Should Match '\$script:HintIdle'
+    $p | Should Match '\$script:BusySince'
+    $p | Should Match '\$script:ActionButtons'
+    $fn = [regex]::Match($p, 'function Update-BusyUi(?s).*?\n\}').Value
+    # Idle restores every action button; busy disables them, not Cancel.
+    $fn | Should Match '\$b\.Enabled = \$true'
+    $fn | Should Match '\$b\.Enabled = \$false'
+    $fn | Should Not Match 'bCancel'
+    $p | Should Match 'Update-BusyUi'
+  }
+
+  It 'disconnects every lane from one button' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Disconnect'"
+    $p | Should Match 'Start-Engine @\(''disconnect''\)'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'disconnect' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Stop-WgcfAppLane'
+    $block | Should Match 'Stop-WgcfWireGuardTunnel'
+    $block | Should Match '--accept-tos disconnect'
+    $block | Should Not Match '--accept-tos connect'
+    $block | Should Match 'Enter-WgcfTunnelLock'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''disconnect'''
+  }
+
+  It 'keeps wgcf rotation separate from the WARP-only Fresh button' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-fresh' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Reset-WarpBlock -Model \$m -MaxCycles \$n'
+    $block | Should Not Match 'Invoke-WgcfWithWarpKeyFallback'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-fresh'''
   }
 
   It 'starts the gateway and puts WARP in proxy mode on a one-click connect' {
