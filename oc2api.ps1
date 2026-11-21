@@ -580,6 +580,13 @@ function Reset-WarpBlock {
   if ($Force -and $probe.Code -eq '200') {
     Write-Info ("forced rotation: current block answers for {0}; rotating anyway" -f $Model)
   }
+  # A WARP key reset tears down the route. If the direct CLI is mid-turn it
+  # would get ECONNRESET; defer to the next scheduler tick instead.
+  if (Test-DirectCliBusy) {
+    Write-Warn 'rotation: direct CLI mid-turn - deferring WARP key reset'
+    $ErrorActionPreference = $prev
+    return $false
+  }
 
   # Serialize with the wgcf/usque supervisors: a forced warp-cli cycle tears
   # down a WireGuard tunnel if one is up, so it must never race a rotation.
@@ -1763,25 +1770,80 @@ function Get-RoutedQuietSeconds {
 # rotation move while the one request that just hit a 429 is still counted.
 # Returns 'idle' or 'busy'. When the panel's lane-state is unavailable it falls
 # back to routed-log quiet so a CLI-only run still rotates.
+# A direct `opencode` client never crosses the gateway, so the gateway monitor
+# cannot see its in-flight turn. Read the session DB read-only and treat an
+# unfinished assistant row (or a queued user turn) on the direct provider as a
+# busy lane. A tunnel swap while that turn is streaming is what produces the
+# ECONNRESET the user sees.
+function Test-DirectSessionBusy {
+  param([object[]]$Activity, [int64]$NowMs = 0, [int]$MaxAgeSec = 900)
+  if ($NowMs -le 0) { $NowMs = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
+  $windowMs = [int64]([Math]::Max(1, $MaxAgeSec) * 1000)
+  $toI64 = { param($v) if ($null -eq $v -or $v -is [array]) { [int64]0 } else { [int64]$v } }
+  foreach ($r in @($Activity)) {
+    if (-not $r) { continue }
+    if ((& $toI64 $r.time_archived) -gt 0) { continue }
+    if ($null -ne $r.parent_id -and [string]$r.parent_id) { continue }
+    if ([string]$r.assistant_provider -ne 'opencode') { continue }
+    $age = [int64]$NowMs - (& $toI64 $r.newest_time)
+    if ($age -lt 0 -or $age -gt $windowMs) { continue }
+    if ([string]$r.newest_type -eq 'user') { return $true }
+    if ([string]$r.newest_type -eq 'assistant' -and -not [bool]$r.assistant_completed) { return $true }
+  }
+  return $false
+}
+
+function Test-DirectCliBusy {
+  param([string]$DbPath = '', [int]$MaxAgeSec = 900)
+  if (-not $DbPath) { $DbPath = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db' }
+  if (-not (Test-Path -LiteralPath $DbPath)) { return $false }
+  $py = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $py) { return $false }
+  $helper = Join-Path $PSScriptRoot 'tools\direct-cli-busy.py'
+  if (-not (Test-Path -LiteralPath $helper)) { return $false }
+  $sinceMs = [int64]([DateTimeOffset]::Now.AddSeconds(-[Math]::Max(1, $MaxAgeSec)).ToUnixTimeMilliseconds())
+  $out = (& $py.Source $helper $DbPath $sinceMs 2>$null | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return $true }
+  try {
+    # PS 5.1 pipes a JSON array through ConvertFrom-Json as one nested array;
+    # -InputObject keeps the rows flat.
+    $rows = @(ConvertFrom-Json -InputObject $out)
+  } catch { return $true }
+  return (Test-DirectSessionBusy -Activity $rows -MaxAgeSec $MaxAgeSec)
+}
 function Wait-LaneIdle {
-  param([int]$TimeoutSec = 30, [switch]$AllowSingleRequest)
+  param([int]$TimeoutSec = 30, [switch]$AllowSingleRequest, [switch]$SkipDirectCheck)
   $deadline = (Get-Date).AddSeconds([Math]::Max(0, $TimeoutSec))
   $confirm = 0
   $waited = 0
+  $directBusy = $false
+  $directCheckedAt = [int64]0
   while ($true) {
+    $tickNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    if (-not $SkipDirectCheck -and ($tickNow - $directCheckedAt) -ge 3) {
+      $directCheckedAt = $tickNow
+      $directBusy = Test-DirectCliBusy
+    }
     $s = Read-LaneState
     if ($s.Known) {
       $reqOk = if ($AllowSingleRequest) { [int]$s.Requests -le 1 } else { [int]$s.Requests -eq 0 }
-      if ($reqOk -and [int]$s.Streams -eq 0) { $confirm++ } else { $confirm = 0 }
+      if ($reqOk -and [int]$s.Streams -eq 0 -and -not $directBusy) { $confirm++ } else { $confirm = 0 }
       if ($confirm -ge 2) { return 'idle' }
-    } elseif ((Get-RoutedQuietSeconds) -ge [int]$script:WgcfDrainQuietSec) {
+    } elseif ((Get-RoutedQuietSeconds) -ge [int]$script:WgcfDrainQuietSec -and -not $directBusy) {
       return 'idle'
     } else {
       $confirm = 0
     }
-    if ((Get-Date) -ge $deadline) { break }
+    if ((Get-Date) -ge $deadline) {
+      # A busy gateway can be drained best-effort, but a live direct CLI turn
+      # cannot be cut at all - report it distinctly so even a forced rotation
+      # defers instead of swapping the tunnel mid-stream.
+      if ($directBusy) { return 'direct-busy' }
+      break
+    }
     if ($waited -gt 0 -and ($waited % 5) -eq 0) {
       $d = if ($s.Known) { 'reqs={0} streams={1}' -f $s.Requests, $s.Streams } else { 'lane-state unknown' }
+      if ($directBusy) { $d += ', direct=busy' } else { $d += ', direct=idle' }
       Write-Info ('drain: waiting for lane idle ({0}) - {1}s' -f $d, $waited)
     }
     Start-Sleep -Milliseconds 1000
@@ -3365,6 +3427,10 @@ function Reset-WarpBlockWgcf {
   if ($wgcfActive) {
     $proactive = [bool]$Rotate
     $drain = Wait-LaneIdle -TimeoutSec ([int]$script:WgcfDrainSec) -AllowSingleRequest:(-not $proactive)
+    if ($drain -eq 'direct-busy') {
+      Write-Warn 'rotation: direct CLI mid-turn - deferring (no tunnel swap while the client is streaming)'
+      return $false
+    }
     if ($drain -ne 'idle') {
       if ($proactive) {
         Write-Warn 'rotation: gateway lane still busy - deferring (keeping the current clean account)'
@@ -4820,6 +4886,32 @@ function Get-WgcfUsePick {
     if ($pick) { return $pick }
   }
   return ($inv | Select-Object -First 1)
+}
+
+# One wgcf pass walks 1/12..12/12. If no clean /64 answers, reset the WARP
+# registration keys once and walk the accounts again. Bounded to three rounds:
+# 12/12 -> reset keys -> 1/12..12/12 -> reset keys -> 1/12..12/12. A clean
+# block in any round wins; a model error or forced pick stops the loop.
+function Invoke-WgcfWithWarpKeyFallback {
+  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 12,
+        [int]$CooldownSec = -1, [int]$Rounds = 3, [switch]$Force, [switch]$Rotate)
+  if ($Rounds -lt 1) { $Rounds = 1 }
+  for ($round = 1; $round -le $Rounds; $round++) {
+    Write-Info ("wgcf round {0}/{1}: scanning up to {2} account(s)" -f $round, $Rounds, $MaxCycles)
+    if (Reset-WarpBlockWgcf -Model $Model -MaxCycles $MaxCycles -CooldownSec $CooldownSec -Force:$Force -Rotate:$Rotate) {
+      return $true
+    }
+    if ($round -ge $Rounds) { break }
+    if (Test-DirectCliBusy) {
+      Write-Warn 'rotation: direct CLI mid-turn - deferring the WARP key reset'
+      return $false
+    }
+    Write-Warn ("wgcf round {0}/{1} found no clean block - WARP key reset {0}/{2}" -f $round, $Rounds, ($Rounds - 1))
+    if (-not (Reset-WarpBlock -Model $Model -MaxCycles 1 -Force)) {
+      Write-Warn 'WARP key reset failed - giving the remaining wgcf rounds a chance anyway'
+    }
+  }
+  return $false
 }
 
 function Wgcf-Use {
@@ -10195,8 +10287,8 @@ switch ($cmd) {
     $mode = Get-WgcfActivationMode
     if ((Test-Wgcf) -and ($mode -eq 'wireguard' -or $mode -eq 'wg-quick')) {
       Write-Info "trying wgcf multi-account rotation for $m (mode: $mode)..."
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool) { exit 0 }
-      Write-Warn 'wgcf rotation exhausted, falling back to warp-cli'
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool) { exit 0 }
+      Write-Warn 'wgcf rotation exhausted after three WARP key resets'
     } elseif ($mode -eq 'warp-cli') {
       Write-Warn 'WireGuard not installed - wgcf profiles cannot be activated; rotating warp-cli instead'
     }
@@ -10302,9 +10394,8 @@ switch ($cmd) {
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool -Force) { exit 0 }
-      Write-Warn 'wgcf rotation did not produce a clean account; falling back to warp-cli'
-      if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool -Force) { exit 0 }
+      Write-Warn 'wgcf rotation exhausted after three WARP key resets'
     }
     if ($mode -eq 'warp-cli') {
       Write-Warn 'WireGuard is not installed, so wgcf profiles cannot be activated.'
@@ -10333,8 +10424,8 @@ switch ($cmd) {
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool -Rotate) { exit 0 }
-      Write-Warn 'wgcf proactive rotation found no distinct clean account'
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool -Rotate) { exit 0 }
+      Write-Warn 'wgcf proactive rotation exhausted after three WARP key resets'
       exit 3
     }
     Write-Err ("wgcf-next needs WireGuard activation (current mode: {0})" -f $mode)

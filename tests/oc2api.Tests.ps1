@@ -1832,19 +1832,19 @@ Describe 'gateway lane-drain gate' {
   }
   It 'drains to idle on a fresh idle signal' {
     New-Lane -Requests 0 -Streams 0
-    (Wait-LaneIdle -TimeoutSec 8) | Should Be 'idle'
+    (Wait-LaneIdle -TimeoutSec 8 -SkipDirectCheck) | Should Be 'idle'
   }
   It 'refuses to call a busy lane idle before the timeout' {
     New-Lane -Requests 3 -Streams 2
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = Wait-LaneIdle -TimeoutSec 2
+    $r = Wait-LaneIdle -TimeoutSec 2 -SkipDirectCheck
     $sw.Stop()
     $r | Should Be 'busy'
     $sw.ElapsedMilliseconds | Should BeGreaterThan 1200
   }
   It 'lets a reactive rotation move past the one request that just failed' {
     New-Lane -Requests 1 -Streams 0
-    (Wait-LaneIdle -TimeoutSec 8 -AllowSingleRequest) | Should Be 'idle'
+    (Wait-LaneIdle -TimeoutSec 8 -AllowSingleRequest -SkipDirectCheck) | Should Be 'idle'
   }
   It 'keeps the drain in Reset-WarpBlockWgcf and never flips without it' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
@@ -1852,6 +1852,22 @@ Describe 'gateway lane-drain gate' {
     $oc | Should Match 'rotation: gateway lane idle - proceeding'
     $oc | Should Match 'deferring \(keeping the current clean account\)'
     $oc | Should Match 'proceeding \(forced rotation\)'
+  }
+  It 'defers even a forced rotation while the direct CLI is mid-turn' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wait-LaneIdle(?s).*?\n\}').Value
+    $fn | Should Match "return 'direct-busy'"
+    $rot = [regex]::Match($oc, 'function Reset-WarpBlockWgcf(?s).*?\n\}').Value
+    $rot | Should Match "eq 'direct-busy'"
+    $rot | Should Match 'direct CLI mid-turn'
+  }
+  It 'never resets WARP keys while the direct CLI is mid-turn' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $warp = [regex]::Match($oc, 'function Reset-WarpBlock(?s).*?\n\}').Value
+    $warp | Should Match 'Test-DirectCliBusy'
+    $warp | Should Match 'direct CLI mid-turn'
+    $fb = [regex]::Match($oc, 'function Invoke-WgcfWithWarpKeyFallback(?s).*?\n\}').Value
+    $fb | Should Match 'Test-DirectCliBusy'
   }
   It 'exposes lane-state in the engine usage-free helper set' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
@@ -5141,6 +5157,54 @@ Describe 'model router chain' {
   It 'drops quarantine entries for models no longer in the chain' {
     $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
     $r | Should Match 'delete .+\.models\['
+  }
+}
+
+Describe 'direct lane drain and WARP key fallback' {
+  It 'treats an in-flight direct opencode turn as busy' {
+    $rows = @(
+      [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'assistant'; newest_seq = 9; newest_time = 1795256821102; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 0; assistant_provider = 'opencode'; last_user_time = 1795256820929 }
+    )
+    Test-DirectSessionBusy -Activity $rows -NowMs 1795256830000 -MaxAgeSec 900 | Should Be $true
+  }
+  It 'ignores finished, stale, archived, parent and gateway turns' {
+    $base = [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'assistant'; newest_seq = 9; newest_time = 1795256821102; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 1; assistant_provider = 'opencode'; last_user_time = 1795256820929 }
+    $now = 1795256830000
+    Test-DirectSessionBusy -Activity @($base) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $inflight = $base | Select-Object *; $inflight.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($inflight) -NowMs ($now + 1000000) -MaxAgeSec 900 | Should Be $false
+    $archived = $base | Select-Object *; $archived.time_archived = 1; $archived.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($archived) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $parent = $base | Select-Object *; $parent.parent_id = 'ses_parent'; $parent.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($parent) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $gateway = $base | Select-Object *; $gateway.assistant_completed = 0; $gateway.assistant_provider = 'opencode-unlimited'
+    Test-DirectSessionBusy -Activity @($gateway) -NowMs $now -MaxAgeSec 900 | Should Be $false
+  }
+  It 'treats a queued user turn as busy' {
+    $rows = @(
+      [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'user'; newest_seq = 10; newest_time = 1795256829900; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 1; assistant_provider = 'opencode'; last_user_time = 1795256829900 }
+    )
+    Test-DirectSessionBusy -Activity $rows -NowMs 1795256830000 -MaxAgeSec 900 | Should Be $true
+  }
+  It 'drains the direct CLI lane before a tunnel swap' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wait-LaneIdle(?s).*?\n\}').Value
+    $fn | Should Match 'Test-DirectCliBusy'
+    $fn | Should Match 'direct=busy'
+    $fn | Should Match '\$directBusy'
+  }
+  It 'retries wgcf three rounds with one WARP key reset between them' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Invoke-WgcfWithWarpKeyFallback(?s).*?\n\}').Value
+    $fn | Should Match 'Reset-WarpBlockWgcf'
+    $fn | Should Match 'Reset-WarpBlock -Model \$Model -MaxCycles 1 -Force'
+    $fn | Should Match 'WARP key reset'
+    $fn | Should Match '\$Rounds = 3'
+    foreach ($cmd in @('fresh', 'wgcf-fresh', 'wgcf-next')) {
+      $re = "(?m)^  '" + [regex]::Escape($cmd) + "'\s+\{(?s).*?(?=^  '[^']+'\s+\{|\z)"
+      $block = [regex]::Match($oc, $re).Value
+      $block | Should Match 'Invoke-WgcfWithWarpKeyFallback'
+    }
   }
 }
 

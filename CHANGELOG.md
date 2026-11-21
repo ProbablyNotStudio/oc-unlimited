@@ -1,3 +1,9 @@
+## v1.13.56 - 2026-11-21
+
+- **Rotation no longer cuts the direct `opencode` CLI mid-turn.** The gateway monitor cannot see a direct client, so the idle gate used to call a lane busy with a streaming TUI idle. `tools/direct-cli-busy.py` reads `opencode.db` read-only and reports unfinished assistant rows (or queued user turns) on provider `opencode`. `Wait-LaneIdle` now polls it, returns a distinct `direct-busy`, and `Reset-WarpBlockWgcf` / `Reset-WarpBlock` both defer the tunnel swap and the WARP key reset while that turn is live — including forced rotations. No more `ECONNRESET` when a clean block activates.
+- **Wgcf fallback now cycles three times before giving up.** `Invoke-WgcfWithWarpKeyFallback` scans 1/12..12/12, resets the WARP registration keys once, scans the accounts again, and repeats up to three rounds. `fresh`, `wgcf-fresh`, and `wgcf-next` all use it. A live direct turn suspends the key reset instead of cutting it.
+- Tests: 479/0 Pester (10 new), doc-drift 26/26, safe-patch GATE PASS, live direct-busy probe on this host.
+
 ## v1.13.55 - 2026-11-21
 
 - **Removed the fixed 170k-prompt-token rotation trigger.** It assumed every model has the same context window; hy4 is 1m and deepseek 250k, so a raw token count says nothing about the quota meter that actually walls the lane. `$script:WgcfTokThreshold` is gone. The scheduler now rotates on a recent 429, 80% of the learned message budget, or 25 min age (`oc-unlimited-gui.ps1:4042-4055`).
