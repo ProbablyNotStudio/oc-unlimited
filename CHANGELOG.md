@@ -1,3 +1,9 @@
+## v1.13.73 - 2026-11-23
+
+- **Rotation now enforces app-only WARP mode.** `Ensure-AppOnlyWarpMode` runs at the start of `Reset-WarpBlock` and `Reset-WarpBlockWgcf`: in app-only scope it refuses full-tunnel WARP, switches the client to SOCKS proxy mode, and reconnects before any key reset. Previously rotation inherited whatever mode the client was in, so a full-tunnel mode installed catch-all `0.0.0.0/5` and `::/3` routes and took down Tailscale despite the panel being app-only.
+- Verified live: after switching the client to `WarpProxy`, the catch-all routes disappeared and `tailscale status` came back online. The `warp-udp` last resort still sets full-tunnel mode deliberately; the next rotation now restores app-only proxy mode.
+- Tests: 517/0 Pester, GATE PASS.
+
 ## v1.13.72 - 2026-11-22
 
 - Added all council must-haves plus novel ideas 11 and 13. Failure journal: `wgcf-accounts/failures.jsonl` records action, exit code, stderr signature, egress IP and a suggested button; the hint line shows the last failure and never auto-clicks. Structured timestamped log pane file `wgcf-accounts/logs/warp-panel.log` (2 MB rotate).

@@ -627,10 +627,29 @@ function ConvertFrom-TraceIp {
   return ''
 }
 
+function Ensure-AppOnlyWarpMode {
+  # App-only scope means WARP must stay in SOCKS proxy mode: a full-tunnel
+  # client installs catch-all 0.0.0.0/5 and ::/3 routes that capture other
+  # VPNs (Tailscale) and change the whole host, not just opencode.
+  if (-not (Test-AppOnlyLane)) { return $true }
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') { return $true }
+  Write-Info 'app-only scope: switching WARP from full tunnel to SOCKS proxy mode before rotation'
+  [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+  [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 15)
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+    Write-Err 'could not put WARP into app-only proxy mode; rotation refused'
+    return $false
+  }
+  return $true
+}
+
 function Reset-WarpBlock {
   param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10, [switch]$Force)
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (-not (Test-Path $warp)) { Write-Err 'warp-cli not found'; return $false }
+  if (-not (Ensure-AppOnlyWarpMode)) { return $false }
 
   $prev = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
@@ -3444,6 +3463,7 @@ function Wgcf-TestAccount {
 function Reset-WarpBlockWgcf {
   param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10, [int]$CooldownSec = -1, [switch]$Force, [switch]$Rotate)
   if (-not (Test-Wgcf)) { Write-Err 'wgcf.exe not found'; return $false }
+  if (-not (Ensure-AppOnlyWarpMode)) { return $false }
   if ($CooldownSec -lt 0) { $CooldownSec = $script:BurnCooldownSec }
   # burns.log is trimmed to one day, so a cooldown beyond that would silently
   # stop skipping anything. Clamp instead of pretending it works.

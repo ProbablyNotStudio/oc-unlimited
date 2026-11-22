@@ -3021,6 +3021,7 @@ Describe 'rotation parallel pre-scan' {
     ForEach-Object { $_.Extent.Text }) -join "`n`n"
 
   function Test-Wgcf { return $true }
+  function Ensure-AppOnlyWarpMode { return $true }
   function Get-WgcfActivationMode { return 'wireguard' }
   function Test-Elevated { return $true }
   function Enter-WgcfTunnelLock { param([int]$TimeoutMs, [string]$Label, [switch]$Quiet) return $true }
@@ -5226,6 +5227,16 @@ Describe 'WARP connection build' {
     $p | Should Match 'LAST FAILURE:'
     $p | Should Match 'function Write-PanelLogLine'
     $p | Should Match 'warp-panel\.log'
+  }
+
+  It 'keeps rotation in app-only WARP proxy mode' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Ensure-AppOnlyWarpMode(?s).*?\n\}').Value
+    $fn | Should Match 'Test-AppOnlyLane'
+    $fn | Should Match "'mode', 'proxy'"
+    $fn | Should Match 'full tunnel'
+    $r = [regex]::Match($oc, 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $r | Should Match 'Ensure-AppOnlyWarpMode'
   }
 
   It 'shows a five-node health lattice and gateway lane pill' {
