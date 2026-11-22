@@ -2734,11 +2734,14 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
     $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
     $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+    $highPw = [string]((Get-Content -LiteralPath $highCfg -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password)
     $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
     $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
-    $body = "@echo off`r`n$line`r`nexit /b 0`r`n"
+    # The scheduled task does not inherit the panel's environment. Set the
+    # High-service password in the wrapper as well as in the encoded command.
+    $body = "@echo off`r`nset OPENCODE_PASSWORD=$highPw`r`n$line`r`nexit /b 0`r`n"
     [IO.File]::WriteAllText($wrapper, (ConvertTo-CmdSafe $body), (Get-AnsiEncoding))
     $name = New-LimitedTask $wrapper $WorkDir $RunLevel
     $script:TaskCleanup += [pscustomobject]@{ Task = $name; Wrapper = $wrapper }

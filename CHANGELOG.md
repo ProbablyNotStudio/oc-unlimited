@@ -1,3 +1,10 @@
+## v1.13.68 - 2026-11-22
+
+- **Fixed the High-service password on both Open OpenCode buttons.** The scheduled-task wrapper used by the main panel's `Open Elevated (Admin)` now writes `OPENCODE_PASSWORD` from `high-service.json` before launching the encoded terminal command; the WARP panel launches its TUI through a wrapper that sets the password in the child itself. No more `Server at http://127.0.0.1:28895 requires a password` error.
+- **Open OpenCode opens a WARP-model session.** v2 has no top-level model flag, so the panel creates a fresh `session_v2` row pinned to `opencode-unlimited/<selected model>` and attaches the TUI to it. It reuses an existing TUI only if that session's provider is already `opencode-unlimited`; direct-model windows are not reused. The model JSON is passed via env so PowerShell 5.1 cannot strip its quotes.
+- Verified by real click: wrapper contained `set OPENCODE_PASSWORD=...`, child `opencode.exe --server ... -s ses_d1e9a639fc51` spawned under it, and the new session row stored `{"id":"beam-free","providerID":"opencode-unlimited"}`.
+- Tests: 509/0 Pester, doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.67 - 2026-11-22
 
 - **Direct Test Model now runs in a real CLI session.** Instead of the isolated throwaway probe, the direct picker calls the new `oc2api.ps1 warp-test-session <sid> <model>`, which attaches to the shared High service on port 28895 and sends the one-word prompt into the chosen session. The session id defaults to `ses_1f3a12136983` and is configurable in `wgcf-accounts/test-session.json` (gitignored). Result is classified as 200/429/ERR and shown in the panel output.

@@ -5305,19 +5305,24 @@ Describe 'WARP connection build' {
     $p | Should Match 'function Test-Admin'
     $p | Should Match '-Verb RunAs'
     $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
-    # Reuse the OC Unlimited TUI when one is open; otherwise attach to the
-    # same High service with a fresh session instead of forking a new server.
+    # Reuse only a WARP-model TUI; otherwise create a session pinned to the
+    # unlimited provider and attach it to the same High service.
     $fn | Should Match 'Get-CimInstance Win32_Process -Filter "Name=''opencode.exe''"'
+    $fn | Should Match 'Get-SessionProvider'
+    $fn | Should Match "opencode-unlimited"
+    $fn | Should Match 'New-UnlimitedSession'
+    $fn | Should Match 'Get-SelectedUnlimitedModel'
     $fn | Should Match '-s\\s\+ses_'
     $fn | Should Match '\[WarpTrayWin32\]::ShowWindow'
     $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'
     $fn | Should Match 'high-service\.json'
     $fn | Should Match 'Register-HighSession'
-    $fn | Should Match "-ArgumentList @\('--server'"
+    $fn | Should Match 'set OPENCODE_PASSWORD='
+    $fn | Should Match 'oc-warp-open-'
+    $fn | Should Match '/k '
     $fn | Should Not Match "'mini'"
     $fn | Should Match 'Test-Admin'
     $fn | Should Not Match 'explorer\.exe'
-    $fn | Should Not Match 'oc-warp-open-'
   }
 
   It 'survives an abandoned mutex from a crashed panel' {
@@ -5402,6 +5407,14 @@ Describe 'WARP connection build' {
     $fn | Should Match '\$env:OC_WARP_HWID'
     $fn | Should Match 'probe-'
     $fn | Should Match '\$hwid'
+  }
+
+  It 'passes the High-service password to elevated window wrappers' {
+    $g = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $fn = [regex]::Match($g, 'function Start-WindowTask(?s).*?\n\}').Value
+    $fn | Should Match 'high-service\.json'
+    $fn | Should Match 'set OPENCODE_PASSWORD='
+    $fn | Should Match 'EncodedCommand'
   }
 
   It 'relaunches the panel from a button' {

@@ -444,6 +444,89 @@ function Register-HighSession([string]$SessionId, [int]$Port) {
   } catch {}
 }
 
+function Invoke-SessionPy([string]$Script, [string[]]$PyArgs) {
+  $pyExe = $null
+  foreach ($c in @('python.exe', 'python')) {
+    $cmd = Get-Command $c -ErrorAction SilentlyContinue
+    if ($cmd) { $pyExe = $cmd.Source; break }
+  }
+  if (-not $pyExe) { return '' }
+  $pyFile = Join-Path $env:TEMP ('oc-warp-sess-' + [guid]::NewGuid().ToString('N') + '.py')
+  $outFile = $pyFile + '.out'
+  try {
+    [IO.File]::WriteAllText($pyFile, $Script, (New-Object Text.UTF8Encoding($false)))
+    & $pyExe $pyFile @PyArgs > $outFile 2>$null
+    return (Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue).Trim()
+  } catch { return '' } finally {
+    Remove-Item -LiteralPath $pyFile, $outFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Get-SessionProvider([string]$Sid) {
+  $db = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
+  if (-not (Test-Path -LiteralPath $db) -or $Sid -notmatch '^ses_[A-Za-z0-9_-]+$') { return '' }
+  $py = @'
+import sqlite3, sys, json
+db, sid = sys.argv[1], sys.argv[2]
+try:
+    c = sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=5)
+    row = c.execute("select model from session_v2 where id=?", (sid,)).fetchone()
+    if row and row[0]:
+        print(str(json.loads(row[0]).get('providerID', '')))
+except Exception:
+    pass
+'@
+  return (Invoke-SessionPy $py @($db, $Sid))
+}
+
+function New-UnlimitedSession([string]$Model, [string]$Directory) {
+  # v2 has no top-level model flag, so create a session row pinned to the WARP
+  # provider/model and open that session. Existing sessions are untouched.
+  $db = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
+  if (-not (Test-Path -LiteralPath $db)) { return '' }
+  $sid = 'ses_' + ([guid]::NewGuid().ToString('N').Substring(0, 12))
+  $modelJson = (@{ id = $Model; providerID = 'opencode-unlimited' } | ConvertTo-Json -Compress)
+  $py = @'
+import sqlite3, sys, os
+db, sid, title, ts, directory = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+model = os.environ['OC_WARP_MODEL_JSON']
+try:
+    conn = sqlite3.connect(db, timeout=5)
+    cur = conn.cursor()
+    info = cur.execute("PRAGMA table_info(session_v2)").fetchall()
+    cols = [r[1] for r in info]
+    required = [r[1] for r in info if r[3] and r[4] is None and not r[5]]
+    cur.execute("SELECT * FROM session_v2 ORDER BY time_updated DESC LIMIT 1")
+    tcols = [d[0] for d in cur.description]
+    trow = cur.fetchone()
+    tmpl = dict(zip(tcols, trow)) if trow else {}
+    values = {'id': sid, 'title': title, 'time_created': ts, 'time_updated': ts, 'model': model}
+    if 'slug' in cols: values['slug'] = 'session-' + sid.split('_', 1)[-1][:12]
+    if 'directory' in cols: values['directory'] = directory
+    for c in required:
+        if c not in values:
+            if c in tmpl and tmpl[c] is not None: values[c] = tmpl[c]
+            else:
+                print('ERROR: no template for ' + c); sys.exit(1)
+    use = [c for c in values if c in cols]
+    q = 'INSERT INTO session_v2 (' + ','.join(use) + ') VALUES (' + ','.join('?' for _ in use) + ')'
+    cur.execute(q, [values[c] for c in use])
+    conn.commit(); conn.close()
+    print(sid)
+except Exception as e:
+    print('ERROR: ' + str(e)); sys.exit(1)
+'@
+  $oldModelJson = $env:OC_WARP_MODEL_JSON
+  $env:OC_WARP_MODEL_JSON = $modelJson
+  try {
+    $out = Invoke-SessionPy $py @($db, $sid, ('WARP ' + $Model + ' - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), ([DateTimeOffset]::Now.ToUnixTimeMilliseconds()), $Directory)
+  } finally {
+    if ($null -eq $oldModelJson) { Remove-Item Env:OC_WARP_MODEL_JSON -ErrorAction SilentlyContinue } else { $env:OC_WARP_MODEL_JSON = $oldModelJson }
+  }
+  if ($out -match '^ses_') { return $out }
+  return ''
+}
+
 function Start-OpenCode {
   $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
   $exe = Get-DirectExe
@@ -460,10 +543,13 @@ function Start-OpenCode {
     foreach ($c in $clients) {
       $existing = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
       if ($existing -and $existing.MainWindowHandle -ne [IntPtr]::Zero) {
+        $sidMatch = [regex]::Match($c.CommandLine, '-s\s+(ses_[A-Za-z0-9_-]+)')
+        $provider = if ($sidMatch.Success) { Get-SessionProvider $sidMatch.Groups[1].Value } else { '' }
+        if ($provider -ne 'opencode-unlimited') { continue }
         [void][WarpTrayWin32]::ShowWindow($existing.MainWindowHandle, 9)
         [void][WarpTrayWin32]::SetForegroundWindow($existing.MainWindowHandle)
         try { Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::AppActivate([int]$c.ProcessId) } catch {}
-        Log "reuse existing OpenCode window (pid $($c.ProcessId)); no new session"
+        Log "reuse existing WARP-model OpenCode window (pid $($c.ProcessId)); no new session"
         return
       }
     }
@@ -487,13 +573,19 @@ function Start-OpenCode {
       } finally { $env:OPENCODE_PASSWORD = $old }
       if (-not $alive) { throw "OC Unlimited High service did not start on port $port" }
     }
-    $sid = 'ses_' + ([guid]::NewGuid().ToString('N').Substring(0, 12))
+    $model = Get-SelectedUnlimitedModel
+    $sid = New-UnlimitedSession $model $folder
+    if (-not $sid) { throw 'could not create a WARP-model session (Python or DB unavailable)' }
     Register-HighSession $sid $port
-    $old = $env:OPENCODE_PASSWORD
-    $env:OPENCODE_PASSWORD = [string]$cfg.password
-    try {
-      $proc = Start-Process -FilePath $exe -ArgumentList @('--server', ("http://127.0.0.1:$port"), '-s', $sid) -WorkingDirectory $folder -PassThru -ErrorAction Stop
-    } finally { $env:OPENCODE_PASSWORD = $old }
+    # Set the High-service password in the child's own wrapper. Relying on the
+    # panel's env alone left some launches asking for OPENCODE_PASSWORD.
+    $pw = [string]$cfg.password
+    $wrapper = Join-Path $env:TEMP ('oc-warp-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
+    $body = "@echo off`r`n" +
+            "set OPENCODE_PASSWORD=$pw`r`n" +
+            "`"$( $exe )`" --server http://127.0.0.1:$port -s $sid`r`n"
+    [IO.File]::WriteAllText($wrapper, $body, (Get-AnsiEncoding))
+    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/k "' + $wrapper + '"') -WorkingDirectory $folder -PassThru -ErrorAction Stop
     Log "open opencode/$sid on shared High service :$port (elevated pid $($proc.Id))"
   } catch {
     Log "open failed: $($_.Exception.Message)"
