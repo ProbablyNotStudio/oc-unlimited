@@ -1,3 +1,9 @@
+## v1.13.69 - 2026-11-22
+
+- **Rotate + Retry button.** Borrowed openhop's best idea: react to the real session's limit state. The button runs a bounded app-only `warp-fresh <model> 2`, then on success chains `warp-test-session <sid> <model>` to retry the chosen session. The chain is a generic `-Then` on `Start-Engine`, consumed in `Finish-Runner` only on exit 0; a failed rotation still goes to the UDP fallback instead.
+- Verified live: log showed `start: rotate WARP block` → `rotate WARP block: finished (exit 0)` → `start: retry opencode/deepseek-v4.1-flash-free in ses_1f3a12136983` → `finished with an error (exit 3)` (the expected 429 on the exhausted real session). No system-wide WARP/TUN/PATH changes were adopted from openhop.
+- Tests: 510/0 Pester, doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.68 - 2026-11-22
 
 - **Fixed the High-service password on both Open OpenCode buttons.** The scheduled-task wrapper used by the main panel's `Open Elevated (Admin)` now writes `OPENCODE_PASSWORD` from `high-service.json` before launching the encoded terminal command; the WARP panel launches its TUI through a wrapper that sets the password in the child itself. No more `Server at http://127.0.0.1:28895 requires a password` error.

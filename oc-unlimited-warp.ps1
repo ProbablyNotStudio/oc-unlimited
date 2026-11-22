@@ -250,6 +250,7 @@ function Get-UnlimitedModels {
 $script:Runner = $null
 $script:BusyLabel = ''
 $script:BusyCmd = @()
+$script:Then = $null
 $script:EgressIp = ''
 
 function Get-AppIdentity {
@@ -292,12 +293,13 @@ function Stop-TunnelCleanup {
   }
 }
 
-function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput) {
+function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput, [hashtable]$Then = $null) {
   if ($script:Runner) {
     [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP')
     return
   }
   if (-not $KeepOutput) { $script:BusySince = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $script:Then = $Then
   try {
     $script:BusyLabel = $Label
     $script:BusyCmd = @($CmdArgs)
@@ -373,6 +375,8 @@ function Finish-Runner {
   }
   $txtOutput.AppendText("--- $($script:BusyLabel): $msg ---`r`n")
   Log ("$($script:BusyLabel): $msg")
+  $then = $script:Then
+  $script:Then = $null
   Remove-Runner $r
   $script:Runner = $null
   $script:BusyLabel = ''
@@ -381,6 +385,9 @@ function Finish-Runner {
   if ($fallback) {
     Log 'primary WARP rotation failed; starting traffic+DNS (UDP) fallback'
     Start-Engine @('warp-udp') 'traffic+DNS (UDP) fallback' -KeepOutput
+  } elseif (-not $bad -and $then) {
+    if ($then.KeepOutput) { Start-Engine @($then.CmdArgs) $then.Label -KeepOutput }
+    else { Start-Engine @($then.CmdArgs) $then.Label }
   }
 }
 
@@ -891,9 +898,20 @@ $bNewId.Add_Click({
   Start-Engine @('warp-fresh', (Get-SelectedModel)) 'rotate identity and block'
 })
 
+$bRotateRetry = New-Btn 'Rotate + Retry' 510 218 110 28
+$bRotateRetry.Add_Click({
+  $model = Get-SelectedModel
+  $sid = Get-TestSessionId
+  Start-Engine @('warp-fresh', $model, '2') 'rotate WARP block' -Then @{
+    CmdArgs = @('warp-test-session', $sid, $model)
+    Label = "retry opencode/$model in $sid"
+    KeepOutput = $true
+  }
+})
+
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
-                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId)
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry)
 
 $bCancel = New-Btn 'Cancel' 20 218 100 28
 $bCancel.Add_Click({

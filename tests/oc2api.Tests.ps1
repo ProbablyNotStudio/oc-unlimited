@@ -5427,6 +5427,17 @@ Describe 'WARP connection build' {
     $fn | Should Match '\$form\.Close\(\)'
   }
 
+  It 'chains a session retry after a successful block rotation' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Rotate \+ Retry'"
+    $p | Should Match 'Start-Engine @\(''warp-fresh'', \$model, ''2''\)'
+    $p | Should Match 'CmdArgs = @\(''warp-test-session'', \$sid, \$model\)'
+    $p | Should Match '\$script:Then = \$Then'
+    $finish = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $finish | Should Match '\$then = \$script:Then'
+    $finish | Should Match 'elseif \(-not \$bad -and \$then\)'
+  }
+
   It 'shows an ongoing command and keeps only Cancel clickable' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Update-BusyUi'
