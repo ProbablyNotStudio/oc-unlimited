@@ -384,13 +384,24 @@ function Finish-Runner {
   }
 }
 
+function Get-TestSessionId {
+  $path = Join-Path $root 'wgcf-accounts\test-session.json'
+  try {
+    if (Test-Path -LiteralPath $path) {
+      $sid = [string](Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).sessionId
+      if ($sid -match '^ses_[A-Za-z0-9_-]+$') { return $sid }
+    }
+  } catch {}
+  return 'ses_1f3a12136983'
+}
+
 function Test-DirectModel([string]$Model) {
   if (-not $Model) { return }
   if ($script:Runner) { [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP'); return }
-  # The engine owns the direct probe (warp-test -> Invoke-BlockProbe ->
-  # opencode run --standalone -m opencode/<model>). Reusing New-Runner avoids
-  # inline quoted commands, which cmd.exe corrupts on Windows PowerShell 5.1.
-  Start-Engine @('warp-test', $Model) "test opencode/$Model"
+  # Test in the user's chosen real session, not the throwaway probe DB.
+  # Reusing New-Runner avoids inline quoted commands cmd.exe corrupts on 5.1.
+  $sid = Get-TestSessionId
+  Start-Engine @('warp-test-session', $sid, $Model) "test opencode/$Model in $sid"
 }
 
 function Test-UnlimitedModel([string]$Model) {

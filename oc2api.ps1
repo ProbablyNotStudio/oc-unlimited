@@ -10209,6 +10209,39 @@ switch ($cmd) {
     exit 0
   }
   'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'warp-test-session' {
+    # Test against a REAL opencode CLI session (not the throwaway probe DB).
+    # The user selected this session explicitly; it may be open in the TUI.
+    $sid = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
+    if ($sid -notmatch '^ses_[A-Za-z0-9_-]+$') { Write-Err 'invalid session id'; exit 2 }
+    $m = Resolve-Model $(if ($rest.Count -ge 2 -and $rest[1]) { $rest[1] } else { 'deepseek-v4.1-flash-free' })
+    $laneFile = Join-Path $env:LOCALAPPDATA 'oc-unlimited\high-service.json'
+    $lane = $null
+    try { if (Test-Path -LiteralPath $laneFile) { $lane = Get-Content -LiteralPath $laneFile -Raw | ConvertFrom-Json } } catch {}
+    $port = if ($lane -and $lane.port) { [int]$lane.port } else { 28895 }
+    $exe = if (Test-Path $defaultExe) { $defaultExe } else { 'opencode' }
+    $oldPw = $env:OPENCODE_PASSWORD
+    $env:OPENCODE_PASSWORD = [string]$lane.password
+    $stem = Join-Path $env:TEMP ('oc-sesprobe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+    $outF = $stem + '.out'
+    $errF = $stem + '.err'
+    try {
+      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--server', ("http://127.0.0.1:$port"), '-s', $sid, '-m', ("opencode/" + $m), '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError $errF
+      if (-not $p.WaitForExit(120000)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+        Write-Err 'session probe timed out'; exit 3
+      }
+      $o = ''
+      foreach ($f in @($outF, $errF)) { try { $o += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {} }
+      if ($o -match 'Free usage limit|"status"\s*:\s*429|"status":429') { Write-Err "probe for opencode/$m in $sid : 429 (session quota exhausted)"; exit 3 }
+      if ($o -match '"text"') { Write-Ok "probe for opencode/$m in $sid : 200"; exit 0 }
+      Write-Err "probe for opencode/$m in $sid : ERR"; exit 3
+    } finally {
+      try { Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue } catch {}
+      if ($null -eq $oldPw) { Remove-Item Env:OPENCODE_PASSWORD -ErrorAction SilentlyContinue } else { $env:OPENCODE_PASSWORD = $oldPw }
+    }
+  }
   'warp-test' {
     # Direct-provider probe: no gateway, no router. Used by the WARP
     # Connection edition so its Test Model button exercises opencode/<model>.

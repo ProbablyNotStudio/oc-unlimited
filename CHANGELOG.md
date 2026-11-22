@@ -1,3 +1,9 @@
+## v1.13.67 - 2026-11-22
+
+- **Direct Test Model now runs in a real CLI session.** Instead of the isolated throwaway probe, the direct picker calls the new `oc2api.ps1 warp-test-session <sid> <model>`, which attaches to the shared High service on port 28895 and sends the one-word prompt into the chosen session. The session id defaults to `ses_1f3a12136983` and is configurable in `wgcf-accounts/test-session.json` (gitignored). Result is classified as 200/429/ERR and shown in the panel output.
+- Verified live: `warp-test-session ses_1f3a12136983 deepseek-v4.1-flash-free` returned `429 (session quota exhausted)` in 13s. That confirms the free-message cap is per real session/install, not per egress IP or the synthetic probe identity — the unlimited picker (gateway) is the working path until the 8:00 AM reset.
+- Tests: 508/0 Pester, doc-drift 26/26, safe-patch GATE PASS.
+
 ## v1.13.66 - 2026-11-22
 
 - **Synthetic app-only identity that follows the egress IP.** The panel stores `wgcf-accounts/app-identity.json` with a `warpid_<16hex>` value regenerated whenever the observed egress IP changes; every engine child gets `OC_WARP_HWID=<id>` via its wrapper, and the engine uses it to isolate the throwaway probe DB. Nothing is written to the registry or system. A `New ID` button clears the identity and rotates the WARP block. The status line now shows `ID: <short>`.

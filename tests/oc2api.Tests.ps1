@@ -5222,11 +5222,17 @@ Describe 'WARP connection build' {
     $start = $p.IndexOf('function Test-DirectModel')
     $next = $p.IndexOf('function Get-SelectedModel', $start)
     $fn = $p.Substring($start, $next - $start)
-    $fn.Contains("Start-Engine @('warp-test', " + '$Model)') | Should Be $true
+    $fn.Contains("Start-Engine @('warp-test-session', " + '$sid, ' + '$Model)') | Should Be $true
+    $fn | Should Match 'Get-TestSessionId'
     ($fn -match '\-Command') | Should Be $false
     $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
-    $block = [regex]::Match($oc, "'warp-test' \{(?s).*?\n  \}").Value
-    $block | Should Match 'Invoke-BlockProbe'
+    $block = [regex]::Match($oc, "'warp-test-session' \{(?s).*?\n  \}").Value
+    $block | Should Match '\^ses_\[A-Za-z0-9_-\]\+\$'
+    $block | Should Match "'--server'"
+    $block | Should Match '-s'', \$sid'
+    $block | Should Match 'OPENCODE_PASSWORD'
+    $legacy = [regex]::Match($oc, "'warp-test' \{(?s).*?\n  \}").Value
+    $legacy | Should Match 'Invoke-BlockProbe'
   }
 
   It 'propagates the engine exit code through the wrapper and launcher' {
