@@ -50,6 +50,20 @@ if (-not (Test-Path $exe)) {
 $defaultExe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
 $wgcfExe  = Join-Path $root 'wgcf\wgcf.exe'
 $wgcfDir  = Join-Path $root 'wgcf-accounts'
+# Optional local endpoint overrides (same file the WARP panel reads).
+$script:RouterPort = 8083
+$endpointsFile = Join-Path $wgcfDir 'endpoints.json'
+if (Test-Path -LiteralPath $endpointsFile) {
+  try {
+    $ep = Get-Content -LiteralPath $endpointsFile -Raw | ConvertFrom-Json
+    if ($ep.gatewayPort -and ([string]$ep.gatewayPort -match '^\d+$')) {
+      $apiUrl = 'http://127.0.0.1:' + [int]$ep.gatewayPort
+    }
+    if ($ep.routerPort -and ([string]$ep.routerPort -match '^\d+$')) {
+      $script:RouterPort = [int]$ep.routerPort
+    }
+  } catch {}
+}
 
 function Write-Info($m) { Write-Host "[oc2api] $m" -ForegroundColor DarkGray }
 function Write-Ok  ($m) { Write-Host "[oc2api] $m" -ForegroundColor Green }
@@ -10234,6 +10248,36 @@ switch ($cmd) {
     $left = Get-GatewayPid
     if ($left) { Write-Err ("gateway PID {0} still running; restart aborted" -f $left); exit 1 }
     if (Start-Gateway) { exit 0 } else { exit 1 }
+  }
+  'preflight' {
+    # Ordered, bounded checks for the WARP panel's one-shot Repair flow.
+    $failed = @()
+    $warp = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 6
+    if ("$warp" -match 'Status update:\s*Connected') { Write-Ok 'warp-cli: Connected' }
+    else { Write-Warn 'warp-cli: not Connected'; $failed += 'warp-cli (Connect WARP)' }
+
+    $h = Get-Health
+    if ($h -match '"ready"\s*:\s*true') { Write-Ok ("gateway: ready on {0}" -f $apiUrl) }
+    else { Write-Err 'gateway: not ready'; $failed += 'gateway (Connect WARP starts it)' }
+
+    $routerUrl = 'http://127.0.0.1:' + [int]$script:RouterPort + '/v1/models'
+    try {
+      $req = [Net.HttpWebRequest]::Create($routerUrl)
+      $req.Timeout = 2500
+      $req.Proxy = $null
+      $req.Headers.Add('Authorization', ('Bearer ' + $apiKey))
+      $resp = $req.GetResponse()
+      $resp.Close()
+      Write-Ok ("router: responding on {0}" -f $script:RouterPort)
+    } catch { Write-Warn ("router: not responding on {0} (optional)" -f $script:RouterPort) }
+
+    $live = @(Get-LiveModels | Where-Object { $_ })
+    if ($live.Count -gt 0) { Write-Ok ("models: {0} exposed" -f $live.Count) }
+    else { Write-Err 'models: gateway model list empty'; $failed += 'models (models-sync)' }
+
+    if ($failed.Count -eq 0) { Write-Ok 'preflight: all required nodes healthy'; exit 0 }
+    Write-Err ("preflight unsatisfied: " + ($failed -join '; '))
+    exit 1
   }
   'status'  { Show-Status; exit 0 }
   'state'   {

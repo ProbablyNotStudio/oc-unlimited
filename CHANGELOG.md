@@ -1,3 +1,12 @@
+## v1.13.72 - 2026-11-22
+
+- Added all council must-haves plus novel ideas 11 and 13. Failure journal: `wgcf-accounts/failures.jsonl` records action, exit code, stderr signature, egress IP and a suggested button; the hint line shows the last failure and never auto-clicks. Structured timestamped log pane file `wgcf-accounts/logs/warp-panel.log` (2 MB rotate).
+- Five-node health lattice (warp / egress / gateway / router / session) with colored dots and tooltips, refreshed lazily every 30s, plus a gateway-lane pill (`OK` / `DEGRADED` / `CLOSED` with last-success age).
+- Purity guard snapshots PATH, default route and listening ports and raises a red `PURITY ALERT` on out-of-scope change. Cancel now journals a failure and marks the panel `[DIRTY]` until a healthy gateway probe clears it.
+- `Pre-flight` button runs a new bounded engine command `preflight` (warp-cli, gateway, router, models). Gateway/router ports are configurable via `wgcf-accounts/endpoints.json` (defaults 8080/8083) and honored by the engine and panel; CLI provider baseURL still needs a config edit if the router port changes.
+- Verified live: preflight reported all four nodes healthy exit 0; UI exposed Pre-flight, LANE pill and health label; panel log created. Tests: 516/0 Pester, GATE PASS.
+- Skipped novel ideas 8 (run replay), 9 (last-good model), 10 (A/B harness), 12 (redacted export).
+
 ## v1.13.71 - 2026-11-22
 
 - Fixed the verified WARP/WARP-model defects from the sift audit. Supervisor and panel status probes now run `warp-cli` through bounded `Start-Process`/`WaitForExit` with tree-kill; child timeout paths kill the whole tree and clean temp files. `disconnect-hold` stops applying once any egress is live, so rotations no longer suppress the supervisor for 30 min. WARP→wgcf restore stops the CloudflareWARP service before installing WireGuard. Supervisor now treats a fresh WARP-panel `panel-state.json` with no runner as an idle lane.

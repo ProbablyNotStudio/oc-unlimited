@@ -252,6 +252,13 @@ $script:BusyLabel = ''
 $script:BusyCmd = @()
 $script:Then = $null
 $script:EgressIp = ''
+$script:Dirty = $false
+$script:FailureFile = Join-Path $root 'wgcf-accounts\failures.jsonl'
+$script:FailureHint = ''
+$script:PurityBase = $null
+$script:Health = @{}
+$script:LaneState = ''
+$script:LaneLastOk = [int64]0
 
 function Get-AppIdentity {
   # Synthetic, process-local identity for the app-only lane. It changes when
@@ -290,6 +297,138 @@ function Stop-TunnelCleanup {
     Log 'cleanup: wgcf-cleanup started'
   } catch {
     Log "cleanup failed: $($_.Exception.Message)"
+  }
+}
+
+function Write-PanelLogLine([string]$Line) {
+  try {
+    $dir = Join-Path $root 'wgcf-accounts\logs'
+    if (-not (Test-Path -LiteralPath $dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
+    $file = Join-Path $dir 'warp-panel.log'
+    if ((Test-Path -LiteralPath $file) -and ((Get-Item -LiteralPath $file).Length -gt 2MB)) {
+      Move-Item -LiteralPath $file -Destination ($file + '.1') -Force -ErrorAction SilentlyContinue
+    }
+    Add-Content -LiteralPath $file -Value ('[{0}] {1}' -f (Get-Date).ToString('HH:mm:ss'), $Line) -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+function Get-FailureSuggestion([string]$Text, [int]$Code) {
+  if ($Text -match 'gateway.*not ready|healthz.*unreachable|connection refused.*8080') { return 'Connect WARP (starts the gateway)' }
+  if ($Text -match 'model_not_found|not found in the upstream model catalog') { return 'Relaunch (refresh model list)' }
+  if ($Text -match 'Free usage limit|quota|429') { return 'Rotate + Retry' }
+  if ($Text -match '8083|router') { return 'Connect WARP (reload gateway lane)' }
+  if ($Text -match 'warp-cli|registration') { return 'Fresh WARP Block' }
+  if ($Text -match 'session') { return 'Open OpenCode (direct)' }
+  if ($Code -gt 0) { return 'WARP Diag' }
+  return 'WARP Diag'
+}
+
+function Write-FailureRecord([string]$Action, [string]$Text, $Code) {
+  $sig = if ($Text -match '([A-Za-z_ ]{6,60})') { $Matches[1].Trim() } else { 'unknown' }
+  $obj = [pscustomobject]@{
+    ts = (Get-Date).ToUniversalTime().ToString('o')
+    action = $Action
+    code = $Code
+    signature = $sig
+    ip = [string]$script:EgressIp
+    hint = Get-FailureSuggestion $Text ([int]$Code)
+    tail = if ($Text.Length -gt 300) { $Text.Substring($Text.Length - 300) } else { $Text }
+  }
+  try { Add-Content -LiteralPath $script:FailureFile -Value ($obj | ConvertTo-Json -Compress) -ErrorAction SilentlyContinue } catch {}
+  $script:FailureHint = "$Action -> $($obj.hint)"
+  Write-PanelLogLine "FAIL $Action exit=$Code sig=$sig hint=$($obj.hint)"
+}
+
+function Get-PuritySnapshot {
+  $route = ''
+  try {
+    $r = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($r.Count) { $route = [string]$r[0].InterfaceAlias }
+  } catch {}
+  $ports = ''
+  foreach ($p in @(8080, 8083)) {
+    try { $ports += if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { "$p=up;" } else { "$p=down;" } } catch {}
+  }
+  return [pscustomobject]@{ Path = [string]$env:PATH; Route = $route; Ports = $ports }
+}
+
+function Assert-Purity {
+  $now = Get-PuritySnapshot
+  if (-not $script:PurityBase) { $script:PurityBase = $now; return }
+  if ($now.Path -ne $script:PurityBase.Path -or $now.Route -ne $script:PurityBase.Route) {
+    $script:FailureHint = 'PURITY ALERT: PATH or default route changed - check for system-wide edits'
+    Write-PanelLogLine 'PURITY ALERT: PATH or default route changed'
+  }
+}
+
+function Set-HealthDot([string]$Name, [string]$State) {
+  if (-not $script:HealthDots.ContainsKey($Name)) { return }
+  $dot = $script:HealthDots[$Name]
+  $color = switch ($State) {
+    'ok' { [Drawing.Color]::FromArgb(80, 190, 110) }
+    'warn' { [Drawing.Color]::FromArgb(240, 180, 60) }
+    'bad' { [Drawing.Color]::FromArgb(220, 70, 70) }
+    default { [Drawing.Color]::FromArgb(90, 90, 95) }
+  }
+  try { $dot.BackColor = $color } catch {}
+}
+
+function Update-Health {
+  $gwPort = 8080
+  $rtPort = 8083
+  $epFile = Join-Path $root 'wgcf-accounts\endpoints.json'
+  try {
+    if (Test-Path -LiteralPath $epFile) {
+      $ep = Get-Content -LiteralPath $epFile -Raw | ConvertFrom-Json
+      if ($ep.gatewayPort -match '^\d+$') { $gwPort = [int]$ep.gatewayPort }
+      if ($ep.routerPort -match '^\d+$') { $rtPort = [int]$ep.routerPort }
+    }
+  } catch {}
+  $key = 'local-test-key'
+  try { $key = [string](Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json).server_keys[0] } catch {}
+
+  $warpState = if ([string]$script:Health['warp']) { [string]$script:Health['warp'] } else { 'unknown' }
+  Set-HealthDot 'warp' $(if ($warpState -eq 'Connected') { 'ok' } elseif ($warpState -eq 'Disconnected') { 'warn' } else { 'unknown' })
+
+  Set-HealthDot 'egress' $(if ($script:EgressIp) { 'ok' } else { 'unknown' })
+
+  $gwOk = $false
+  try {
+    $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$gwPort/healthz")
+    $req.Timeout = 1500; $req.Proxy = $null
+    $resp = $null
+    try { $resp = $req.GetResponse() } catch [Net.WebException] { $resp = $_.Exception.Response }
+    if ($resp) {
+      $sr = New-Object IO.StreamReader($resp.GetResponseStream())
+      $body = $sr.ReadToEnd(); $sr.Dispose(); $resp.Close()
+      $gwOk = $body -match '"ready"\s*:\s*true'
+    }
+  } catch {}
+  Set-HealthDot 'gateway' $(if ($gwOk) { 'ok' } else { 'bad' })
+
+  $rtOk = $false
+  try {
+    $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$rtPort/v1/models")
+    $req.Timeout = 1500; $req.Proxy = $null
+    $req.Headers.Add('Authorization', ('Bearer ' + $key))
+    $resp = $req.GetResponse(); $resp.Close(); $rtOk = $true
+  } catch {}
+  Set-HealthDot 'router' $(if ($rtOk) { 'ok' } else { 'warn' })
+
+  $sessionOk = Test-Path -LiteralPath (Join-Path $root 'wgcf-accounts\test-session.json')
+  Set-HealthDot 'session' $(if ($sessionOk) { 'ok' } else { 'warn' })
+
+  if ($gwOk -and -not $script:LaneLastOk) { $script:LaneLastOk = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $age = if ($script:LaneLastOk) { [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$script:LaneLastOk } else { -1 }
+  $lane = if ($gwOk -and $age -ge 0 -and $age -lt 300) { 'OK' }
+          elseif ($gwOk) { 'DEGRADED' }
+          else { 'CLOSED' }
+  $script:LaneState = "$lane $age" + 's'
+  if ($lblLane) {
+    $lblLane.Text = "LANE $lane"
+    $lblLane.ForeColor = if ($lane -eq 'OK') { [Drawing.Color]::FromArgb(80, 190, 110) }
+      elseif ($lane -eq 'DEGRADED') { [Drawing.Color]::FromArgb(240, 180, 60) }
+      else { [Drawing.Color]::FromArgb(220, 70, 70) }
   }
 }
 
@@ -342,6 +481,9 @@ function Add-RunnerText([string]$Path, [string]$PosKey) {
       if ($read -le 0) { return }
       $chunk = [Text.Encoding]::Default.GetString($buf, 0, $read)
       $txtOutput.AppendText($chunk)
+      foreach ($ln in ($chunk -split "`r?`n")) {
+        if ($ln.Trim()) { Write-PanelLogLine $ln }
+      }
       # Keep only the tail: the fallback decision reads the last wall message.
       $r.Text = [string]$r.Text + $chunk
       if ($r.Text.Length -gt 65536) { $r.Text = $r.Text.Substring($r.Text.Length - 65536) }
@@ -375,6 +517,14 @@ function Finish-Runner {
   }
   $txtOutput.AppendText("--- $($script:BusyLabel): $msg ---`r`n")
   Log ("$($script:BusyLabel): $msg")
+  Write-PanelLogLine ("END $($script:BusyLabel): $msg")
+  if ($bad) {
+    Write-FailureRecord $script:BusyLabel ([string]$r.Text) $code
+    $script:Dirty = $true
+  } else {
+    $script:FailureHint = ''
+  }
+  Assert-Purity
   $then = $script:Then
   $script:Then = $null
   Remove-Runner $r
@@ -631,9 +781,17 @@ function Start-StatusProbe {
   if ($script:Probe) { return }
   $cli = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
   $stateFile = $wgcfStateFile
+  $gwPort = 8080
+  try {
+    $epFile = Join-Path $root 'wgcf-accounts\endpoints.json'
+    if (Test-Path -LiteralPath $epFile) {
+      $ep = Get-Content -LiteralPath $epFile -Raw | ConvertFrom-Json
+      if ($ep.gatewayPort -match '^\d+$') { $gwPort = [int]$ep.gatewayPort }
+    }
+  } catch {}
   $ps = [System.Management.Automation.PowerShell]::Create()
   $null = $ps.AddScript({
-    param($cli, $stateFile)
+    param($cli, $stateFile, $gwPort)
     function Invoke-BoundWarpStatus {
       param([string]$Exe)
       $stem = Join-Path ([IO.Path]::GetTempPath()) ('oc-panel-warp-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
@@ -675,7 +833,7 @@ function Start-StatusProbe {
     # Parse the health body even on 503: exhausted exits still return valid JSON.
     $gw = 'down'
     try {
-      $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:8080/healthz')
+      $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:' + $gwPort + '/healthz')
       $req.Timeout = 2000
       $req.Proxy = $null
       $resp = $null
@@ -706,6 +864,7 @@ function Start-StatusProbe {
   })
   $null = $ps.AddArgument($cli)
   $null = $ps.AddArgument($stateFile)
+  $null = $ps.AddArgument($gwPort)
   $script:Probe = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
 }
 
@@ -719,10 +878,17 @@ function Poll-StatusProbe {
     if ($res.Count -gt 0 -and $res[0]) {
       $r = $res[0]
       $script:GatewayState = [string]$r.gateway
+      $script:Health['warp'] = [string]$r.warp
       $newIp = [string]$r.ip
       if ($newIp -and $newIp -ne $script:EgressIp) {
         $script:EgressIp = $newIp
         Get-AppIdentity | Out-Null
+        Write-PanelLogLine "EGRESS drift -> $newIp (identity rebound)"
+        $script:Health['egress'] = 'changed'
+      }
+      if ($script:Dirty -and [string]$r.gateway -eq 'up') {
+        $script:Dirty = $false
+        Write-PanelLogLine 'DIRTY cleared: gateway healthy again'
       }
       $idShort = ''
       try {
@@ -730,7 +896,8 @@ function Poll-StatusProbe {
           $idShort = ([string](Get-Content -LiteralPath $script:IdentityFile -Raw | ConvertFrom-Json).id) -replace '^warpid_', ''
         }
       } catch {}
-      $lblStatus.Text = "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)    ID: $idShort"
+      $dirty = if ($script:Dirty) { '[DIRTY] ' } else { '' }
+      $lblStatus.Text = "$dirty" + "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)    ID: $idShort"
     }
   } catch {
     Log "status probe failed: $($_.Exception.Message)"
@@ -935,9 +1102,12 @@ $bRotateRetry.Add_Click({
   }
 })
 
+$bPreflight = New-Btn 'Pre-flight' 640 218 100 28
+$bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
+
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
-                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry)
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight)
 
 $bCancel = New-Btn 'Cancel' 20 218 100 28
 $bCancel.Add_Click({
@@ -949,10 +1119,30 @@ $bCancel.Add_Click({
     $script:BusyCmd = @()
     $txtOutput.AppendText("--- cancelled ---`r`n")
     Log "cancelled: $label"
+    Write-PanelLogLine "CANCEL $label"
+    Write-FailureRecord $label 'cancelled by user' (-1)
+    $script:Dirty = $true
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
     Update-BusyUi
   }
 })
+
+# Health lattice: five nodes, lazily refreshed by the status timer.
+New-Lbl 'health' 412 118 56 20 | Out-Null
+$script:HealthDots = @{}
+$healthTip = New-Object System.Windows.Forms.ToolTip
+$nodeX = 470
+foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
+  $dot = New-Object System.Windows.Forms.Panel
+  $dot.Left = $nodeX; $dot.Top = 120; $dot.Width = 14; $dot.Height = 14
+  $dot.BackColor = [Drawing.Color]::FromArgb(90, 90, 95)
+  $healthTip.SetToolTip($dot, "$node : not checked")
+  $form.Controls.Add($dot)
+  $script:HealthDots[$node] = $dot
+  $nodeX += 36
+}
+$lblLane = New-Lbl 'LANE ?' 660 118 80 20
+$lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
 
 $lblStatus = New-Lbl 'WARP: checking...' 20 256 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
@@ -964,8 +1154,13 @@ $script:BusySince = [int64]0
 
 function Update-BusyUi {
   if (-not $script:Runner) {
-    $lblHint.Text = $script:HintIdle
-    $lblHint.ForeColor = $script:HintColor
+    if ($script:FailureHint) {
+      $lblHint.Text = "LAST FAILURE: $($script:FailureHint)"
+      $lblHint.ForeColor = [Drawing.Color]::FromArgb(240, 120, 100)
+    } else {
+      $lblHint.Text = $script:HintIdle
+      $lblHint.ForeColor = $script:HintColor
+    }
     foreach ($b in $script:ActionButtons) { $b.Enabled = $true }
     return
   }
@@ -987,6 +1182,7 @@ $txtOutput.Font = New-Object System.Drawing.Font('Consolas', 9)
 $form.Controls.Add($txtOutput)
 
 $script:PanelStateAt = [int64]0
+$script:HealthAt = [int64]0
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1000
 $timer.Add_Tick({
@@ -1006,8 +1202,13 @@ $timer.Add_Tick({
     $script:PanelStateAt = $now
     Write-PanelState
   }
+  if ($now -ge ($script:HealthAt + 30)) {
+    $script:HealthAt = $now
+    Update-Health
+  }
 })
 $timer.Start()
+Update-Health
 
 $form.Add_Resize({
   # Minimize goes to the tray, not the taskbar. The guard stops the Resize that

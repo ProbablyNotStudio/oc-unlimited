@@ -5211,12 +5211,58 @@ Describe 'WARP connection build' {
     $p | Should Match 'Start-Engine @\(''warp-force'''
     $p | Should Match 'Start-Engine @\(''wgcf-fresh'''
     $p | Should Match 'Start-Engine @\(''lane-connect'''
-    # The unlimited gateway models are shown in the second picker only; no
-    # engine operation in this panel starts or routes through the gateway.
+    # The second picker routes through the local gateway/router; no engine
+    # operation here starts the gateway directly.
     $p | Should Not Match 'Start-Gateway'
-    $p | Should Match '127\.0\.0\.1:8080/healthz'
-    $p | Should Not Match '8083'
+    $p | Should Match 'healthz'
+    $p | Should Match 'endpoints\.json'
+    $p | Should Match 'routerPort'
   }
+  It 'journals failures with an action hint' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Write-FailureRecord'
+    $p | Should Match 'failures\.jsonl'
+    $p | Should Match 'function Get-FailureSuggestion'
+    $p | Should Match 'LAST FAILURE:'
+    $p | Should Match 'function Write-PanelLogLine'
+    $p | Should Match 'warp-panel\.log'
+  }
+
+  It 'shows a five-node health lattice and gateway lane pill' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Set-HealthDot'
+    $p | Should Match '\$script:HealthDots'
+    $p | Should Match 'foreach \(\$node in @\(''warp'', ''egress'', ''gateway'', ''router'', ''session''\)\)'
+    $p | Should Match 'function Update-Health'
+    $p | Should Match 'LANE \$lane'
+    $p | Should Match 'CLOSED'
+  }
+
+  It 'audits scope and marks cancelled runs dirty' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Get-PuritySnapshot'
+    $p | Should Match 'function Assert-Purity'
+    $p | Should Match 'PURITY ALERT'
+    $p | Should Match '\$script:Dirty = \$true'
+    $p | Should Match '\[DIRTY\]'
+  }
+
+  It 'runs one-shot preflight with configurable endpoints' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Pre-flight'"
+    $p | Should Match "Start-Engine @\('preflight'\)"
+    $p | Should Match 'endpoints\.json'
+    $p | Should Match 'routerPort'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'preflight' \{(?s).*?\n  \}").Value
+    $block | Should Match 'warp-cli:'
+    $block | Should Match 'gateway:'
+    $block | Should Match 'router:'
+    $block | Should Match 'models:'
+    $oc | Should Match 'endpoints\.json'
+    $oc | Should Match '\$script:RouterPort'
+  }
+
   It 'has a hidden entrypoint' {
     $cmd = Join-Path $script:repoRoot 'OpenCode Unlimited WARP.cmd'
     Test-Path $cmd | Should Be $true
