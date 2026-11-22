@@ -314,10 +314,15 @@ function Test-Chat([string]$model) {
   # generous budget: reasoning models (glm, beam) spend the first tokens thinking
   $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
   $tmp = [IO.Path]::GetTempFileName()
+  $cfgPath = $tmp + '.cfg'
   Set-Content $tmp $body -NoNewline
-  $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
-  $curlExit = $LASTEXITCODE
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"' + "`n" + 'header = "Content-Type: application/json"') -NoNewline
+  try {
+    $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -K $cfgPath -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
+    $curlExit = $LASTEXITCODE
+  } finally {
+    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
+  }
   if ($curlExit -ne 0) {
     Write-Err ("test request failed (curl exit {0}); stopped after 35s. Check gateway WARP egress and upstream logs." -f $curlExit)
     if ($out) { Write-Host ($out | Out-String).Trim() }
@@ -338,9 +343,14 @@ function Test-Chat([string]$model) {
 function Test-ChatRaw([string]$model) {
   $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
   $tmp = [IO.Path]::GetTempFileName()
+  $cfgPath = $tmp + '.cfg'
   Set-Content $tmp $body -NoNewline
-  $out = & curl.exe -s --noproxy '*' --max-time 90 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"' + "`n" + 'header = "Content-Type: application/json"') -NoNewline
+  try {
+    $out = & curl.exe -s --noproxy '*' --max-time 90 -K $cfgPath -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
+  } finally {
+    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
+  }
   if ("$out" -match 'Free usage limit') { return '429' }
   if ("$out" -match '"content"') { return '200' }
   return 'ERR'
@@ -365,13 +375,15 @@ function Get-LiveModels {
     return @($env:OC_UNLIMITED_SELFTEST_LIVE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   }
   $tmp = [IO.Path]::GetTempFileName()
+  $cfgPath = $tmp + '.cfg'
+  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"') -NoNewline
   try {
-    & curl.exe -s --noproxy '*' --max-time 10 -H "Authorization: Bearer $apiKey" `
+    & curl.exe -s --noproxy '*' --max-time 10 -K $cfgPath `
       --output $tmp "$apiUrl/v1/models" 2>$null | Out-Null
     $j = Get-Content $tmp -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
     if ($j -and $j.data) { return @($j.data | ForEach-Object { [string]$_.id } | Where-Object { $_ }) }
   } catch {} finally {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
   }
   return @()
 }
@@ -573,6 +585,12 @@ function Test-SystemBlock([string]$model) {
 function Invoke-BlockProbe([string]$Model) {
   $m = Normalize-Model $Model
   $code = Test-SystemBlock $m
+  # Agent traffic rides the gateway/unlimited lane, not the direct CLI door.
+  # A direct-only 200 is not enough to call a block clean.
+  if ($code -eq '200' -and (Get-GatewayPid)) {
+    $gw = Test-ChatRaw $m
+    if ($gw -ne '200') { $code = $gw }
+  }
   $fallback = $null
   if ($code -eq 'MODEL' -and $m -ne 'deepseek-v4.1-flash-free') {
     Write-Warn ("model '{0}' is not available to the opencode client - checking the block with deepseek-v4.1-flash-free" -f $m)
@@ -3961,6 +3979,12 @@ function Reset-WarpBlockWgcf {
 # missing, unreadable, or whose profile is gone is left alone (no guesswork).
 function Wgcf-Resume {
   $state = Read-WgcfState
+  # state.json is user-writable; never let its active field become a path or
+  # argument to an elevated WireGuard install.
+  if ($state.active -and [string]$state.active -notmatch '^account_[A-Za-z0-9_-]{1,64}$') {
+    Write-Err "invalid wgcf active account name: $($state.active)"
+    return $false
+  }
   if (-not $state.active) {
     Write-Info 'no last active wgcf account recorded; nothing to resume'
     return $true
@@ -3976,6 +4000,19 @@ function Wgcf-Resume {
     return $true
   }
   if (Test-WgcfTunnelActive $mode) {
+    # An installed tunnel is only "our" account if the config hash matches;
+    # a crash mid-rotation can leave a candidate profile on the wire.
+    $installed = Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')
+    if (Test-Path -LiteralPath $installed) {
+      try {
+        $want = (Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash
+        $have = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+        if ($want -ne $have) {
+          Write-Warn ("installed wgcf tunnel is a different config than account {0}; not claiming resume" -f $state.active)
+          return $false
+        }
+      } catch {}
+    }
     Write-Ok ("wgcf account {0} is already active" -f $state.active)
     return $true
   }
@@ -5897,8 +5934,9 @@ function Show-Doctor {
     if ($ocKey -eq $apiKey) { DocPass 'API key matches config.json server_keys[0]' }
     else { DocFail -m 'API key mismatch: opencode.jsonc != config.json server_keys[0]' -id 'key' }
   } else { DocWarn 'opencode.jsonc has no provider.opencode-unlimited.options.apiKey' }
-  if ($ocProv -and $ocProv.options -and $ocProv.options.baseURL -and ([string]$ocProv.options.baseURL -ne "$apiUrl/v1")) {
-    DocWarn ('baseURL ' + $ocProv.options.baseURL + ' != ' + $apiUrl + '/v1')
+  $knownBases = @("$apiUrl/v1", 'http://127.0.0.1:8083/v1')
+  if ($ocProv -and $ocProv.options -and $ocProv.options.baseURL -and ($knownBases -notcontains [string]$ocProv.options.baseURL)) {
+    DocWarn ('baseURL ' + $ocProv.options.baseURL + ' is not a known gateway/router lane')
   }
 
   # --- live model list
@@ -6234,6 +6272,7 @@ function Protect-Text([string]$Text) {
   $t = [regex]::Replace($t, '(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', '<redacted-private-key>')
   $t = [regex]::Replace($t, '(?im)(PrivateKey\s*=\s*)[^\r\n]+', '$1<redacted>')
   $t = [regex]::Replace($t, '(?i)(Bearer\s+)[A-Za-z0-9._\-]{4,}', '$1<redacted>')
+  $t = [regex]::Replace($t, '(?i)("X-MCP-Auth"\s*:\s*)"[^"]+"', '$1"<redacted>"')
   $t = [regex]::Replace($t, '(?i)("(?:server_keys|zen_keys|go_keys|apiKey|api_key|password|password_hash|token|secret|private_key)"\s*:\s*)("(?:[^"\\]|\\.)*"|\[[^\]]*\]|[^,\r\n}]+)', '$1"<redacted>"')
   $t = [regex]::Replace($t, '(?i)((?:^|\s)(?:server_keys|apiKey|password|token|secret)\s*[=:]\s*)[^\s,;]+', '$1<redacted>')
   foreach ($lit in @($apiKey, 'local-test-key', 'change-this-local-key')) {
@@ -9792,6 +9831,12 @@ function Invoke-UsqueAuto {
   $st = Read-UsqueState
   if (-not $st) { return $true }                 # never configured
   if (-not [bool]$st.auto) { return $true }      # operator stopped it
+  # Auto must obey the same containment rule as the manual command: rebuilding
+  # the lane stops CloudflareWARP system-wide, which is not app-only.
+  if (Test-AppOnlyLane) {
+    Write-Info 'usque auto: app-only scope; system-wide lane rebuild skipped (use usque-pool -SystemImpact)'
+    return $true
+  }
   if (Test-UsqueLaneActive) { return $true }     # already carrying egress
   if (Test-WgcfTunnelLockHeld) {
     Write-Info 'usque auto: a rotation owns the wire; deferring'
@@ -10208,7 +10253,7 @@ switch ($cmd) {
     else { Write-Ok ("backups: pruned {0}, kept {1} (had {2})" -f $pruned, $keepN, $count) }
     exit 0
   }
-  'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'test'    { Test-Chat (Resolve-Model ($rest | Select-Object -First 1)); exit 0 }
   'warp-test-session' {
     # Test against a REAL opencode CLI session (not the throwaway probe DB).
     # The user selected this session explicitly; it may be open in the TUI.
@@ -10226,7 +10271,9 @@ switch ($cmd) {
     $outF = $stem + '.out'
     $errF = $stem + '.err'
     try {
-      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--server', ("http://127.0.0.1:$port"), '-s', $sid, '-m', ("opencode/" + $m), '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
+      # Do not pass -m here: overriding a resumed session's model repins it to
+      # the direct provider. Let the session use its own (WARP) model binding.
+      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--server', ("http://127.0.0.1:$port"), '-s', $sid, '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $outF -RedirectStandardError $errF
       if (-not $p.WaitForExit(120000)) {
         try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}

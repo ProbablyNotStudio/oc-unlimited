@@ -1,3 +1,11 @@
+## v1.13.71 - 2026-11-22
+
+- Fixed the verified WARP/WARP-model defects from the sift audit. Supervisor and panel status probes now run `warp-cli` through bounded `Start-Process`/`WaitForExit` with tree-kill; child timeout paths kill the whole tree and clean temp files. `disconnect-hold` stops applying once any egress is live, so rotations no longer suppress the supervisor for 30 min. WARP→wgcf restore stops the CloudflareWARP service before installing WireGuard. Supervisor now treats a fresh WARP-panel `panel-state.json` with no runner as an idle lane.
+- Session probe no longer passes `-m`, so a real WARP-pinned session stays `providerID=opencode-unlimited` (verified before/after). `Invoke-BlockProbe` also checks the gateway lane, not just the direct CLI door. `wgcf-resume` refuses an installed tunnel whose config hash differs from `state.active`, and `state.active` is regex-validated before reaching elevated `wireguard.exe`.
+- `usque-auto` now obeys app-only scope. Gateway key, council bearer and High-service password no longer sit in argv/temp batch files; `Protect-Text` redacts `X-MCP-Auth`. Council default seat changed from dead `glm-5.3-flash-free` to live `tidepool-alpha-free`; config-guard applied the same model drift fix to `opencode.jsonc` (3 dead ids removed, `tidepool-alpha-free` added). Doctor accepts the intentional 8083 router baseURL. UDP fallback now also covers `wgcf-fresh`/`wgcf-next`. Panel labels/log text now name both providers honestly.
+- Tests: 512/0 Pester, GATE PASS. Skipped as separate systems: `ofm-start` unsigned launcher, support-bundle token scope, cached `usque.exe` integrity.
+- Machine-local: `C:\Users\ace12\OneDrive\Desktop\OpenCode\sift\sift.ps1` still no writer for lane-state, but the supervisor now reads the WARP panel's state instead.
+
 ## v1.13.70 - 2026-11-22
 
 - **Council and sift now run warp models only.** `tools/council.ps1` strips any provider prefix from `-Models`/`-Chairman`, sends bare ids to the local gateway (`127.0.0.1:8080`, key `local-test-key`), and ignores the saved `council-profiles.json` so OFM/nvidia/workbuddy routes can never pull a seat off the lane. `sift.ps1 council` applies the same normalization before calling council.

@@ -1962,9 +1962,12 @@ Describe 'supervisor lane gate' {
   It 'keeps a missing WARP daemon from killing the supervisor' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
     $sv | Should Match 'function Invoke-WarpCliRaw'
-    # One raw invocation, inside the helper; everything else goes through it.
-    ([regex]::Matches($sv, '& \$WarpCli --accept-tos')).Count | Should Be 1
-    $sv | Should Match '(?s)function Invoke-WarpCliRaw.*?ErrorActionPreference = ''Continue''.*?& \$WarpCli --accept-tos'
+    # Bounded process, not an unbounded `& warp-cli | Out-String`.
+    ([regex]::Matches($sv, '& \$WarpCli --accept-tos')).Count | Should Be 0
+    $fn = [regex]::Match($sv, 'function Invoke-WarpCliRaw(?s).*?\n\}').Value
+    $fn | Should Match 'Start-Process -FilePath \$WarpCli'
+    $fn | Should Match 'WaitForExit\(8000\)'
+    $fn | Should Match 'taskkill\.exe /T /F'
   }
 }
 
@@ -5338,8 +5341,12 @@ Describe 'WARP connection build' {
     $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'
     $fn | Should Match 'high-service\.json'
     $fn | Should Match 'Register-HighSession'
-    $fn | Should Match 'set OPENCODE_PASSWORD='
-    $fn | Should Match 'oc-warp-open-'
+    # Password is read inside the child from high-service.json, never written
+    # into a temp batch file.
+    $fn | Should Match 'ConvertFrom-Json\)\.password'
+    $fn | Should Match 'EncodedCommand'
+    $fn | Should Not Match 'set OPENCODE_PASSWORD='
+    $fn | Should Not Match 'oc-warp-open-'
     $fn | Should Match '/k '
     $fn | Should Not Match "'mini'"
     $fn | Should Match 'Test-Admin'

@@ -19,7 +19,7 @@ param(
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
   [string]$PromptFile = '',
-  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'hy4-flash-free'),
+  [string[]]$Models = @('big-pickle', 'tidepool-alpha-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'hy4-flash-free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
@@ -49,8 +49,10 @@ function ConvertTo-WarpModel {
   return ($Model -replace '^[A-Za-z0-9_.-]+/', '')
 }
 
-$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions'
-$ApiKey = 'local-test-key'
+if ($BaseUrl -eq 'https://opencode.ai/inference/openai/v1/chat/completions') {
+  $BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions'
+}
+if ($ApiKey -eq 'public') { $ApiKey = 'local-test-key' }
 $Models = @($Models | ForEach-Object { ConvertTo-WarpModel $_ } | Where-Object { $_ } | Select-Object -Unique)
 $Chairman = ConvertTo-WarpModel $Chairman
 

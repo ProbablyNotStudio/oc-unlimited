@@ -1,6 +1,6 @@
 # OpenCode Unlimited - WARP Connection edition
 # Connection-only panel. No gateway, no router, no gateway-hosted provider.
-# All model operations use the direct `opencode/<model>` provider.
+# Two pickers: direct `opencode/<model>` probes and gateway `opencode-unlimited/<model>` models.
 [CmdletBinding()]
 param([switch]$SelfTest)
 
@@ -368,7 +368,7 @@ function Finish-Runner {
   $fallback = $false
   if ($bad -and $script:BusyCmd.Count -gt 0) {
     $first = [string]$script:BusyCmd[0]
-    if (($first -eq 'fresh' -or $first -eq 'warp-fresh' -or $first -eq 'warp-force') -and
+    if (($first -eq 'fresh' -or $first -eq 'warp-fresh' -or $first -eq 'warp-force' -or $first -eq 'wgcf-fresh' -or $first -eq 'wgcf-next') -and
         ([string]$r.Text -match 'no clean block after|rotation exhausted after three WARP key resets')) {
       $fallback = $true
     }
@@ -584,16 +584,16 @@ function Start-OpenCode {
     $sid = New-UnlimitedSession $model $folder
     if (-not $sid) { throw 'could not create a WARP-model session (Python or DB unavailable)' }
     Register-HighSession $sid $port
-    # Set the High-service password in the child's own wrapper. Relying on the
-    # panel's env alone left some launches asking for OPENCODE_PASSWORD.
-    $pw = [string]$cfg.password
-    $wrapper = Join-Path $env:TEMP ('oc-warp-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
-    $body = "@echo off`r`n" +
-            "set OPENCODE_PASSWORD=$pw`r`n" +
-            "`"$( $exe )`" --server http://127.0.0.1:$port -s $sid`r`n"
-    [IO.File]::WriteAllText($wrapper, $body, (Get-AnsiEncoding))
-    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/k "' + $wrapper + '"') -WorkingDirectory $folder -PassThru -ErrorAction Stop
-    Log "open opencode/$sid on shared High service :$port (elevated pid $($proc.Id))"
+    # Read the High-service password inside the child from high-service.json.
+    # Never write it into a temp .cmd (that left a plaintext credential behind).
+    $cfgLiteral = "'" + ($cfgPath -replace "'", "''") + "'"
+    $exeLiteral = "'" + ($exe -replace "'", "''") + "'"
+    $dollar = [string][char]36
+    $psCommand = $dollar + 'env:OPENCODE_PASSWORD = (Get-Content ' + $cfgLiteral + ' -Raw | ConvertFrom-Json).password; & ' +
+                 $exeLiteral + ' --server http://127.0.0.1:' + $port + ' -s ' + $sid
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
+    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/k powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded) -WorkingDirectory $folder -PassThru -ErrorAction Stop
+    Log "open opencode-unlimited session $sid on shared High service :$port (elevated pid $($proc.Id))"
   } catch {
     Log "open failed: $($_.Exception.Message)"
     [Windows.Forms.MessageBox]::Show("Could not open OpenCode: $($_.Exception.Message)", 'OpenCode Unlimited WARP')
@@ -634,11 +634,32 @@ function Start-StatusProbe {
   $ps = [System.Management.Automation.PowerShell]::Create()
   $null = $ps.AddScript({
     param($cli, $stateFile)
+    function Invoke-BoundWarpStatus {
+      param([string]$Exe)
+      $stem = Join-Path ([IO.Path]::GetTempPath()) ('oc-panel-warp-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+      $outFile = $stem + '.out'
+      $errFile = $stem + '.err'
+      try {
+        $p = Start-Process -FilePath $Exe -ArgumentList @('--accept-tos', 'status') -WindowStyle Hidden -PassThru `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        if (-not $p.WaitForExit(5000)) {
+          try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+          return ''
+        }
+        $text = ''
+        foreach ($f in @($outFile, $errFile)) {
+          try { $text += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {}
+        }
+        return $text
+      } finally {
+        try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
+      }
+    }
     $warp = 'unknown'
     if (Test-Path -LiteralPath $cli) {
       try {
-        $s = (& $cli --accept-tos status 2>&1 | Out-String)
-        if ($s -match 'Status update:\s*Connected') { $warp = 'Connected' } else { $warp = 'Disconnected' }
+        $s = Invoke-BoundWarpStatus $cli
+        if ($s -match 'Status update:\s*Connected') { $warp = 'Connected' } elseif ($s) { $warp = 'Disconnected' } else { $warp = 'error' }
       } catch { $warp = 'error' }
     } else { $warp = 'not installed' }
     $wgcf = 'Stopped'
@@ -673,8 +694,13 @@ function Start-StatusProbe {
     } catch {}
     $ip = ''
     try {
-      $trace = & curl.exe -s --noproxy '*' --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+      # The identity must follow the app-only WARP /64, not the host's home IP.
+      $trace = & curl.exe -s -x http://127.0.0.1:40000 --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
       foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
+      if (-not $ip) {
+        $trace = & curl.exe -s --noproxy '*' --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+        foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
+      }
     } catch {}
     [pscustomobject]@{ warp = $warp; wgcf = $wgcf; active = $active; gateway = $gw; ip = $ip }
   })
@@ -930,7 +956,7 @@ $bCancel.Add_Click({
 
 $lblStatus = New-Lbl 'WARP: checking...' 20 256 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
-$lblHint = New-Lbl 'Direct provider only. Lane connects are app-only; the panel never changes the system route.' 20 280 720 20
+$lblHint = New-Lbl 'Direct + gateway WARP models. Lane connects are app-only; the panel never changes the system route.' 20 280 720 20
 $lblHint.Anchor = 'Top,Left,Right'
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor

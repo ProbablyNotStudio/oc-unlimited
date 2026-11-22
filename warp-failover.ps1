@@ -112,8 +112,9 @@ function Test-WgcfLaneActive {
 }
 
 # The panel's Disconnect button writes this hold so the supervisor does not
-# immediately restore WARP after an explicit teardown. It expires on its own
-# and is removed by any Connect command.
+# immediately restore WARP after an explicit teardown. It expires on its own,
+# is removed by any Connect command, and stops applying as soon as any egress
+# is live again (a rotation may reconnect without touching the marker).
 function Test-DisconnectHold {
   $p = Join-Path $Root 'wgcf-accounts\disconnect-hold.json'
   if (-not (Test-Path -LiteralPath $p)) { return $false }
@@ -121,6 +122,9 @@ function Test-DisconnectHold {
     $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json
     if (-not [bool]$j.enabled) { return $false }
     if ($j.expiresAt -and ([DateTimeOffset]::Now.ToUnixTimeSeconds()) -ge [int64]$j.expiresAt) { return $false }
+    if (Test-WarpConnected) { return $false }
+    $svc = Get-WgcfService
+    if ($svc -and $svc.Status -eq 'Running') { return $false }
     return $true
   } catch { return $false }
 }
@@ -197,14 +201,16 @@ function Invoke-UsqueAutoChild {
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     # Hard bound so a stuck child cannot stop the supervisor from polling.
     if (-not $proc.WaitForExit(300000)) {
-      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      try { & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null } catch {}
       # The child may have finished the transition and only failed to exit
       # (inherited handles). Judge the outcome by the lane, not by the process.
       if (Test-UsqueLaneComplete) {
         Write-RouteLog 'usque auto: child outlived the 300s bound but the lane is complete'
+        try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
         return $true
       }
       Write-RouteLog 'usque auto failed: child exceeded 300s'
+      try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
       return $false
     }
     $code = [int]$proc.ExitCode
@@ -247,12 +253,14 @@ function Invoke-UsqueMaintainChild {
       -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $oc, 'usque-maintain') `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     if (-not $proc.WaitForExit(180000)) {
-      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      try { & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null } catch {}
       if (Test-UsqueLaneComplete) {
         Write-RouteLog 'usque maintain: child outlived the 180s bound but the lane is complete'
+        try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
         return $true
       }
       Write-RouteLog 'usque maintain failed: child exceeded 180s'
+      try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
       return $false
     }
     $code = [int]$proc.ExitCode
@@ -291,7 +299,8 @@ function Invoke-RouterWatchChild {
       -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $watch, '-Root', $Root) `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     if (-not $proc.WaitForExit(40000)) {
-      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      try { & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null } catch {}
+      try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
       Write-RouteLog 'router watch: child exceeded the 40s bound'
       return
     }
@@ -318,6 +327,10 @@ function Get-WgcfAccountState {
   if (-not (Test-Path -LiteralPath $WgcfStatePath)) { return $null }
   try {
     $j = Get-Content -LiteralPath $WgcfStatePath -Raw | ConvertFrom-Json
+    if ($j.active -and [string]$j.active -notmatch '^account_[A-Za-z0-9_-]{1,64}$') {
+      Write-RouteLog 'invalid wgcf active account name in state.json; refusing restore'
+      return $null
+    }
     if ($j.active) { return [pscustomobject]@{ Active = [string]$j.active; Method = [string]$j.method } }
   } catch {}
   return $null
@@ -419,13 +432,29 @@ function Restore-WgcfTunnelFromState {
 # call through one helper that keeps its own non-terminating preference.
 function Invoke-WarpCliRaw([string[]]$Arguments) {
   if (-not (Test-Path -LiteralPath $WarpCli)) { return [pscustomobject]@{ Output = ''; Code = -1 } }
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
+  # A bare `& warp-cli ... | Out-String` has no timeout: a daemon that accepts
+  # the socket but never answers freezes this single-threaded supervisor.
+  $stem = Join-Path ([IO.Path]::GetTempPath()) ('oc-failover-warp-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+  $outFile = $stem + '.out'
+  $errFile = $stem + '.err'
   try {
-    $output = (& $WarpCli --accept-tos @Arguments 2>&1 | Out-String)
-    $code = $LASTEXITCODE
-  } finally { $ErrorActionPreference = $prevEap }
-  return [pscustomobject]@{ Output = $output; Code = $code }
+    $p = Start-Process -FilePath $WarpCli -ArgumentList (@('--accept-tos') + @($Arguments)) `
+          -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if (-not $p.WaitForExit(8000)) {
+      try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+      return [pscustomobject]@{ Output = ''; Code = -1 }
+    }
+    $code = [int]$p.ExitCode
+    $text = ''
+    foreach ($f in @($outFile, $errFile)) {
+      try { $text += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {}
+    }
+    return [pscustomobject]@{ Output = $text; Code = $code }
+  } catch {
+    return [pscustomobject]@{ Output = ''; Code = -1 }
+  } finally {
+    try { Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue } catch {}
+  }
 }
 
 function Get-WarpStatusText {
@@ -527,12 +556,26 @@ function Test-WgcfHealthy {
 # idle. Unknown/stale state is NOT idle (conservative: keep WARP a bit longer).
 function Test-LaneIdleSupervisor {
   try {
-    if (-not (Test-Path -LiteralPath $LaneStatePath)) { return $false }
-    $j = Get-Content -LiteralPath $LaneStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
-    $age = [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$j.ts
-    if ($age -lt 0 -or $age -gt [int]$LaneStateFreshSec) { return $false }
-    if (-not [bool]$j.ok) { return $false }
-    return ([int]$j.requests -eq 0 -and [int]$j.streams -eq 0)
+    if (Test-Path -LiteralPath $LaneStatePath) {
+      $j = Get-Content -LiteralPath $LaneStatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+      $age = [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$j.ts
+      if ($age -ge 0 -and $age -le [int]$LaneStateFreshSec -and [bool]$j.ok) {
+        return ([int]$j.requests -eq 0 -and [int]$j.streams -eq 0)
+      }
+    }
+  } catch {}
+  # The WARP Connection edition cannot read the gateway monitor, so it never
+  # publishes lane-state.json. Its panel-state.json still proves no engine
+  # command is running; use that as a conservative idle signal instead of
+  # deferring every proactive restore forever when the main GUI is closed.
+  try {
+    $psPath = Join-Path $Root 'wgcf-accounts\panel-state.json'
+    if (Test-Path -LiteralPath $psPath) {
+      $p = Get-Content -LiteralPath $psPath -Raw -ErrorAction Stop | ConvertFrom-Json
+      $age = [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$p.ts
+      if ($age -ge 0 -and $age -le 8 -and [string]$p.edition -eq 'warp' -and
+          [string]$p.pending.state -eq 'idle') { return $true }
+    }
   } catch {}
   return $false
 }
@@ -763,6 +806,27 @@ function Restore-WgcfPrimary {
     if (-not (Invoke-WarpCli @('mode', 'proxy'))) {
       Write-RouteLog 'could not restore WARP local-proxy mode'
       return (Restore-WarpFallbackAfterRecovery)
+    }
+    # The WFP filter blocks WireGuard UDP peers even while warp-cli reports
+    # Disconnected. Stop the service before installing the account tunnel;
+    # Restore-WarpFallbackAfterRecovery -> Set-WarpMode starts it again.
+    $warpSvc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    if ($warpSvc -and $warpSvc.Status -ne 'Stopped') {
+      try { Stop-Service -Name 'CloudflareWARP' -Force -ErrorAction Stop }
+      catch {
+        Write-RouteLog 'could not stop CloudflareWARP before WGCF recovery'
+        return (Restore-WarpFallbackAfterRecovery)
+      }
+      $svcDeadline = (Get-Date).AddSeconds(20)
+      while ((Get-Date) -lt $svcDeadline) {
+        $warpSvc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+        if (-not $warpSvc -or $warpSvc.Status -eq 'Stopped') { break }
+        Start-Sleep -Milliseconds 300
+      }
+      if ($warpSvc -and $warpSvc.Status -ne 'Stopped') {
+        Write-RouteLog 'CloudflareWARP did not stop before WGCF recovery'
+        return (Restore-WarpFallbackAfterRecovery)
+      }
     }
     if (-not (Restore-WgcfTunnelFromState)) {
       return (Restore-WarpFallbackAfterRecovery)
