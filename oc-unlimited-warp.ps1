@@ -504,17 +504,6 @@ function Finish-Runner {
   $msg = if (-not $bad) { 'finished (exit 0)' }
     elseif ($null -eq $code) { 'finished with an error (exit unknown)' }
     else { "finished with an error (exit $code)" }
-  # Traffic+DNS rotation with registration resets ran out of blocks: the
-  # Traffic+DNS (UDP) fallback is the last resort. Deferral/busy exits do not
-  # print these markers, so they never trigger a mode change.
-  $fallback = $false
-  if ($bad -and $script:BusyCmd.Count -gt 0) {
-    $first = [string]$script:BusyCmd[0]
-    if (($first -eq 'fresh' -or $first -eq 'warp-fresh' -or $first -eq 'warp-force' -or $first -eq 'wgcf-fresh' -or $first -eq 'wgcf-next') -and
-        ([string]$r.Text -match 'no clean block after|rotation exhausted after three WARP key resets')) {
-      $fallback = $true
-    }
-  }
   $txtOutput.AppendText("--- $($script:BusyLabel): $msg ---`r`n")
   Log ("$($script:BusyLabel): $msg")
   Write-PanelLogLine ("END $($script:BusyLabel): $msg")
@@ -532,10 +521,7 @@ function Finish-Runner {
   $script:BusyLabel = ''
   $script:BusyCmd = @()
   Update-BusyUi
-  if ($fallback) {
-    Log 'primary WARP rotation failed; starting traffic+DNS (UDP) fallback'
-    Start-Engine @('warp-udp') 'traffic+DNS (UDP) fallback' -KeepOutput
-  } elseif (-not $bad -and $then) {
+  if (-not $bad -and $then) {
     if ($then.KeepOutput) { Start-Engine @($then.CmdArgs) $then.Label -KeepOutput }
     else { Start-Engine @($then.CmdArgs) $then.Label }
   }

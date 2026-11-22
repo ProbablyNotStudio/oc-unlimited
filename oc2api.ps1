@@ -627,6 +627,31 @@ function ConvertFrom-TraceIp {
   return ''
 }
 
+function Get-TunnelPosture {
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  $mode = 'unknown'
+  if ("$settings" -match '(?im)^\(.*?Mode:\s*([^\r\n]+)') { $mode = $Matches[1].Trim() }
+  $proxyMode = [bool]("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b')
+  $catchAll = @(Get-NetRoute -DestinationPrefix '0.0.0.0/5', '::/3' -ErrorAction SilentlyContinue |
+    Where-Object { $_.InterfaceAlias -eq 'CloudflareWARP' })
+  $wgcfSvc = Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction SilentlyContinue
+  $appProxy = $false
+  try {
+    $client = New-Object Net.Sockets.TcpClient
+    $client.Connect('127.0.0.1', 40000)
+    $client.Close()
+    $appProxy = $true
+  } catch {}
+  return [pscustomobject]@{
+    AppOnly = (Test-AppOnlyLane)
+    Mode = $mode
+    ProxyMode = $proxyMode
+    CatchAllRoutes = $catchAll.Count
+    WgcfSystemTunnel = [bool]($wgcfSvc -and $wgcfSvc.Status -eq 'Running')
+    AppProxyListening = $appProxy
+  }
+}
+
 function Ensure-AppOnlyWarpMode {
   # App-only scope means WARP must stay in SOCKS proxy mode: a full-tunnel
   # client installs catch-all 0.0.0.0/5 and ::/3 routes that capture other
@@ -9072,6 +9097,14 @@ function Test-AppOnlyLane {
   $scope = [string]$env:OC_LANE_SCOPE
   if ($scope -ieq 'system') { return $false }
   if ($scope -ieq 'app') { return $true }
+  $scopeFile = Join-Path $wgcfDir 'lane-scope.json'
+  if (Test-Path -LiteralPath $scopeFile) {
+    try {
+      $saved = [string](Get-Content -LiteralPath $scopeFile -Raw | ConvertFrom-Json).scope
+      if ($saved -ieq 'system') { return $false }
+      if ($saved -ieq 'app') { return $true }
+    } catch {}
+  }
   return [bool]$script:AppOnlyLanes
 }
 
@@ -10248,7 +10281,7 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'warp-fresh', 'warp-force', 'warp-udp', 'disconnect', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
+$usqueOwnedCmds = @('fresh', 'warp-fresh', 'warp-force', 'disconnect', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
@@ -10295,8 +10328,53 @@ switch ($cmd) {
     if ($live.Count -gt 0) { Write-Ok ("models: {0} exposed" -f $live.Count) }
     else { Write-Err 'models: gateway model list empty'; $failed += 'models (models-sync)' }
 
+    $posture = Get-TunnelPosture
+    if ($posture.AppOnly) {
+      if ($posture.ProxyMode -and $posture.CatchAllRoutes -eq 0 -and -not $posture.WgcfSystemTunnel) {
+        Write-Ok 'tunnel: app-only posture'
+      } else {
+        $failed += 'tunnel (lane-scope app / tunnel-audit --fix: full-tunnel route present)'
+      }
+    } else {
+      Write-Warn 'tunnel: system scope (explicit)'
+    }
+
     if ($failed.Count -eq 0) { Write-Ok 'preflight: all required nodes healthy'; exit 0 }
     Write-Err ("preflight unsatisfied: " + ($failed -join '; '))
+    exit 1
+  }
+  'lane-scope' {
+    $wanted = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
+    if ($wanted -and $wanted -notin @('app', 'system')) { Write-Err 'lane-scope: use app or system'; exit 2 }
+    $file = Join-Path $wgcfDir 'lane-scope.json'
+    if ($wanted) {
+      [IO.File]::WriteAllText($file, ('{"scope":"' + $wanted + '"}'), (New-Object Text.UTF8Encoding($false)))
+      Write-Ok ("lane scope set to " + $wanted)
+    }
+    $scope = if (Test-AppOnlyLane) { 'app' } else { 'system' }
+    Write-Host ("lane scope: " + $scope)
+    exit 0
+  }
+  'tunnel-audit' {
+    $fix = @($rest | Where-Object { $_ -match '(?i)^-?-?fix$' }).Count -gt 0
+    $posture = Get-TunnelPosture
+    Write-Host ("scope       : " + $(if ($posture.AppOnly) { 'app-only' } else { 'system' }))
+    Write-Host ("WARP mode   : " + $posture.Mode)
+    Write-Host ("catch-all   : " + $posture.CatchAllRoutes + ' route(s) via CloudflareWARP')
+    Write-Host ("wgcf system : " + $(if ($posture.WgcfSystemTunnel) { 'RUNNING' } else { 'stopped' }))
+    Write-Host ("app proxy   : " + $(if ($posture.AppProxyListening) { 'listening on 40000' } else { 'not listening' }))
+    if ($fix -and $posture.AppOnly -and (-not $posture.ProxyMode -or $posture.CatchAllRoutes -gt 0)) {
+      Write-Info 'tunnel-audit --fix: restoring app-only proxy mode'
+      [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 15)
+      $posture = Get-TunnelPosture
+    }
+    $violations = @()
+    if ($posture.AppOnly -and -not $posture.ProxyMode) { $violations += 'WARP is not in proxy mode' }
+    if ($posture.AppOnly -and $posture.CatchAllRoutes -gt 0) { $violations += 'catch-all system routes present' }
+    if ($posture.AppOnly -and $posture.WgcfSystemTunnel) { $violations += 'system WireGuard wgcf tunnel running' }
+    if ($violations.Count -eq 0) { Write-Ok 'tunnel posture OK'; exit 0 }
+    Write-Err ('tunnel posture: ' + ($violations -join '; '))
     exit 1
   }
   'status'  { Show-Status; exit 0 }
@@ -10558,27 +10636,6 @@ switch ($cmd) {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
     $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     if (Reset-WarpBlock -Model $m -MaxCycles $n -Force) { exit 0 } else { exit 3 }
-  }
-  'warp-udp' {
-    # Last-resort fallback: traffic+DNS (HTTPS) rotation with registration
-    # resets could not find a clean block. Switch to traffic+DNS over UDP -
-    # a tunnel with normal UDP DNS proxying - and verify the client comes back.
-    $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
-    if (-not (Test-Path $warp)) { Write-Err 'warp-cli not found'; exit 3 }
-    if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-udp')) {
-      Write-Err 'another wgcf rotation or tunnel transition is in progress; UDP fallback skipped'
-      exit 3
-    }
-    try {
-      & $warp --accept-tos mode warp *>$null
-      & $warp --accept-tos connect *>$null
-      $ok = Wait-Until {
-        ((& $warp --accept-tos status 2>&1 | Out-String) -match 'Status update:\s*Connected')
-      }.GetNewClosure() 15 500
-      if (-not $ok) { Write-Err 'traffic+DNS (UDP) fallback: warp-cli did not come back'; exit 3 }
-      Write-Ok 'traffic+DNS (UDP) fallback active: tunnel with UDP DNS proxying'
-      exit 0
-    } finally { Exit-WgcfTunnelLock }
   }
   'wgcf-download' { if (Wgcf-Download) { exit 0 } else { exit 1 } }
   'wgcf-register' {

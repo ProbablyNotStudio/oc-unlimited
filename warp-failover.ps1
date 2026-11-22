@@ -649,7 +649,26 @@ function Read-RouteState {
   return [pscustomobject]@{ mode = 'unknown'; failures = 0; last_recovery = 0 }
 }
 
+function Test-FailoverAppOnly {
+  $scopeFile = Join-Path $WgcfRoot 'lane-scope.json'
+  $envScope = [string]$env:OC_LANE_SCOPE
+  if ($envScope -ieq 'system') { return $false }
+  if ($envScope -ieq 'app') { return $true }
+  if (Test-Path -LiteralPath $scopeFile) {
+    try {
+      $saved = [string](Get-Content -LiteralPath $scopeFile -Raw | ConvertFrom-Json).scope
+      if ($saved -ieq 'system') { return $false }
+      if ($saved -ieq 'app') { return $true }
+    } catch {}
+  }
+  return $true
+}
+
 function Set-WarpMode([string]$Mode) {
+  if ($Mode -eq 'warp' -and (Test-FailoverAppOnly)) {
+    Write-RouteLog 'app-only scope: full-tunnel WARP refused; using proxy mode'
+    $Mode = 'proxy'
+  }
   # The user can pin the client to DNS-only (HTTPS) while testing. The readback
   # is the only pin signal we have (warp-cli records the last setter, and this
   # supervisor never sets DnsOverHttps itself), so refuse every mode switch
@@ -686,6 +705,10 @@ function Set-WarpMode([string]$Mode) {
 }
 
 function Enable-WarpFallback {
+  if (Test-FailoverAppOnly) {
+    Write-RouteLog 'app-only scope: not uninstalling the wgcf tunnel for a system WARP fallback'
+    return $false
+  }
   if (-not (Enter-TunnelLock 20000)) {
     Write-RouteLog 'rotation owns the wgcf tunnel; not switching to WARP'
     return $false
@@ -760,6 +783,10 @@ function Restore-WarpFallbackAfterRecovery {
 }
 
 function Restore-WgcfPrimary {
+  if (Test-FailoverAppOnly) {
+    Write-RouteLog 'app-only scope: not installing a system WireGuard wgcf tunnel'
+    return $null
+  }
   if (-not (Enter-TunnelLock 20000)) {
     Write-RouteLog 'rotation owns the wgcf tunnel; skipping primary restore'
     return $false

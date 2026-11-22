@@ -5239,6 +5239,22 @@ Describe 'WARP connection build' {
     $r | Should Match 'Ensure-AppOnlyWarpMode'
   }
 
+  It 'audits tunnel posture and refuses full-tunnel in app-only scope' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match 'function Get-TunnelPosture'
+    $block = [regex]::Match($oc, "'tunnel-audit' \{(?s).*?\n  \}").Value
+    $block | Should Match 'catch-all'
+    $block | Should Match "'mode', 'proxy'"
+    $scope = [regex]::Match($oc, "'lane-scope' \{(?s).*?\n  \}").Value
+    $scope | Should Match 'lane-scope.json'
+    $fn = [regex]::Match($oc, 'function Test-AppOnlyLane(?s).*?\n\}').Value
+    $fn | Should Match 'lane-scope.json'
+    $wf = Get-Content -LiteralPath (Join-Path $script:repoRoot 'warp-failover.ps1') -Raw
+    $wf | Should Match 'function Test-FailoverAppOnly'
+    $wf | Should Match 'app-only scope: full-tunnel WARP refused'
+    $wf | Should Match 'not installing a system WireGuard wgcf tunnel'
+  }
+
   It 'shows a five-node health lattice and gateway lane pill' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Set-HealthDot'
@@ -5447,21 +5463,12 @@ Describe 'WARP connection build' {
     $p | Should Not Match 'ShowDialog\(\)'
   }
 
-  It 'falls back to traffic+DNS over UDP when HTTPS rotation is exhausted' {
+  It 'has no full-tunnel UDP fallback' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
-    $p | Should Match 'Start-Engine @\(''warp-udp''\)'
-    $p | Should Match 'no clean block after\|rotation exhausted after three WARP key resets'
-    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
-    # Only a failed fresh/warp-force starts the fallback, and only on the wall text.
-    $fn | Should Match '\$first -eq ''fresh'' -or \$first -eq ''warp-fresh'' -or \$first -eq ''warp-force'''
-    $fn | Should Match 'fallback'
+    $p | Should Not Match 'warp-udp'
     $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
-    $block = [regex]::Match($oc, "'warp-udp' \{(?s).*?\n  \}").Value
-    $block | Should Match 'mode warp'
-    $block | Should Not Match 'mode doh'
-    $block | Should Match 'Enter-WgcfTunnelLock'
-    $block | Should Match 'Exit-WgcfTunnelLock'
-    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
+    $oc | Should Not Match "'warp-udp' \{"
+    $oc | Should Not Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
   }
 
   It 'offers both model providers in separate labelled pickers' {
@@ -5520,7 +5527,7 @@ Describe 'WARP connection build' {
     $p | Should Match '\$script:Then = \$Then'
     $finish = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
     $finish | Should Match '\$then = \$script:Then'
-    $finish | Should Match 'elseif \(-not \$bad -and \$then\)'
+    $finish | Should Match 'if \(-not \$bad -and \$then\)'
   }
 
   It 'shows an ongoing command and keeps only Cancel clickable' {

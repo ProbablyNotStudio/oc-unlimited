@@ -1,3 +1,11 @@
+## v1.13.74 - 2026-11-23
+
+- **Removed the full-tunnel UDP fallback.** `warp-udp` is gone from the engine, panel fallback chain, usque ownership list, AGENTS command list, and tests. Rotation exhaustion now reports through the failure journal instead of switching WARP to full tunnel.
+- **Full app-only tunnel audit.** Added `tunnel-audit [-Fix]` and `lane-scope [app|system]` with a durable `wgcf-accounts/lane-scope.json` defaulting to `app`. Audit checks WARP proxy mode, catch-all `0.0.0.0/5`/`::/3` routes, system wgcf WireGuard service, and the loopback app proxy; `--Fix` restores proxy mode. Preflight now fails on any app-only posture violation.
+- `warp-failover.ps1` now reads the same scope: in app-only it maps every `Set-WarpMode 'warp'` to `proxy`, refuses to uninstall the wgcf tunnel for a system WARP fallback, and refuses to install a system WireGuard wgcf tunnel. Explicit `-SystemImpact`/`OC_LANE_SCOPE=system` still keeps the old behavior.
+- Verified live: `lane scope: app`, `tunnel-audit` reported `WarpProxy`, 0 catch-all routes, system wgcf stopped, app proxy listening, exit 0; `preflight` included `tunnel: app-only posture`.
+- Tests: 518/0 Pester, GATE PASS.
+
 ## v1.13.73 - 2026-11-23
 
 - **Rotation now enforces app-only WARP mode.** `Ensure-AppOnlyWarpMode` runs at the start of `Reset-WarpBlock` and `Reset-WarpBlockWgcf`: in app-only scope it refuses full-tunnel WARP, switches the client to SOCKS proxy mode, and reconnects before any key reset. Previously rotation inherited whatever mode the client was in, so a full-tunnel mode installed catch-all `0.0.0.0/5` and `::/3` routes and took down Tailscale despite the panel being app-only.
