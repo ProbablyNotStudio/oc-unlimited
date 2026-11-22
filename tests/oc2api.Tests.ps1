@@ -5094,6 +5094,27 @@ Describe 'warp-force manual rotation' {
   }
 }
 
+Describe 'council and sift use warp models only' {
+  It 'normalizes every model to opencode-unlimited and ignores OFM/nvidia profiles' {
+    $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw
+    $c | Should Match 'function ConvertTo-WarpModel'
+    $c | Should Match 'gateway takes bare ids on its warp/unlimited lane'
+    $c | Should Match '\$BaseUrl = ''http://127\.0\.0\.1:8080/v1/chat/completions'''
+    $c | Should Match '\$ApiKey = ''local-test-key'''
+    $c | Should Match '\$Models \| ForEach-Object \{ ConvertTo-WarpModel \$_ \}'
+    $c | Should Match '\$Chairman = ConvertTo-WarpModel \$Chairman'
+    $profiles = [regex]::Match($c, 'Profile routes are deliberately ignored(?s).*?\$profiles = @\{\}').Value
+    $profiles | Should Match '\$profiles = @\{\}'
+  }
+
+  It 'sift forwards only warp models to council' {
+    $s = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $script:repoRoot) 'sift\sift.ps1') -Raw
+    $s | Should Match "BaseUrl = 'http://127\.0\.0\.1:8080/v1/chat/completions'"
+    $s | Should Match "ApiKey = 'local-test-key'"
+    $s | Should Match 'gateway takes bare ids; strip any provider prefix'
+  }
+}
+
 Describe 'sift: council key config cleanup' {
   It 'carries the curl cfg path on the call and deletes it after reading' {
     $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw

@@ -1,3 +1,9 @@
+## v1.13.70 - 2026-11-22
+
+- **Council and sift now run warp models only.** `tools/council.ps1` strips any provider prefix from `-Models`/`-Chairman`, sends bare ids to the local gateway (`127.0.0.1:8080`, key `local-test-key`), and ignores the saved `council-profiles.json` so OFM/nvidia/workbuddy routes can never pull a seat off the lane. `sift.ps1 council` applies the same normalization before calling council.
+- Verified live: a seat given `opencode/deepseek-v4.1-flash-free` produced `model=deepseek-v4.1-flash-free` in the gateway body and answered in 2.2s. An OFM chairman id (`deepseek-v4.1-flash`) was stripped and the gateway's non-free rejection fell back to the seat answer, as designed.
+- Tests: 512/0 Pester, safe-patch GATE PASS. Note `sift.ps1` lives outside this repo at `C:\Users\ace12\OneDrive\Desktop\OpenCode\sift\sift.ps1`; its edit is machine-local, not versioned here.
+
 ## v1.13.69 - 2026-11-22
 
 - **Rotate + Retry button.** Borrowed openhop's best idea: react to the real session's limit state. The button runs a bounded app-only `warp-fresh <model> 2`, then on success chains `warp-test-session <sid> <model>` to retry the chosen session. The chain is a generic `-Then` on `Start-Engine`, consumed in `Finish-Runner` only on exit 0; a failed rotation still goes to the UDP fallback instead.

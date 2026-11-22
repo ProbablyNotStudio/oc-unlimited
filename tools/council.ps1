@@ -9,11 +9,9 @@
            share a blind spot, so the chairman weighs instead of counting.
   Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent.
 
-  Default route is opencode's own inference door
-  (https://opencode.ai/inference/openai/v1/chat/completions, Bearer public),
-  the same anonymous free lane the OpenCode client uses - NOT the local
-  WARP gateway. Pass -BaseUrl http://127.0.0.1:8080/v1/chat/completions
-  -ApiKey local-test-key to run the seats through the gateway instead.
+  All seats and the chairman run on the local gateway's warp models only
+  (opencode-unlimited/<model> via 127.0.0.1:8080). Any provider prefix in
+  -Models/-Chairman is replaced; OFM/nvidia profile routes are ignored.
 #>
 [CmdletBinding()]
 param(
@@ -40,6 +38,22 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Warp-only: the council always uses the local gateway's unlimited provider.
+# Any provider prefix in -Models/-Chairman is replaced, and OFM/nvidia profile
+# routes are ignored so a stale profile cannot pull a seat off the warp lane.
+function ConvertTo-WarpModel {
+  param([string]$Model)
+  if (-not $Model) { return '' }
+  # The gateway takes bare ids on its warp/unlimited lane; a provider prefix
+  # (opencode/, ofm/, nvidia/, workbuddy/) is stripped, never forwarded.
+  return ($Model -replace '^[A-Za-z0-9_.-]+/', '')
+}
+
+$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions'
+$ApiKey = 'local-test-key'
+$Models = @($Models | ForEach-Object { ConvertTo-WarpModel $_ } | Where-Object { $_ } | Select-Object -Unique)
+$Chairman = ConvertTo-WarpModel $Chairman
+
 # Sweep key-bearing curl configs left by older council runs (they used to be
 # never deleted). Only *.curl.cfg under council-* temp dirs are removed; the
 # run artifacts (responses, logs) are kept for diagnosis.
@@ -54,20 +68,10 @@ if (-not $OutDir) {
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# Optional per-model routes for providers that are not on the local gateway.
-# File shape: { "models": { "<id>": { "baseUrl": "...", "apiKey": "...", "model": "..." } } }
-# Keep this file outside the repository; it holds credentials.
+# Profile routes are deliberately ignored in warp-only mode. The saved file
+# carries OFM/nvidia keys and baseUrls; loading it would pull seats off the
+# gateway while still labelling them as warp models.
 $profiles = @{}
-if ($ProfileFile -and (Test-Path -LiteralPath $ProfileFile)) {
-  try {
-    $cfg = [IO.File]::ReadAllText($ProfileFile) | ConvertFrom-Json
-    if ($cfg.PSObject.Properties['models']) {
-      foreach ($p in $cfg.models.PSObject.Properties) { $profiles[$p.Name] = $p.Value }
-    }
-  } catch {
-    Write-Host ("council: profile file unreadable ({0}); gateway routes only" -f $_.Exception.Message) -ForegroundColor Yellow
-  }
-}
 
 $prompts = @{
   roblox_build = @"
