@@ -947,6 +947,9 @@ $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 $form.Size = New-Object System.Drawing.Size(760, 560)
 $form.MinimumSize = $form.Size
+$form.MaximumSize = $form.Size
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
 $form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 30)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 
@@ -1065,19 +1068,19 @@ $bWgcfUse.Add_Click({ Start-Engine @('wgcf-use') 'pick clean wgcf account' })
 $bDiag = New-Btn 'WARP Diag' 514 180 150 30
 $bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
 
-$bDisconnect = New-Btn 'Disconnect' 140 218 110 28
+$bDisconnect = New-Btn 'Disconnect' 120 218 100 28
 $bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
 
-$bRelaunch = New-Btn 'Relaunch' 270 218 110 28
+$bRelaunch = New-Btn 'Relaunch' 230 218 100 28
 $bRelaunch.Add_Click({ Relaunch-App })
 
-$bNewId = New-Btn 'New ID' 390 218 110 28
+$bNewId = New-Btn 'New ID' 340 218 90 28
 $bNewId.Add_Click({
   Clear-AppIdentity
   Start-Engine @('warp-fresh', (Get-SelectedModel)) 'rotate identity and block'
 })
 
-$bRotateRetry = New-Btn 'Rotate + Retry' 510 218 110 28
+$bRotateRetry = New-Btn 'Rotate + Retry' 440 218 110 28
 $bRotateRetry.Add_Click({
   $model = Get-SelectedModel
   $sid = Get-TestSessionId
@@ -1088,14 +1091,14 @@ $bRotateRetry.Add_Click({
   }
 })
 
-$bPreflight = New-Btn 'Pre-flight' 640 218 100 28
+$bPreflight = New-Btn 'Pre-flight' 560 218 100 28
 $bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
 
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
                           $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight)
 
-$bCancel = New-Btn 'Cancel' 20 218 100 28
+$bCancel = New-Btn 'Cancel' 20 218 90 28
 $bCancel.Add_Click({
   if ($script:Runner) {
     $label = [string]$script:BusyLabel
@@ -1114,10 +1117,10 @@ $bCancel.Add_Click({
 })
 
 # Health lattice: five nodes, lazily refreshed by the status timer.
-New-Lbl 'health' 412 118 56 20 | Out-Null
+New-Lbl 'health' 448 118 44 20 | Out-Null
 $script:HealthDots = @{}
 $healthTip = New-Object System.Windows.Forms.ToolTip
-$nodeX = 470
+$nodeX = 500
 foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
   $dot = New-Object System.Windows.Forms.Panel
   $dot.Left = $nodeX; $dot.Top = 120; $dot.Width = 14; $dot.Height = 14
@@ -1125,9 +1128,9 @@ foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
   $healthTip.SetToolTip($dot, "$node : not checked")
   $form.Controls.Add($dot)
   $script:HealthDots[$node] = $dot
-  $nodeX += 36
+  $nodeX += 18
 }
-$lblLane = New-Lbl 'LANE ?' 660 118 80 20
+$lblLane = New-Lbl 'LANE ?' 610 118 130 20
 $lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
 
 $lblStatus = New-Lbl 'WARP: checking...' 20 256 720 22
@@ -1231,7 +1234,7 @@ $form.Add_FormClosing({
   try { Remove-Item -LiteralPath $script:ShowRequest -Force -ErrorAction SilentlyContinue } catch {}
   try { if ($script:HaveMutex) { $mutex.ReleaseMutex() } } catch {}
 })
-$txtOutput.AppendText("WARP Connection edition ready. Model provider: opencode/<model>`r`n")
+$txtOutput.AppendText("WARP Connection ready. Direct opencode/<model> and gateway opencode-unlimited/<model> available.`r`n")
 Start-StatusProbe
 # Application.Run keeps the message loop alive after Hide(); ShowDialog would
 # return as soon as the form is hidden and take the whole panel down with it.

@@ -1,3 +1,9 @@
+## v1.13.75 - 2026-11-23
+
+- UI polish: fixed-size dialog (no maximize/resize), health dots tightened and aligned, LANE pill widened so `LANE DEGRADED` fits on one line, bottom-row buttons respaced, and the stale startup banner now names both direct and gateway providers.
+- Autostart task `OpenCode Unlimited` now launches `OpenCode Unlimited WARP.cmd` instead of the main GUI. Original task XML backed up to `backups/opencode-unlimited-task-before-warp.xml`. Verified `Start-ScheduledTask` produced the WARP panel (PID 16396), `LastTaskResult=0`.
+- Tests: 519/0 Pester, GATE PASS. Task change is machine-local; the repo commit carries only panel/test/doc changes.
+
 ## v1.13.74 - 2026-11-23
 
 - **Removed the full-tunnel UDP fallback.** `warp-udp` is gone from the engine, panel fallback chain, usque ownership list, AGENTS command list, and tests. Rotation exhaustion now reports through the failure journal instead of switching WARP to full tunnel.

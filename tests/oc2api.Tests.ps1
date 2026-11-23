@@ -5255,6 +5255,15 @@ Describe 'WARP connection build' {
     $wf | Should Match 'not installing a system WireGuard wgcf tunnel'
   }
 
+  It 'uses a fixed dialog layout with aligned health and lane controls' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "FormBorderStyle = 'FixedDialog'"
+    $p | Should Match 'MaximizeBox = \$false'
+    $p | Should Match "New-Lbl 'LANE \?' 610 118 130 20"
+    $p | Should Match 'nodeX = 500'
+    $p | Should Match 'nodeX \+= 18'
+  }
+
   It 'shows a five-node health lattice and gateway lane pill' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Set-HealthDot'
