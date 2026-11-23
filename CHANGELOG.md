@@ -1,3 +1,10 @@
+## v1.13.76 - 2026-11-24
+
+- Autostart now brings up the model router before the WARP panel. Added `tools/warp-autostart.ps1`, which calls `oc2api.ps1 router start` then launches `OpenCode Unlimited WARP.cmd` hidden. This fixes `ECONNREFUSED` on `opencode-unlimited` after login, because the CLI provider points at `:8083`.
+- Scheduled task `OpenCode Unlimited` action updated to run that script. Original task XML backed up to `backups/opencode-unlimited-task-before-router-autostart.xml`.
+- Verified live: stopped the router, started the task, router came back (PID 5180), `LastTaskResult=0`, single WARP panel running.
+- Tests: 519/0 Pester, GATE PASS. Task change is machine-local.
+
 ## v1.13.75 - 2026-11-23
 
 - UI polish: fixed-size dialog (no maximize/resize), health dots tightened and aligned, LANE pill widened so `LANE DEGRADED` fits on one line, bottom-row buttons respaced, and the stale startup banner now names both direct and gateway providers.
