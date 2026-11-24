@@ -622,52 +622,24 @@ except Exception:
   return (Invoke-SessionPy $py @($db, $Sid))
 }
 
-function New-UnlimitedSession([string]$Model, [string]$Directory) {
-  # v2 has no top-level model flag, so create a session row pinned to the WARP
-  # provider/model and open that session. Existing sessions are untouched.
+function Get-NewestWarpSession {
+  # Reuse an existing session; opening OpenCode must not create a new one.
   $db = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
   if (-not (Test-Path -LiteralPath $db)) { return '' }
-  $sid = 'ses_' + ([guid]::NewGuid().ToString('N').Substring(0, 12))
-  $modelJson = (@{ id = $Model; providerID = 'opencode-unlimited' } | ConvertTo-Json -Compress)
   $py = @'
-import sqlite3, sys, os
-db, sid, title, ts, directory = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
-model = os.environ['OC_WARP_MODEL_JSON']
-try:
-    conn = sqlite3.connect(db, timeout=5)
-    cur = conn.cursor()
-    info = cur.execute("PRAGMA table_info(session_v2)").fetchall()
-    cols = [r[1] for r in info]
-    required = [r[1] for r in info if r[3] and r[4] is None and not r[5]]
-    cur.execute("SELECT * FROM session_v2 ORDER BY time_updated DESC LIMIT 1")
-    tcols = [d[0] for d in cur.description]
-    trow = cur.fetchone()
-    tmpl = dict(zip(tcols, trow)) if trow else {}
-    values = {'id': sid, 'title': title, 'time_created': ts, 'time_updated': ts, 'model': model}
-    if 'slug' in cols: values['slug'] = 'session-' + sid.split('_', 1)[-1][:12]
-    if 'directory' in cols: values['directory'] = directory
-    for c in required:
-        if c not in values:
-            if c in tmpl and tmpl[c] is not None: values[c] = tmpl[c]
-            else:
-                print('ERROR: no template for ' + c); sys.exit(1)
-    use = [c for c in values if c in cols]
-    q = 'INSERT INTO session_v2 (' + ','.join(use) + ') VALUES (' + ','.join('?' for _ in use) + ')'
-    cur.execute(q, [values[c] for c in use])
-    conn.commit(); conn.close()
-    print(sid)
-except Exception as e:
-    print('ERROR: ' + str(e)); sys.exit(1)
+import sqlite3
+c = sqlite3.connect("file:C:/Users/ace12/.local/share/opencode/opencode.db?mode=ro", uri=True)
+for row in c.execute("select id from session_v2 where model like '%opencode-unlimited%' order by time_created desc limit 20"):
+    print(row[0])
 '@
-  $oldModelJson = $env:OC_WARP_MODEL_JSON
-  $env:OC_WARP_MODEL_JSON = $modelJson
-  try {
-    $out = Invoke-SessionPy $py @($db, $sid, ('WARP ' + $Model + ' - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), ([DateTimeOffset]::Now.ToUnixTimeMilliseconds()), $Directory)
-  } finally {
-    if ($null -eq $oldModelJson) { Remove-Item Env:OC_WARP_MODEL_JSON -ErrorAction SilentlyContinue } else { $env:OC_WARP_MODEL_JSON = $oldModelJson }
-  }
-  if ($out -match '^ses_') { return $out }
-  return ''
+  $all = @(Invoke-SessionPy $py @() | Where-Object { $_ -match '^ses_' })
+  if ($all.Count -eq 0) { return '' }
+  $held = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" | ForEach-Object {
+    if ($_.CommandLine -match '-s\s+(ses_[A-Za-z0-9_-]+)') { $Matches[1] }
+  })
+  $free = @($all | Where-Object { $held -notcontains $_ })
+  if ($free.Count -gt 0) { return $free[0] }
+  return $all[0]
 }
 
 function Start-OpenCode {
@@ -716,9 +688,9 @@ function Start-OpenCode {
       } finally { $env:OPENCODE_PASSWORD = $old }
       if (-not $alive) { throw "OC Unlimited High service did not start on port $port" }
     }
-    $model = Get-SelectedUnlimitedModel
-    $sid = New-UnlimitedSession $model $folder
-    if (-not $sid) { throw 'could not create a WARP-model session (Python or DB unavailable)' }
+    $sid = Get-NewestWarpSession
+    if (-not $sid) { throw 'no existing WARP session found; open one in OpenCode first' }
+    Write-PanelLogLine "reusing existing WARP session $sid (no new session created)"
     Register-HighSession $sid $port
     # Read the High-service password inside the child from high-service.json.
     # Never write it into a temp .cmd (that left a plaintext credential behind).

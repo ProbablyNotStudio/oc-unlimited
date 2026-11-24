@@ -5411,13 +5411,13 @@ Describe 'WARP connection build' {
     $p | Should Match 'function Test-Admin'
     $p | Should Match '-Verb RunAs'
     $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
-    # Reuse only a WARP-model TUI; otherwise create a session pinned to the
-    # unlimited provider and attach it to the same High service.
+    # Reuse an existing WARP session/TUI; never create a new session on click.
     $fn | Should Match 'Get-CimInstance Win32_Process -Filter "Name=''opencode.exe''"'
     $fn | Should Match 'Get-SessionProvider'
-    $fn | Should Match "opencode-unlimited"
-    $fn | Should Match 'New-UnlimitedSession'
-    $fn | Should Match 'Get-SelectedUnlimitedModel'
+    $fn | Should Match 'Get-NewestWarpSession'
+    $fn | Should Match 'no new session created'
+    $p | Should Match 'function Get-NewestWarpSession'
+    $p | Should Not Match 'function New-UnlimitedSession'
     $fn | Should Match '-s\\s\+ses_'
     $fn | Should Match '\[WarpTrayWin32\]::ShowWindow'
     $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'

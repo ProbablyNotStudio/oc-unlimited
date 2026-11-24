@@ -1,3 +1,9 @@
+## v1.13.77 - 2026-11-24
+
+- **Open OpenCode no longer creates a session.** Replaced `New-UnlimitedSession` with read-only `Get-NewestWarpSession`: the button picks the newest existing `opencode-unlimited` session not currently held by a TUI and attaches to it. If no WARP session exists it reports an error instead of writing a new DB row. Existing visible WARP TUI windows are still focused rather than duplicated.
+- Verified live: session count 200 before and after the click, `new-sessions=0`. Also closed leftover visible `OC | OC-Unlimited` consoles from earlier tests.
+- Tests: 519/0 Pester, GATE PASS.
+
 ## v1.13.76 - 2026-11-24
 
 - Autostart now brings up the model router before the WARP panel. Added `tools/warp-autostart.ps1`, which calls `oc2api.ps1 router start` then launches `OpenCode Unlimited WARP.cmd` hidden. This fixes `ECONNREFUSED` on `opencode-unlimited` after login, because the CLI provider points at `:8083`.
