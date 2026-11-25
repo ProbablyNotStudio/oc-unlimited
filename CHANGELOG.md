@@ -1,3 +1,10 @@
+## v1.13.78 - 2026-11-25
+
+- **Post-move path fix.** `Start-OpenCode` now resolves the OpenCode folder at `Desktop\OpenCode` instead of `OneDrive\Desktop\OpenCode`, with a fallback to the user profile when that folder is absent.
+- Machine-local migration (no repo files): repointed the `oc-mobile.vbs` startup entry that produced `Can not find script file ...\OneDrive\Desktop\OpenCode\oc-mobile\start-hidden.vbs`, and updated scheduled tasks `OpenCode Unlimited Self-Test`, `OpenCode Unlimited ocdash`, `OC-Mobile Switch`, `MemOptimize-Trim` and `GhostStudioMcp` to the new root. Disabled the stale `MPT API` / `MPT WebUI` tasks (their project was removed). Original task XML and VBS backed up to `backups\`.
+- Refreshed stale OneDrive paths in `AGENTS.md` / `MEMORY.md`. Connection checks intentionally skipped per the current restricted network.
+- Tests: 519/0 Pester, parse 0.
+
 ## v1.13.77 - 2026-11-24
 
 - **Open OpenCode no longer creates a session.** Replaced `New-UnlimitedSession` with read-only `Get-NewestWarpSession`: the button picks the newest existing `opencode-unlimited` session not currently held by a TUI and attaches to it. If no WARP session exists it reports an error instead of writing a new DB row. Existing visible WARP TUI windows are still focused rather than duplicated.

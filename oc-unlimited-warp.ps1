@@ -643,7 +643,7 @@ for row in c.execute("select id from session_v2 where model like '%opencode-unli
 }
 
 function Start-OpenCode {
-  $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'OneDrive\Desktop\OpenCode' } else { $env:USERPROFILE }
+  $folder = if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'Desktop\OpenCode')) { Join-Path $env:USERPROFILE 'Desktop\OpenCode' } else { $env:USERPROFILE }
   $exe = Get-DirectExe
   try {
     if (-not (Test-Admin)) { throw 'panel is not elevated; relaunch OpenCode Unlimited WARP as administrator' }
