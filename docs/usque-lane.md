@@ -232,7 +232,7 @@ Exit codes follow the dispatcher: `0` success, `1` failure.
 ### Read state (recommended)
 
 ```powershell
-$root  = 'C:\Users\ace12\OneDrive\Desktop\OpenCode\oc-unlimited'
+$root  = 'C:\Users\ace12\Desktop\OpenCode\oc-unlimited'
 $state = Get-Content (Join-Path $root 'usque-pool.json') -Raw | ConvertFrom-Json
 if (-not $state.enabled) { throw 'usque lane is stopped' }
 

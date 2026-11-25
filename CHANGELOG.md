@@ -1,3 +1,9 @@
+## v1.13.79 - 2026-11-25
+
+- Repointed the remaining live `OneDrive\Desktop\OpenCode` / `OneDrive/Desktop/OpenCode` references across the workspace to `Desktop\OpenCode`. The old root is now a broken junction, so those paths were dead. Covered `muse-bypass`, `Roblox`, `REA-Game_Design_Document`, `ghost-playtester`, root notes and `docs/usque-lane.md`; build artifacts, archives, stage dirs and release history were left untouched.
+- Machine-local, not in this commit: 38 source/doc files outside the repo, plus the `GDD-Forge.exe` desktop shortcut working directory. Originals backed up to `backups\repoint-*`.
+- Verified: no old-path variants remain in live files; changed Python files compile and changed JSON configs parse; no connection tests (restricted network).
+
 ## v1.13.78 - 2026-11-25
 
 - **Post-move path fix.** `Start-OpenCode` now resolves the OpenCode folder at `Desktop\OpenCode` instead of `OneDrive\Desktop\OpenCode`, with a fallback to the user profile when that folder is absent.
