@@ -29,7 +29,7 @@
 
 # logs / pid files
 *.log
-*.log.err
+*.log.*
 *.pid
 
 # backups and broken copies

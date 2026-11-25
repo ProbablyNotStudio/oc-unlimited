@@ -1,3 +1,8 @@
+## v1.13.80 - 2026-11-25
+
+- Ignore rotated logs (`*.log.*`) so `warp-failover.log.1` no longer leaves the working tree dirty.
+- Verified no live launch point still references the old root: registry Run/RunOnce (both hives and Wow6432Node), services, startup folders and scheduled tasks are clear. The only remaining old-path tasks are `MPT API` and `MPT WebUI`, both disabled with their project removed.
+
 ## v1.13.79 - 2026-11-25
 
 - Repointed the remaining live `OneDrive\Desktop\OpenCode` / `OneDrive/Desktop/OpenCode` references across the workspace to `Desktop\OpenCode`. The old root is now a broken junction, so those paths were dead. Covered `muse-bypass`, `Roblox`, `REA-Game_Design_Document`, `ghost-playtester`, root notes and `docs/usque-lane.md`; build artifacts, archives, stage dirs and release history were left untouched.
