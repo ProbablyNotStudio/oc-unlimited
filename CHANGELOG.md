@@ -1,3 +1,10 @@
+## v1.13.81 - 2026-11-25
+
+- Added **Start Gateway** / **Stop Gateway** buttons to the WARP panel. They dispatch `start` / `stop` through the same `oc2api.ps1` runner as every other action. Autostart was left untouched: it brings up the router and panel only, so the gateway stays manual.
+- Fixed the broken TUI rendering: all 281 `session_v2` rows whose `directory` still pointed at the dead OneDrive junction were repointed to `Desktop\OpenCode`. Backup taken before the edit at `backups\opencode-db-before-dir-fix-20261125-192611.db`. Reopened a session and confirmed the TUI footer shows `~/Desktop/OpenCode`.
+- Panel layout: new button row above the status line; status, hint and output box shifted down inside the fixed 760x560 dialog.
+- Verified by clicking the real buttons 3 start/stop cycles: STOPPED → RUNNING each time, `/healthz` 200 while running. Parse 0; 519/0 Pester.
+
 ## v1.13.80 - 2026-11-25
 
 - Ignore rotated logs (`*.log.*`) so `warp-failover.log.1` no longer leaves the working tree dirty.

@@ -1066,9 +1066,16 @@ $bRotateRetry.Add_Click({
 $bPreflight = New-Btn 'Pre-flight' 560 218 100 28
 $bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
 
+# Gateway is manual on purpose: autostart must never bring it up.
+$bGwStart = New-Btn 'Start Gateway' 120 250 110 26
+$bGwStart.Add_Click({ Start-Engine @('start') 'start gateway' })
+$bGwStop = New-Btn 'Stop Gateway' 240 250 110 26
+$bGwStop.Add_Click({ Start-Engine @('stop') 'stop gateway' })
+
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
-                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight)
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight,
+                          $bGwStart, $bGwStop)
 
 $bCancel = New-Btn 'Cancel' 20 218 90 28
 $bCancel.Add_Click({
@@ -1105,9 +1112,9 @@ foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
 $lblLane = New-Lbl 'LANE ?' 610 118 130 20
 $lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
 
-$lblStatus = New-Lbl 'WARP: checking...' 20 256 720 22
+$lblStatus = New-Lbl 'WARP: checking...' 20 282 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
-$lblHint = New-Lbl 'Direct + gateway WARP models. Lane connects are app-only; the panel never changes the system route.' 20 280 720 20
+$lblHint = New-Lbl 'Direct + gateway WARP models. Gateway is manual: use Start / Stop Gateway. Lane connects are app-only.' 20 304 720 20
 $lblHint.Anchor = 'Top,Left,Right'
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor
@@ -1135,7 +1142,7 @@ function Update-BusyUi {
 
 $txtOutput = New-Object System.Windows.Forms.TextBox
 $txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
-$txtOutput.Left = 20; $txtOutput.Top = 308; $txtOutput.Width = 720; $txtOutput.Height = 214
+$txtOutput.Left = 20; $txtOutput.Top = 330; $txtOutput.Width = 720; $txtOutput.Height = 192
 $txtOutput.Anchor = 'Top,Bottom,Left,Right'
 $txtOutput.BackColor = [System.Drawing.Color]::FromArgb(16, 18, 20)
 $txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(210, 216, 224)
