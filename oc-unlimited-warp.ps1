@@ -632,7 +632,9 @@ c = sqlite3.connect("file:C:/Users/ace12/.local/share/opencode/opencode.db?mode=
 for row in c.execute("select id from session_v2 where model like '%opencode-unlimited%' order by time_created desc limit 20"):
     print(row[0])
 '@
-  $all = @(Invoke-SessionPy $py @() | Where-Object { $_ -match '^ses_' })
+  # Invoke-SessionPy returns one string with a line per session. Split first:
+  # passing the whole blob as $sid executes every id as a command in the TUI.
+  $all = @((Invoke-SessionPy $py @()) -split "`r?`n" | Where-Object { $_ -match '^ses_' })
   if ($all.Count -eq 0) { return '' }
   $held = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" | ForEach-Object {
     if ($_.CommandLine -match '-s\s+(ses_[A-Za-z0-9_-]+)') { $Matches[1] }

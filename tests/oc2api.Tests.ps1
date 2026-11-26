@@ -5422,6 +5422,18 @@ Describe 'WARP connection build' {
     $fn | Should Match '\[WarpTrayWin32\]::ShowWindow'
     $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'
     $fn | Should Match 'high-service\.json'
+    # One session id only: a multi-line blob makes PowerShell run every id as a
+    # command and leaves a console full of CommandNotFoundException popups.
+    $picker = [regex]::Match($p, 'function Get-NewestWarpSession(?s).*?\n\}').Value
+    $picker | Should Match '-split'
+    $picker | Should Match '\$free\[0\]'
+  }
+
+  It 'opens exactly one session id in the TUI command' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
+    $fn | Should Match ' -s '' \+ \$sid'
+    $fn | Should Not Match '\-s \+ \$all'
     $fn | Should Match 'Register-HighSession'
     # Password is read inside the child from high-service.json, never written
     # into a temp batch file.

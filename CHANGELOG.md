@@ -1,3 +1,9 @@
+## v1.13.82 - 2026-11-26
+
+- **Fixed the flashing PowerShell popup.** `Get-NewestWarpSession` returned all 20 matching ids as one multi-line string, so clicking `Open OpenCode (direct)` built a command with `-s <id>` followed by 19 bare session ids. PowerShell tried to execute each as a cmdlet, producing `CommandNotFoundException` in a visible console. It now splits the query output into lines and returns one id.
+- Added two Pester assertions: the picker splits lines and returns `$free[0]`, and the TUI command uses only `$sid`.
+- Verified through the real button after restarting the panel: the generated command has exactly one `ses_` id on one line; panel log shows a single session id. Parse 0; 520/0 Pester.
+
 ## v1.13.81 - 2026-11-25
 
 - Added **Start Gateway** / **Stop Gateway** buttons to the WARP panel. They dispatch `start` / `stop` through the same `oc2api.ps1` runner as every other action. Autostart was left untouched: it brings up the router and panel only, so the gateway stays manual.
