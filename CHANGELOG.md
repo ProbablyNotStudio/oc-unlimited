@@ -1,3 +1,9 @@
+## v1.13.83 - 2026-11-27
+
+- Fixed `the model uses an upstream protocol that opencode2api does not expose` in the gateway-provider TUI. The gateway was fine (`/v1/chat/completions` returned PONG); the router was using a stale `models.txt` whose sticky `tidepool-alpha-free` is no longer an exposed chat model, and it treats a 400 as a request error so it never fails over. `models-sync` added `seaglass-alpha-free` and removed `longcat-2.5-free` / `tidepool-alpha-free`.
+- Router must be explicitly stopped and started after a model-list change (`router restart` is only status in this engine); it came back with 10 models and serves requests again.
+- Verified: gateway model test PONG, router `/v1/chat/completions` 200 with failover, 520/0 Pester.
+
 ## v1.13.82 - 2026-11-26
 
 - **Fixed the flashing PowerShell popup.** `Get-NewestWarpSession` returned all 20 matching ids as one multi-line string, so clicking `Open OpenCode (direct)` built a command with `-s <id>` followed by 19 bare session ids. PowerShell tried to execute each as a cmdlet, producing `CommandNotFoundException` in a visible console. It now splits the query output into lines and returns one id.
