@@ -1,3 +1,9 @@
+## v1.13.84 - 2026-11-27
+
+- Fixed a permanent `LANE DEGRADED`: `Update-Health` recorded the gateway's last-OK timestamp only on the first recovery and never refreshed it, so a gateway healthy for five minutes flipped to amber and stayed there. It now refreshes on every healthy probe.
+- Verified by restarting the panel three times with a healthy gateway — each showed `LANE OK`. Added a Pester assertion on the refresh. 520/0 Pester, GATE PASS.
+- Path audit: no live config, launcher, scheduled task or state file points at the old `OneDrive\Desktop\OpenCode` root; the remaining matches are historical lines in old logs and stage archives. The broken junction itself is untouched.
+
 ## v1.13.83 - 2026-11-27
 
 - Fixed `the model uses an upstream protocol that opencode2api does not expose` in the gateway-provider TUI. The gateway was fine (`/v1/chat/completions` returned PONG); the router was using a stale `models.txt` whose sticky `tidepool-alpha-free` is no longer an exposed chat model, and it treats a 400 as a request error so it never fails over. `models-sync` added `seaglass-alpha-free` and removed `longcat-2.5-free` / `tidepool-alpha-free`.

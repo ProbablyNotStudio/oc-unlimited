@@ -418,7 +418,9 @@ function Update-Health {
   $sessionOk = Test-Path -LiteralPath (Join-Path $root 'wgcf-accounts\test-session.json')
   Set-HealthDot 'session' $(if ($sessionOk) { 'ok' } else { 'warn' })
 
-  if ($gwOk -and -not $script:LaneLastOk) { $script:LaneLastOk = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  # Refresh on every healthy probe: recording only the first recovery leaves
+  # the lane amber forever after five minutes of continuous healthy service.
+  if ($gwOk) { $script:LaneLastOk = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   $age = if ($script:LaneLastOk) { [DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$script:LaneLastOk } else { -1 }
   $lane = if ($gwOk -and $age -ge 0 -and $age -lt 300) { 'OK' }
           elseif ($gwOk) { 'DEGRADED' }

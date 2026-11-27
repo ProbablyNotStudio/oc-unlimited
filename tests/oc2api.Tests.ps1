@@ -5397,6 +5397,11 @@ Describe 'WARP connection build' {
     $p | Should Match "lane-connect', 'warp', '-AppOnly'"
     $p | Should Match "lane-connect', 'wgcf'"
     $p | Should Not Match '-SystemImpact'
+    # A healthy gateway must refresh the lane timestamp on every probe, or the
+    # lane turns DEGRADED after five minutes of uninterrupted healthy service.
+    $fn = [regex]::Match($p, 'function Update-Health(?s).*?\n\}').Value
+    $fn | Should Match 'if \(\$gwOk\) \{ \$script:LaneLastOk = '
+    $fn | Should Not Match 'if \(\$gwOk -and -not \$script:LaneLastOk\)'
   }
 
   It 'loads the model list from the direct CLI' {
