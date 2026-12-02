@@ -1,3 +1,11 @@
+## v1.13.87 - 2026-12-03
+
+- wgcf is reactive-only: no spare is hunted ahead of need. `$script:ReactiveRotationOnly = $true` makes `Test-WgcfInventoryRefillDue` return `$false` for every scheduled caller (panel autoscale, `wgcf-register` converge, status sweep). A rotation that actually runs out of accounts (`Auto-ScaleWarpPool -Force`) and an explicit `wgcf-inventory`/`wgcf-register -Force` still grow the pool.
+- Panel scheduler mirrors it with `$script:WgcfReactiveOnly = $true`: the learned-budget 80% trigger, the tunnel-age trigger and the 70% pre-warm are off; only a recent free-usage 429 rotates.
+- `status` prints `reactive: no spare` next to the clean inventory so the policy is visible.
+- Tests: new `reactive-only inventory policy` block (schedule returns false, `-Force` returns true, panel gates wired). Existing scheduled-rule cases opt out of the gate explicitly.
+- Verified: safe-patch GATE PASS, Pester 523/0, `oc2api.ps1 autoscale` -> `clean inventory 0/1 ... - not refilling`.
+
 ## v1.13.86 - 2026-12-03
 
 - Router cooldowns no longer trust the upstream `Retry-After` window. With the gateway's own WARP pool rotating exits inside a request, a 429 that reaches `tools\model-router.mjs` means the gateway already finished its retries; the old 1h cap hid models that were healthy again on a fresh `/64`. Defaults: `COOLDOWN_SEC` 300 -> 90, `COOLDOWN_MAX_SEC` 3600 -> 180, `RETRY_AFTER_MAX_SEC` 3600 -> 180 (all still overridable by env).

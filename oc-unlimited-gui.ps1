@@ -312,6 +312,10 @@ $script:AutoScaleOn = $true
 # Auto-Rotate: the single toggle over automatic wgcf scheduler rotation.
 # Auto-Scale/refill stays independent.
 $script:WgcfSchedOn = $false
+# Reactive-only rotation: rotate when the lane actually hits a free-usage wall,
+# not on a learned budget percentage or tunnel age. No spare is kept ahead of
+# need; a rotation that runs out of accounts still registers on demand.
+$script:WgcfReactiveOnly = $true
 $script:WgcfSchedLastEval = [int64]0
 $script:WgcfSchedLastRotate = [int64]0
 $script:WgcfHttpClient = $null
@@ -4046,12 +4050,12 @@ function Maybe-WgcfSched {
   # (on the idle gate below), not just a pre-warm hint.
   $fc = $null
   try { $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity) -Now $now } catch {}
-  $quotaWarm = $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
+  $quotaWarm = (-not $script:WgcfReactiveOnly) -and $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
   if ($reactive) {
     $due = $true; $why = 'recent 429 on direct lane'
   } elseif ($quotaWarm) {
     $due = $true; $why = ('learned message budget {0}% ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
-  } elseif ($epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
+  } elseif ((-not $script:WgcfReactiveOnly) -and $epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
     $due = $true; $why = ('{0} min old' -f [int](($now - $epoch) / 60))
   }
   # 1:1 pre-warm: while the live block is still serving, at ~70% of its budget
@@ -4060,7 +4064,7 @@ function Maybe-WgcfSched {
   # passes, so "find another 1 clean block" never spends the registration API
   # unless it has to. The learned-budget rotation above uses the same spare;
   # at 80% it goes straight to the idle-gated swap instead of waiting.
-  if (-not $due -and -not $reactive -and $epoch -gt 0) {
+  if (-not $script:WgcfReactiveOnly -and -not $due -and -not $reactive -and $epoch -gt 0) {
     $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
     if (($now - $epoch) -ge $age70 -and
         (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {

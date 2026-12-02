@@ -9,6 +9,10 @@ $script:repoRoot = $root
 $script:oldLibrary = $env:OC2API_LIBRARY
 $env:OC2API_LIBRARY = '1'
 . (Join-Path $root 'oc2api.ps1')
+# The shipped inventory policy is reactive-only: a scheduled sweep never
+# refills. The scheduled-rule cases below describe the machinery itself,
+# so they opt out; the reactive block asserts the shipped default.
+$script:ReactiveRotationOnly = $false
 
 Describe 'Normalize-Model' {
   It 'strips the provider prefix' {
@@ -556,6 +560,28 @@ Describe 'wgcf inventory policy' {
       $script:accountBurnLog = $old[2]
       $script:wgcfRecycleLog = $old[3]
     }
+  }
+}
+
+Describe 'reactive-only inventory policy' {
+  It 'never refills on a schedule, only on a forced sweep' {
+    $old = $script:ReactiveRotationOnly
+    try {
+      $script:ReactiveRotationOnly = $true
+      (Test-WgcfInventoryRefillDue -Clean 0 -Target 20 -LowWater 5) | Should Be $false
+      (Test-WgcfInventoryRefillDue -Clean 19 -Target 20 -LowWater 5 -Debt 2) | Should Be $false
+      (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Force) | Should Be $true
+    } finally { $script:ReactiveRotationOnly = $old }
+  }
+  It 'ships with the policy enabled' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match '\$script:ReactiveRotationOnly = \$true'
+  }
+  It 'gates the panel proactive triggers on the same flag' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match '\$script:WgcfReactiveOnly = \$true'
+    $gui | Should Match '\$quotaWarm = \(-not \$script:WgcfReactiveOnly\)'
+    $gui | Should Match 'if \(-not \$script:WgcfReactiveOnly -and -not \$due'
   }
 }
 
@@ -2839,7 +2865,7 @@ Describe 'panel learned quota' {
   It 'is wired into wall detection, pre-warm and the status readout' {
     $gui = Get-Content -LiteralPath $guiPath -Raw
     $gui | Should Match 'Record-QuotaWall -Identity \$ident -ErrorTsMs \$blockSig\.ErrorTsMs'
-    $gui | Should Match '\$quotaWarm = \$fc -and \$fc\.learned'
+    $gui | Should Match '\$quotaWarm = \(-not \$script:WgcfReactiveOnly\) -and \$fc -and \$fc\.learned'
     $gui | Should Match 'elseif \(\$quotaWarm\) \{'
     $gui | Should Match 'learned message budget \{0\}% \(\{1\}/\{2\}\)'
     $gui | Should Match 'WgcfIdleStreak -lt 2'

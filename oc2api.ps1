@@ -1476,7 +1476,8 @@ function Wgcf-List {
   $invColor = 'DarkGreen'
   if ($cleanInv.Count -le [int]$script:InventoryLowWater) { $invColor = 'Yellow' }
   elseif ($cleanInv.Count -lt [int]$script:InventoryTarget) { $invColor = 'DarkYellow' }
-  Write-Host ("clean inventory (fresh {0}m): {1}/{2} (low {3}){4}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $script:InventoryTarget, $script:InventoryLowWater, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' })) -ForegroundColor $invColor
+  $invPolicy = if ($script:ReactiveRotationOnly) { '  reactive: no spare' } else { '' }
+  Write-Host ("clean inventory (fresh {0}m): {1}/{2} (low {3}){4}{5}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $script:InventoryTarget, $script:InventoryLowWater, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' }), $invPolicy) -ForegroundColor $invColor
   $refillDebt = Read-WgcfRefillDebt
   if ($refillDebt -gt 0) {
     Write-Host ("refill debt: {0} replacement(s) owed (pool ceiling {1})" -f $refillDebt, $script:InventoryMax) -ForegroundColor Yellow
@@ -1587,6 +1588,11 @@ $script:GrowBatch = 5              # accounts registered per refill round (creat
 $script:InventoryTarget   = 1      # one verified-clean spare kept stored (1:1 policy: the active block plus one)
 $script:InventoryMax      = 50     # operator ceiling for InventoryTarget (1..50)
 $script:InventoryLowWater = 0      # at or below this many clean, start registering replacements (0 = only when no spare waits)
+# Reactive-only policy: keep no spare ahead of need. Rotation still grows the
+# pool on demand (a rotation that runs out re-registers), but the background
+# inventory sweep, autoscale and 70% pre-warm are off, so the only trigger is a
+# free-usage error on the live lane.
+$script:ReactiveRotationOnly = $true
 $script:InventoryBatch    = 12     # accounts classified per probe round
 $script:InventoryRounds   = 6      # registration rounds per sweep: enough to lift a low-water pool to target in one pass (probes get 2x that budget)
 $script:PoolTarget = 1             # legacy alias (registration messages, dashboard)
@@ -5511,6 +5517,9 @@ function Test-WgcfReadOnlyScan {
 function Test-WgcfInventoryRefillDue {
   param([int]$Clean = 0, [int]$Target = 0, [int]$LowWater = 0, [int64]$Debt = 0, [switch]$Force)
   if ($Force) { return $true }
+  # Reactive-only: refill belongs to a rotation that has actually run out, not to
+  # a schedule. An explicit -Force (manual wgcf-inventory / operator action) wins.
+  if ($script:ReactiveRotationOnly) { return $false }
   # The target check outranks the debt: under the 1:1 policy the pool is never
   # grown past its stored target, so owed replacements from the old wide-target
   # era (or a deletion burst) accelerate a due refill but never inflate one -
