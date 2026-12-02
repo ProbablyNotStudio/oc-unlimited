@@ -1,3 +1,10 @@
+## v1.13.89 - 2026-12-03
+
+- `lane-connect wgcf` (and the WARP app lane) now really take egress. The gateway's own WARP pool outranks `config.json` proxies: with `warp.enabled=true` every request still left on a pool exit, so the loopback wireproxy sat idle while the command reported "model probe 200". The lane start now pauses the pool before the probe (`Suspend-GatewayWarpPoolForLane`), remembers the original setting in `wgcf-accounts\lane-warp.json`, and `lane-app-stop` restores it (`Resume-GatewayWarpPoolAfterLane`).
+- The pool is built at process start: disabling it applies on hot reload, enabling it does not. `Sync-GatewayWarpPoolRuntime` compares `/healthz` with config and restarts the gateway only in the direction that needs it, and the lane fails closed if the pool is still live.
+- Verified end to end: `lane-connect wgcf` -> `account_05` on `127.0.0.1:55074`, `warp.enabled=false`, `/healthz` has no WARP block, trace `ip=2a09:bac5:4fae:2646::3d0:3b warp=on`, `hy4-flash-free` PONG through `8083`.
+- Tests: `app lane pauses the gateway WARP pool` + `app lane reconciles the pool with a restart`. safe-patch GATE PASS.
+
 ## v1.13.88 - 2026-12-03
 
 - `lane-connect wgcf` / `warp-reset` / `wgcf-fresh` no longer fail with "no working account found" when the only clean block is the one that just answered 429. `Invoke-AppOnlyWgcfRotation` treats a lane record whose wireproxy process is gone as "no current block" instead of excluding that account, and when the stash still has no candidate it registers one block beyond the clean set (`Repair-WgcfInventory -Target clean+1 -Force`) - the stored target counts the walled block, so `clean 1/1` previously meant "nothing to do" and the hunt ended empty.

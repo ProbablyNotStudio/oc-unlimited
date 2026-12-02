@@ -9154,6 +9154,7 @@ function Stop-WgcfAppLane {
     }
     if (-not (Apply-GatewayProxies -ProxyLines @($snap.proxies) -ProxyFile ([string]$snap.proxyfile))) { $ok = $false }
   }
+  [void](Resume-GatewayWarpPoolAfterLane)
   Remove-Item -LiteralPath (Get-AppLaneStatePath) -Force -ErrorAction SilentlyContinue
   if ($st.conf) { Remove-Item -LiteralPath $st.conf -Force -ErrorAction SilentlyContinue }
   if ($ok) { Write-Ok 'app lane: wgcf proxy stopped and gateway proxies restored' }
@@ -9208,10 +9209,14 @@ function Start-WgcfAppLane {
   $proxy = 'http://127.0.0.1:' + $port
   $snap = Apply-GatewayProxies -ProxyLines @($proxy)
   if (-not $snap) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return $null }
+  # Same rule as the WARP lane: the pool would swallow the probe and every real
+  # request, leaving the wireproxy idle. Pause it for the lifetime of the lane.
+  $warpMark = Suspend-GatewayWarpPoolForLane
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
     $restore = if ($baseSnap) { $baseSnap } else { $snap }
     [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
+    if ($warpMark -eq 'new') { [void](Resume-GatewayWarpPoolAfterLane) }
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     Write-Err ("app lane: account {0} carries traffic but the free lane answered {1}" -f $Account, $probe)
     return $null
@@ -9226,6 +9231,83 @@ function Start-WgcfAppLane {
   [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
   Write-Ok ("app lane: wgcf {0} on loopback {1}, gateway only, model probe 200" -f $Account, $proxy)
   return $state
+}
+
+# The gateway's own WARP pool outranks a configured proxy list: with
+# warp.enabled=true every request still leaves on a pool exit, so a loopback
+# wgcf/WARP lane is cosmetic. A lane that is about to be proved must pause the
+# pool first, and lane-app-stop puts it back. The marker records the operator's
+# original setting so a restart of the panel does not lose it.
+function Get-AppLaneWarpMarkerPath { return (Join-Path $wgcfDir 'lane-warp.json') }
+
+# The WARP pool is built at process start. Disabling it in config takes effect
+# at runtime (healthz stops reporting a warp block), but enabling it again does
+# not: the process has to come back for the pool to exist. So both directions
+# verify the live state and restart only when it disagrees with config.
+function Get-LiveWarpPoolPresent {
+  $h = Get-Health
+  if (-not $h) { return $false }
+  try { return [bool](($h | ConvertFrom-Json).warp) } catch { return $false }
+}
+
+function Sync-GatewayWarpPoolRuntime {
+  param([bool]$Present)
+  if ((Get-LiveWarpPoolPresent) -eq $Present) { return $true }
+  Write-Info ("app lane: gateway restart needed to {0} the WARP pool" -f $(if ($Present) { 'restore' } else { 'pause' }))
+  return (Restart-GatewayForProxies -Wanted 1)
+}
+
+function Suspend-GatewayWarpPoolForLane {
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not ($cfg.PSObject.Properties.Name -contains 'warp') -or -not $cfg.warp) { return 'n/a' }
+    if ($cfg.warp.enabled -ne $true) { return 'n/a' }
+    $marker = Get-AppLaneWarpMarkerPath
+    $result = 'existing'
+    if (-not (Test-Path -LiteralPath $marker)) {
+      try {
+        if (-not (Test-Path -LiteralPath $wgcfDir)) { New-Item -ItemType Directory -Path $wgcfDir -Force | Out-Null }
+        [IO.File]::WriteAllText($marker, '{"enabled":true}', (New-Object System.Text.UTF8Encoding($false)))
+        $result = 'new'
+      } catch { $result = 'n/a' }
+    }
+    $cfg.warp.enabled = $false
+    Write-GatewayConfig -ConfigPath $config -ConfigObject $cfg
+    [void](Invoke-GatewayConfigReload -ConfigPath $config)
+    if (-not (Sync-GatewayWarpPoolRuntime -Present $false)) {
+      Write-Warn 'app lane: the WARP pool is still live - the loopback lane cannot own egress'
+      return 'n/a'
+    }
+    Write-Info 'app lane: gateway WARP pool paused so the loopback lane owns egress'
+    return $result
+  } catch {
+    Write-Warn ("app lane: could not pause the gateway WARP pool: " + $_.Exception.Message)
+    return 'n/a'
+  }
+}
+
+function Resume-GatewayWarpPoolAfterLane {
+  $marker = Get-AppLaneWarpMarkerPath
+  if (-not (Test-Path -LiteralPath $marker)) { return $true }
+  try {
+    $want = $false
+    try { $want = [bool](Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json).enabled } catch {}
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($cfg.PSObject.Properties.Name -contains 'warp' -and $cfg.warp) {
+      $cfg.warp.enabled = $want
+      Write-GatewayConfig -ConfigPath $config -ConfigObject $cfg
+      [void](Invoke-GatewayConfigReload -ConfigPath $config)
+    }
+    Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    if ($want) {
+      [void](Sync-GatewayWarpPoolRuntime -Present $true)
+      Write-Info 'app lane: gateway WARP pool restored'
+    }
+    return $true
+  } catch {
+    Write-Warn ("app lane: could not restore the gateway WARP pool: " + $_.Exception.Message)
+    return $false
+  }
 }
 
 function Connect-WarpAppLane {
@@ -9261,10 +9343,14 @@ function Connect-WarpAppLane {
   if ($old -and $old.snapshot) { $baseSnap = [pscustomobject]@{ proxies = @($old.snapshot.proxies); proxyfile = [string]$old.snapshot.proxyfile } }
   $snap = Apply-GatewayProxies -ProxyLines @($proxy)
   if (-not $snap) { return $null }
+  # The pool outranks the proxy list, so the probe below would ride a pool exit
+  # and prove nothing. Pause it first, and put it back if the lane fails.
+  $warpMark = Suspend-GatewayWarpPoolForLane
   $probe = Test-ChatRaw $Model
   if ($probe -ne '200') {
     $restore = if ($baseSnap) { $baseSnap } else { $snap }
     [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
+    if ($warpMark -eq 'new') { [void](Resume-GatewayWarpPoolAfterLane) }
     Write-Err ("app lane: WARP proxy carries traffic but the free lane answered {0}" -f $probe)
     return $null
   }

@@ -5771,4 +5771,45 @@ Describe 'app rotation grows past a walled-only stash' {
   }
 }
 
+Describe 'app lane pauses the gateway WARP pool' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'pauses the pool before the lane probe and restores it on stop' {
+    $warpFn = [regex]::Match($oc, '(?s)function Connect-WarpAppLane.*?
+}').Value
+    $wgcfFn = [regex]::Match($oc, '(?s)function Start-WgcfAppLane.*?
+}').Value
+    $stopFn = [regex]::Match($oc, '(?s)function Stop-WgcfAppLane.*?
+}').Value
+    foreach ($fn in @($warpFn, $wgcfFn)) {
+      $suspend = $fn.IndexOf('Suspend-GatewayWarpPoolForLane')
+      $probe = $fn.IndexOf('Test-ChatRaw $Model')
+      $suspend | Should BeGreaterThan -1
+      $probe | Should BeGreaterThan -1
+      ($suspend -lt $probe) | Should Be $true
+    }
+    $stopFn | Should Match 'Resume-GatewayWarpPoolAfterLane'
+  }
+  It 'only restores the pool on failure when this lane created the marker' {
+    $oc | Should Match "if \(\`$warpMark -eq 'new'\) \{ \[void\]\(Resume-GatewayWarpPoolAfterLane\) \}"
+  }
+  It 'writes the marker as plain JSON so a reload can read it' {
+    $oc | Should Match 'lane-warp\.json'
+    $oc | Should Match '\{"enabled":true\}'
+  }
+}
+
+Describe 'app lane reconciles the pool with a restart' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'restarts only when the live pool disagrees with config' {
+    $oc | Should Match 'function Sync-GatewayWarpPoolRuntime'
+    $oc | Should Match '\(Get-LiveWarpPoolPresent\) -eq \$Present'
+    $oc | Should Match 'Restart-GatewayForProxies -Wanted 1'
+  }
+  It 'fails the lane when the pool cannot be paused' {
+    $sus = [regex]::Match($oc, '(?s)function Suspend-GatewayWarpPoolForLane.*?
+\}').Value
+    $sus | Should Match 'the WARP pool is still live'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary
