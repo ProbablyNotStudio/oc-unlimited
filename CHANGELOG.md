@@ -1,3 +1,9 @@
+## v1.13.88 - 2026-12-03
+
+- `lane-connect wgcf` / `warp-reset` / `wgcf-fresh` no longer fail with "no working account found" when the only clean block is the one that just answered 429. `Invoke-AppOnlyWgcfRotation` treats a lane record whose wireproxy process is gone as "no current block" instead of excluding that account, and when the stash still has no candidate it registers one block beyond the clean set (`Repair-WgcfInventory -Target clean+1 -Force`) - the stored target counts the walled block, so `clean 1/1` previously meant "nothing to do" and the hunt ended empty.
+- Verified end to end: `lane-connect wgcf` -> `account_01 ... model probe 200`, gateway proxies `http://127.0.0.1:64003`, trace `ip=2a09:bac5:4faa:25cd::3c4:4e warp=on`, `hy4-flash-free` PONG through `8083`.
+- Tests: new `app rotation grows past a walled-only stash` block (dead-pid guard, growth-past-target wiring). safe-patch GATE PASS, Pester 525/0.
+
 ## v1.13.87 - 2026-12-03
 
 - wgcf is reactive-only: no spare is hunted ahead of need. `$script:ReactiveRotationOnly = $true` makes `Test-WgcfInventoryRefillDue` return `$false` for every scheduled caller (panel autoscale, `wgcf-register` converge, status sweep). A rotation that actually runs out of accounts (`Auto-ScaleWarpPool -Force`) and an explicit `wgcf-inventory`/`wgcf-register -Force` still grow the pool.

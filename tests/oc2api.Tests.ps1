@@ -5754,4 +5754,21 @@ Describe 'session resume isolation' {
   }
 }
 
+Describe 'app rotation grows past a walled-only stash' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'ignores a lane record whose wireproxy is gone' {
+    $fn = [regex]::Match($oc, '(?s)function Invoke-AppOnlyWgcfRotation.*?
+}').Value
+    $fn | Should Match 'Get-Process -Id \(\[int\]\$curState\.pid\)'
+    $fn | Should Match "\`$current = ''"
+  }
+  It 'registers one block beyond the clean set when every clean block is walled' {
+    $fn = [regex]::Match($oc, '(?s)function Invoke-AppOnlyWgcfRotation.*?
+}').Value
+    $fn | Should Match '\$growTarget = \[Math\]::Min\(\[int\]\$script:InventoryMax'
+    $fn | Should Match 'Repair-WgcfInventory -Model \$Model -Target \$growTarget -Force'
+    $fn | Should Match 'clean inventory \{0\} is all walled'
+  }
+}
+
 $env:OC2API_LIBRARY = $script:oldLibrary

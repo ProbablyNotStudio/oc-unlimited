@@ -9289,7 +9289,11 @@ function Connect-WarpAppLane {
 function Invoke-AppOnlyWgcfRotation {
   param([string]$Model = 'deepseek-v4.1-flash-free')
   $Model = Normalize-Model $Model
-  $current = [string](Read-AppLaneState).account
+  $curState = Read-AppLaneState
+  $current = [string]$curState.account
+  # A lane record whose wireproxy is gone is not a live block. Excluding it from
+  # the hunt would skip the only account that can still answer.
+  if ($current -and $curState.pid -and -not (Get-Process -Id ([int]$curState.pid) -ErrorAction SilentlyContinue)) { $current = '' }
   # A stored "clean 200" can be up to 15 minutes old. Probe the shortlist
   # through wireproxy FIRST - a dead block never reaches the slow 5-port
   # activation path, and no system tunnel is installed for any candidate.
@@ -9324,12 +9328,24 @@ function Invoke-AppOnlyWgcfRotation {
       }
     }
     if ($pass -eq 0) {
-      # Nothing in the stash works: register toward the 1:1 target (direct
-      # HTTPS, no tunnel) and re-probe the fresh identities once.
+      # Nothing in the stash works: register toward the target (direct HTTPS, no
+      # tunnel) and re-probe the fresh identities once.
       Write-Info 'app rotation: no live block in the stash - growing the pool'
       Auto-ScaleWarpPool -Model $Model -Force
       $pool = @(Get-WgcfCleanInventory | Where-Object { [string]$_.Name -ne $current } |
         Select-Object -First 5 | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Dir = (Join-Path $wgcfDir ([string]$_.Name)) } })
+      if ($pool.Count -eq 0) {
+        # The stored target counts every clean probe, including the block that
+        # just answered 429 on the live lane - so "clean 1/1" can leave nothing
+        # to move to. This is the reactive path (a real wall), the one place
+        # growth is wanted: ask for one block beyond the current clean set.
+        $cleanNow = [int]@(Get-WgcfCleanInventory).Count
+        $growTarget = [Math]::Min([int]$script:InventoryMax, [Math]::Max([int]$script:InventoryTarget, $cleanNow + 1))
+        Write-Info ("app rotation: clean inventory {0} is all walled - registering toward {1}" -f $cleanNow, $growTarget)
+        [void](Repair-WgcfInventory -Model $Model -Target $growTarget -Force)
+        $pool = @(Get-WgcfCleanInventory | Where-Object { [string]$_.Name -ne $current } |
+          Select-Object -First 5 | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Dir = (Join-Path $wgcfDir ([string]$_.Name)) } })
+      }
     }
   }
   Write-Err 'app rotation: no working account found (no system tunnel was installed)'
