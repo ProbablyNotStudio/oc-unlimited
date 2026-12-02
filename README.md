@@ -121,7 +121,7 @@ oc-unlimited\
   plugins\oc-quota\                    OpenCode footer / quota / diag plugin
   oc2api.log / oc2api.log.err          gateway logs
   oc2api.pid                           running gateway PID
-  opencode2api_v1.4.7_windows_amd64\
+  opencode2api_v1.5.2_windows_amd64\
     opencode2api.exe                   the gateway (v1.4.7, sha256-verified)
 ```
 

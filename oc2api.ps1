@@ -42,7 +42,7 @@ if (Test-Path $config) {
 }
 $modelsFile = Join-Path $root 'models.txt'
 
-$exe = Join-Path $root 'opencode2api_v1.4.7_windows_amd64\opencode2api.exe'
+$exe = Join-Path $root 'opencode2api_v1.5.2_windows_amd64\opencode2api.exe'
 if (-not (Test-Path $exe)) {
   $found = Get-ChildItem $root -Recurse -Filter 'opencode2api.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($found) { $exe = $found.FullName }

@@ -1,3 +1,9 @@
+## v1.13.90 - 2026-12-03
+
+- Upgraded the gateway to upstream **v1.5.2** (opencode2api_v1.5.2_windows_amd64). The free lane now validates the exact tool vocabulary and refuses every tool-bearing request from v1.4.7 with FreeUsageLimitError - the model answered a plain "PONG" probe but the CLI/desktop failed on every real turn. v1.5.2 rewrites client tool descriptions (NBSP) and carries the current official tool set, so 	ools requests answer 200 again.
+- config.json proxies is empty ([]). With warp.enabled=true the WARP pool owns inference egress, but v1.5.2 sends model discovery and the capability/metadata catalog through proxies; the leftover socks5h://127.0.0.1:40000 pointed at a disconnected WARP client, so /v1/models exposed 0 models and /healthz stayed degraded.
+- Raised warp.pool_size to 32 and performance.max_anonymous_exits to 8: the free quota is scoped per exit /64 for 30 minutes, so one exit per request failed as soon as that block was walled. Verified deepseek-v4.1-flash-free 10/10 direct through the gateway and 3/3 through the real CLI.
+- Updated oc2api.ps1, oc2api-lite.ps1, and setup.ps1 to the new binary path; v1.4.7 stays on disk for rollback.
 ## v1.13.89 - 2026-12-03
 
 - `lane-connect wgcf` (and the WARP app lane) now really take egress. The gateway's own WARP pool outranks `config.json` proxies: with `warp.enabled=true` every request still left on a pool exit, so the loopback wireproxy sat idle while the command reported "model probe 200". The lane start now pauses the pool before the probe (`Suspend-GatewayWarpPoolForLane`), remembers the original setting in `wgcf-accounts\lane-warp.json`, and `lane-app-stop` restores it (`Resume-GatewayWarpPoolAfterLane`).
