@@ -1,3 +1,9 @@
+## v1.13.86 - 2026-12-03
+
+- Router cooldowns no longer trust the upstream `Retry-After` window. With the gateway's own WARP pool rotating exits inside a request, a 429 that reaches `tools\model-router.mjs` means the gateway already finished its retries; the old 1h cap hid models that were healthy again on a fresh `/64`. Defaults: `COOLDOWN_SEC` 300 -> 90, `COOLDOWN_MAX_SEC` 3600 -> 180, `RETRY_AFTER_MAX_SEC` 3600 -> 180 (all still overridable by env).
+- `loadState()` clamps every restored `until` to `now + COOLDOWN_MAX_SEC`, so a stale hour-long stamp written by an older build cannot gate a model that the gateway has since restored.
+- Verified: `node --check`, `tools\router-selftest.mjs` 55/0, safe-patch GATE PASS. Live through `127.0.0.1:8083`: `hy4-flash-free`, `seaglass-alpha-free`, `deepseek-v4.1-flash-free` each answered PONG and each was served by itself (`x-router-model`, `tries=1`).
+
 ## v1.13.85 - 2026-12-02
 
 - `models-sync` reconciled `models.txt` with the live gateway: 9 exposed models, removed `beam-free`, `seaglass-alpha-free` retained. Deepseek stays first, remaining entries sorted.

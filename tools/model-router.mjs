@@ -31,10 +31,13 @@ const LISTEN = process.env.OC_ROUTER_LISTEN || '127.0.0.1:8083'
 const UPSTREAM = (process.env.OC_ROUTER_UPSTREAM || 'http://127.0.0.1:8080').replace(/\/+$/, '')
 const SERVER_KEY = process.env.OC_ROUTER_KEY || readServerKey()
 
-// 300s mirrors the gateway's own free_tier_block_seconds; a repeat offender
-// backs off further, up to an hour.
-const COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_SEC, 300, 30, 86400)
-const COOLDOWN_MAX_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_MAX_SEC, 3600, COOLDOWN_SEC, 86400)
+// The gateway rotates WARP exits inside a single request and retires a burned
+// exit itself, so a 429 that reaches this router already means the gateway has
+// finished its own retries. The cooldown only has to cover the gap until the
+// next exit is live, not the upstream's advertised window: trusting Retry-After
+// (~10.8h, capped at 1h) hid models that were healthy again on a fresh /64.
+const COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_SEC, 90, 30, 86400)
+const COOLDOWN_MAX_SEC = clampInt(process.env.OC_ROUTER_COOLDOWN_MAX_SEC, 180, COOLDOWN_SEC, 86400)
 const SHORT_COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_SHORT_COOLDOWN_SEC, 45, 5, 900)
 // A 429 from the upstream free tier carries the real window: we measured
 // Retry-After: 39026 on one exit and 39025 on two others, i.e. ~10.8 hours,
@@ -42,11 +45,10 @@ const SHORT_COOLDOWN_SEC = clampInt(process.env.OC_ROUTER_SHORT_COOLDOWN_SEC, 45
 // `public` credential. Trusting that number turns a 300s guess into one wasted
 // leg per model per window instead of one every five minutes.
 //
-// It is capped at an hour by default, not at the full 10.8h: the upstream
-// counter is a snapshot and the per-model budget may refill earlier, so one
-// cheap 429 per blocked model per hour buys back the good models sooner. Set
+// It is capped at three minutes by default, not at the full 10.8h, because a
+// fresh WARP exit normally resets the bucket the header describes. Set
 // OC_ROUTER_RETRY_AFTER_MAX_SEC up to 86400 to trust the header outright.
-const RETRY_AFTER_MAX_SEC = clampInt(process.env.OC_ROUTER_RETRY_AFTER_MAX_SEC, 3600, 60, 86400)
+const RETRY_AFTER_MAX_SEC = clampInt(process.env.OC_ROUTER_RETRY_AFTER_MAX_SEC, 180, 60, 86400)
 const ATTEMPT_TIMEOUT_MS = clampInt(process.env.OC_ROUTER_ATTEMPT_TIMEOUT_SEC, 120, 5, 900) * 1000
 const MAX_BODY = clampInt(process.env.OC_ROUTER_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024, 256 * 1024 * 1024)
 
@@ -161,6 +163,10 @@ function entry(id) {
 function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
+    // Cooldowns written by an older build (or the upstream Retry-After) can be
+    // an hour long. Clamp them on load so one stale stamp cannot hide a model
+    // that the gateway has already restored on another exit.
+    const cap = Date.now() + COOLDOWN_MAX_SEC * 1000
     sticky = typeof raw.sticky === 'string' ? raw.sticky : ''
     for (const [id, e] of Object.entries(raw.models || {})) {
       // Drop entries for models that left the chain. Their stale cooldowns
@@ -168,7 +174,7 @@ function loadState() {
       if (!ORDER.includes(id)) { delete raw.models[id]; dirty = true; continue }
       health.set(id, {
         fails: Number(e.fails) || 0,
-        until: Number(e.until) || 0,
+        until: Math.min(Number(e.until) || 0, cap),
         lastOk: Number(e.lastOk) || 0,
         lastFail: Number(e.lastFail) || 0,
         lastKind: typeof e.lastKind === 'string' ? e.lastKind : ''
