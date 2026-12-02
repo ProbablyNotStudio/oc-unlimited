@@ -402,8 +402,9 @@ async function main() {
     check('no unhandled crash in router output', !/uncaught|unhandled rejection/.test(router.getOutput()),
       router.getOutput().split('\n').filter(Boolean).slice(-1)[0] || 'clean')
 
-    // 9. When every model is blocked, the router fails open once and reports a
-    //    clear exhaustion error instead of hanging or looping.
+    // 9. When every model is blocked, the router walks the whole chain once
+    //    (the gateway rotates exits per attempt, so a stamped 429 is stale) and
+    //    then reports a clear exhaustion error instead of hanging or looping.
     const deadPort = await freePort()
     const deadStub = await startDeadStub(deadPort)
     const deadRouterPort = await freePort()
@@ -421,8 +422,9 @@ async function main() {
       const started = Date.now()
       res = await post(deadRouterPort, { model: 'alpha-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4 })
       const deadBody = await res.json()
-      check('all-blocked request fails open exactly once', deadStub.seen.length - legsBefore === 1,
-        `legs=${deadStub.seen.length - legsBefore}`)
+      const deadLegs = deadStub.seen.length - legsBefore
+      check('all-blocked request walks the whole chain', deadLegs === CHAIN.split(',').length,
+        `legs=${deadLegs} chain=${CHAIN.split(',').length}`)
       check('all-blocked reports router_exhausted', deadBody && deadBody.error && deadBody.error.type === 'router_exhausted',
         deadBody && deadBody.error ? deadBody.error.type : 'no error body')
       check('all-blocked returns promptly', Date.now() - started < 15000, `${Date.now() - started}ms`)

@@ -252,11 +252,14 @@ function candidates(requested) {
 
   const out = open.slice()
   if (!out.length) {
-    // Failing open: probe the model whose cooldown expires soonest, once. Walking
-    // the whole dead chain would just spend one 429 per model on every request.
+    // Every model is quarantined. The gateway rotates WARP exits inside each
+    // attempt and retires a burned one, so a stamped 429 describes an old /64,
+    // not the model. Walking the whole chain once is what turns "router
+    // exhausted 1 model(s)" into an answer; probing a single dead model on
+    // every request just fails the same way for the whole cooldown.
     shut.sort((a, b) => entry(a).until - entry(b).until)
-    if (shut.length) out.push(shut[0])
-    logLine('every model is quarantined; failing open on ' + (out[0] || 'none'))
+    for (const id of shut) out.push(id)
+    logLine('every model is quarantined; failing open across ' + out.length + ' model(s)')
   }
   return out.slice(0, MAX_TRIES)
 }
