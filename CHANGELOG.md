@@ -1,3 +1,8 @@
+## v1.13.85 - 2026-12-02
+
+- `models-sync` reconciled `models.txt` with the live gateway: 9 exposed models, removed `beam-free`, `seaglass-alpha-free` retained. Deepseek stays first, remaining entries sorted.
+- Verified 520/0 Pester, parse 0. `opencode.jsonc` still carries its own model copy and needs a separate edit; the router also needs a stop/start to reload the list.
+
 ## v1.13.84 - 2026-11-27
 
 - Fixed a permanent `LANE DEGRADED`: `Update-Health` recorded the gateway's last-OK timestamp only on the first recovery and never refreshed it, so a gateway healthy for five minutes flipped to amber and stayed there. It now refreshes on every healthy probe.
