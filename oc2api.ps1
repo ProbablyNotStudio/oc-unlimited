@@ -178,6 +178,7 @@ function Start-Gateway {
     # to fail on a bad config or a taken port, then return so "open" is instant.
     Start-Sleep -Milliseconds 1500
     if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
+      Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
       Write-Err "gateway exited immediately; see $logFile.err"
       return $false
     }
@@ -340,30 +341,28 @@ function Show-Status {
 
 function Test-Chat([string]$model) {
   if (-not $model) { $model = 'deepseek-v4.1-flash-free' }
-  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return }
+  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return $false }
   Write-Info "sending test prompt to '$model'..."
   # generous budget: reasoning models (glm, beam) spend the first tokens thinking
   # A tools array makes this a real client-shaped probe: OpenCode always sends one.
   $tools = @(@{ type = 'function'; function = @{ name = 'bash'; description = 'run a shell command'; parameters = @{ type = 'object'; properties = @{ command = @{ type = 'string' } }; required = @('command') } } })
   $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400; tools = $tools; tool_choice = 'auto' } | ConvertTo-Json -Depth 10 -Compress
   $tmp = [IO.Path]::GetTempFileName()
-  $cfgPath = $tmp + '.cfg'
   Set-Content $tmp $body -NoNewline
-  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"' + "`n" + 'header = "Content-Type: application/json"') -NoNewline
   try {
-    $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -K $cfgPath -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
+    $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
     $curlExit = $LASTEXITCODE
   } finally {
-    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
   }
   if ($curlExit -ne 0) {
     Write-Err ("test request failed (curl exit {0}); stopped after 35s. Check gateway WARP egress and upstream logs." -f $curlExit)
     if ($out) { Write-Host ($out | Out-String).Trim() }
-    return
+    return $false
   }
   try {
     $j = $out | ConvertFrom-Json
-    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return }
+    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return $false }
     $msg = $j.choices[0].message
     if ($msg.content) {
       Write-Ok ("reply: " + ("$($msg.content)".Trim()))
@@ -374,9 +373,11 @@ function Test-Chat([string]$model) {
       Write-Ok 'empty content, no tool call'
     }
     Write-Host ("  usage: prompt={0} completion={1}" -f $j.usage.prompt_tokens, $j.usage.completion_tokens) -ForegroundColor DarkGray
+    return $true
   } catch {
     Write-Err "unexpected response:"
     Write-Host $out
+    return $false
   }
 }
 
@@ -970,7 +971,9 @@ function Write-WgcfRegisterThrottle {
       strikes = $Strikes
       updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
-    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $wgcfThrottleFile -Encoding ASCII
+    $tmp = "$wgcfThrottleFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding ASCII
+    Move-Item -LiteralPath $tmp -Destination $wgcfThrottleFile -Force
   } catch {}
 }
 
@@ -9489,7 +9492,9 @@ function Set-WgcfLaneMarker {
     warp = if ($WarpConfig) { $WarpConfig } else { @{} }
   }
   $p = Get-WgcfLaneMarkerPath
-  [IO.File]::WriteAllText($p, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+  $tmp = "$p.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $p -Force
 }
 
 function Read-WarpDesired {
@@ -9509,7 +9514,9 @@ function Save-WarpDesired {
     savedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   }
   $p = Get-WarpDesiredPath
-  [IO.File]::WriteAllText($p, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  $tmp = "$p.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $p -Force
   return $obj
 }
 
@@ -10537,7 +10544,7 @@ switch ($cmd) {
     else { Write-Ok ("backups: pruned {0}, kept {1} (had {2})" -f $pruned, $keepN, $count) }
     exit 0
   }
-  'test'    { Test-Chat (Resolve-Model ($rest | Select-Object -First 1)); exit 0 }
+  'test'    { if (Test-Chat (Resolve-Model ($rest | Select-Object -First 1))) { exit 0 } else { exit 3 } }
   'warp-test-session' {
     # Test against a REAL opencode CLI session (not the throwaway probe DB).
     # The user selected this session explicitly; it may be open in the TUI.

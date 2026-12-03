@@ -136,7 +136,7 @@ output and exit codes, call the script directly:
 
 | Command | Does |
 |---|---|
-| `oc2api.cmd start` | Start the gateway (waits for `/healthz`, fails loudly if WARP cannot init) |
+| `oc2api.cmd start` | Start the gateway in the background (returns at once; `start wait` waits for `/healthz`) |
 | `oc2api.cmd status` | Show WARP pool, exposed models, and whether it is ready |
 | `oc2api.cmd restart` / `oc2api.cmd stop` | Bounce / stop the gateway |
 | `oc2api.cmd run` | Ensure it is up, then open OpenCode |
@@ -175,8 +175,8 @@ output and exit codes, call the script directly:
 | `oc2api.cmd router on` / `router off` | Node model-router sidecar on `:8083` (failover + warp-reset hook) |
 | `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 
-`start` waits for `/healthz` to report ready (WARP registration takes a few
-seconds) and fails loudly instead of silently falling back.
+`start` spawns the gateway and returns at once; WARP registration continues in
+the background. Use `start wait` to block until `/healthz` reports ready.
 
 ### When WireGuard UDP is blocked
 

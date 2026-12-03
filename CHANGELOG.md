@@ -1,3 +1,12 @@
+## v1.13.93 - 2026-12-03
+
+- `oc2api.ps1 test` now exits non-zero on failure. `Test-Chat` returns `$true`/`$false`; the `test` verb exits `3` when the gateway is down, the request fails, or upstream errors. The panel's Test Model button (it reads exit code + stderr only) now shows red instead of a false green.
+- Probes no longer write the API key to a temp `.cfg`: the full `Test-Chat`/`Test-ChatRaw` pass `Authorization` directly to `curl -H`, so a hard kill cannot leave the key in `%TEMP%`. `oc2api-lite.ps1` already did this; it now also sends the tools array and the same exit code.
+- Registration throttle, wgcf lane marker, and warp-desired state are now written temp+atomic-move, so a crash mid-write cannot leave corrupt JSON that the readers silently drop (which forgot a throttle or a lane hold).
+- `start`/`open -NoWait` removes `oc2api.pid` when the gateway dies inside the 1.5 s grace window instead of leaving a stale pid file.
+- Docs: `AGENTS.md`/`README.md` corrected (`start` is instant, `start wait` blocks); inventory constants restated to match `doc-drift`.
+- Verified: `test deepseek-v4.1-flash-free` -> PONG exit 0; `test hy4-flash-free` -> PONG exit 0; gateway-down -> exit 3; Pester 530/0; doc-drift 26/26.
+
 ## v1.13.92 - 2026-12-03
 
 - `oc2api.ps1 test` now sends a real client-shaped request: it includes a `tools` array and `tool_choice: auto`, exactly what OpenCode sends on every turn. The old tool-less probe passed while the CLI failed on v1.4.7; a PONG from `test` now means the tool path works, not just a bare chat.
