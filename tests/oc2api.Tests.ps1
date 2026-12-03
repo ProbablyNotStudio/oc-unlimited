@@ -5285,9 +5285,9 @@ Describe 'WARP connection build' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match "FormBorderStyle = 'FixedDialog'"
     $p | Should Match 'MaximizeBox = \$false'
-    $p | Should Match "New-Lbl 'LANE \?' 610 118 130 20"
-    $p | Should Match 'nodeX = 500'
-    $p | Should Match 'nodeX \+= 18'
+    $p | Should Match "New-Lbl 'LANE \?' 600 14 140 22"
+    $p | Should Match 'nodeX = 524'
+    $p | Should Match 'nodeX \+= 16'
   }
 
   It 'shows a five-node health lattice and gateway lane pill' {
@@ -5527,9 +5527,9 @@ Describe 'WARP connection build' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Get-UnlimitedModels'
     $p | Should Match 'opencode-unlimited/'
-    $p | Should Match "New-Lbl 'MODEL \(direct opencode provider\)'"
-    $p | Should Match "New-Lbl 'MODEL \(unlimited WARP gateway\)'"
-    $p | Should Match '\$cmbUnlimited = New-Object System.Windows.Forms.ComboBox'
+    $p | Should Match "New-Head 'DIRECT' 14 44 62"
+    $p | Should Match "New-Head 'GATEWAY' 14 80 62"
+    $p | Should Match '\$bPickUnlimited = New-Picker 82 72 336'
     $p | Should Match 'function Get-SelectedUnlimitedModel'
     $fn = [regex]::Match($p, 'function Test-UnlimitedModel(?s).*?\n\}').Value
     $fn | Should Match 'Start-Engine @\(''test'', \$Model\)'

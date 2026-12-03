@@ -1,3 +1,10 @@
+## v1.13.96 - 2026-12-03
+
+- **WARP panel redesign.** Every group now sits on its own bordered card (MODELS, EGRESS LANES, ROTATION, TOOLS, GATEWAY, OUTPUT), header carries the title, a status subtitle, the five-node health lattice and the lane pill, and the window grew to 760x780 so nothing is crammed.
+- **Model pickers replaced.** The stock WinForms ComboBox paints a white field and a light arrow button under a dark theme (verified against Flat/Popup/owner-draw), so both model selects are now flat field buttons with a themed dropdown menu (darker colours, current model check-marked, capped height with scroll) and a chevron.
+- Status line reads as `WARP x | wgcf y | active z | gateway up | ID ...` instead of colon soup; the output box lost its white border, gained a matching frame, and the fixed 200px empty panel that hid the first characters of every line is gone.
+- Usque lamp is now plain `ON` / `OFF` text: U+25CF rendered as a missing-glyph box in Segoe UI.
+- Verified: UIA against the real `.cmd` entrypoint - 760x780 on screen, 27 buttons, picker menu opens and adopts `opencode/beam-free` (and `Test Model` then ran `opencode/beam-free` in the log), 3 Pre-flight cycles grey 23 controls then restore, 3 log lines; Pester 530/530.
 ## v1.13.95 - 2026-12-03
 
 - WARP panel gains a **Usque Lane** toggle (row under the gateway buttons), mirroring the full panel. On = `usque-pool` (MASQUE/HTTP-2 exits over TCP/443, the only egress when the network drops WireGuard UDP 2408); Off = `usque-stop` with a confirm, restoring the proxy list and WARP. The lamp reads live state from `usque-pool.json` plus the exit PIDs, refreshes after every command and on the 30s health tick, greys out while another command runs, and refuses on a non-elevated panel (the lane stops/starts the CloudflareWARP service).

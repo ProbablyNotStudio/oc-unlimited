@@ -558,12 +558,12 @@ function Test-UnlimitedModel([string]$Model) {
 }
 
 function Get-SelectedModel {
-  $m = if ($cmbModel.SelectedItem) { [string]$cmbModel.SelectedItem } else { 'opencode/deepseek-v4.1-flash-free' }
+  $m = if ($script:PickModel -and $script:PickModel.SelectedItem) { [string]$script:PickModel.SelectedItem } else { 'opencode/deepseek-v4.1-flash-free' }
   return ($m -replace '^opencode(-unlimited)?/', '')
 }
 
 function Get-SelectedUnlimitedModel {
-  $m = if ($cmbUnlimited.SelectedItem) { [string]$cmbUnlimited.SelectedItem } else { 'opencode-unlimited/deepseek-v4.1-flash-free' }
+  $m = if ($script:PickUnlimited -and $script:PickUnlimited.SelectedItem) { [string]$script:PickUnlimited.SelectedItem } else { 'opencode-unlimited/deepseek-v4.1-flash-free' }
   return ($m -replace '^opencode(-unlimited)?/', '')
 }
 
@@ -861,7 +861,7 @@ function Poll-StatusProbe {
         }
       } catch {}
       $dirty = if ($script:Dirty) { '[DIRTY] ' } else { '' }
-      $lblStatus.Text = "$dirty" + "WARP: $($r.warp)    wgcf tunnel: $($r.wgcf)    active: $($r.active)    gateway: $($r.gateway)    ID: $idShort"
+      $lblStatus.Text = "$dirty" + "WARP $($r.warp)   |   wgcf $($r.wgcf)   |   active $($r.active)   |   gateway $($r.gateway)   |   ID $idShort"
     }
   } catch {
     Log "status probe failed: $($_.Exception.Message)"
@@ -923,12 +923,12 @@ $form.Text = 'OpenCode Unlimited - WARP Connection'
 $form.StartPosition = 'CenterScreen'
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
-$form.Size = New-Object System.Drawing.Size(760, 560)
+$form.Size = New-Object System.Drawing.Size(760, 780)
 $form.MinimumSize = $form.Size
 $form.MaximumSize = $form.Size
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
-$form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 30)
+$form.BackColor = [System.Drawing.Color]::FromArgb(19, 21, 25)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 
 # system tray: minimize and close hide the panel; the tray icon restores it.
@@ -986,97 +986,228 @@ $notifyIcon.Add_MouseClick({
 })
 $notifyIcon.Add_DoubleClick({ Show-App })
 
+# ---- theme ------------------------------------------------------------------
+$script:FontUi    = New-Object Drawing.Font('Segoe UI', 9)
+$script:FontSmall = New-Object Drawing.Font('Segoe UI', 8.25)
+$script:FontCaps  = New-Object Drawing.Font('Segoe UI Semibold', 8)
+$script:FontTitle = New-Object Drawing.Font('Segoe UI Semibold', 14)
+$script:FontLog   = New-Object Drawing.Font('Consolas', 9)
+
+$script:Pal = @{
+  Bg       = [Drawing.Color]::FromArgb(19, 21, 25)
+  Card     = [Drawing.Color]::FromArgb(29, 32, 38)
+  Field    = [Drawing.Color]::FromArgb(22, 25, 30)
+  Border   = [Drawing.Color]::FromArgb(52, 58, 68)
+  Text     = [Drawing.Color]::FromArgb(232, 235, 240)
+  Dim      = [Drawing.Color]::FromArgb(148, 156, 168)
+  Accent   = [Drawing.Color]::FromArgb(72, 170, 126)
+  AccentBg = [Drawing.Color]::FromArgb(32, 58, 47)
+  Hover    = [Drawing.Color]::FromArgb(55, 62, 73)
+  Red      = [Drawing.Color]::FromArgb(224, 110, 104)
+}
+
+# The stock ComboBox paints a white field and a light arrow button no matter
+# what BackColor says, so model selection is a flat button plus a themed menu.
+if (-not ('DarkMenuColors' -as [type])) {
+  Add-Type -TypeDefinition @"
+using System.Drawing;
+using System.Windows.Forms;
+public class DarkMenuColors : ProfessionalColorTable {
+  public override Color ToolStripDropDownBackground { get { return Color.FromArgb(29,32,38); } }
+  public override Color MenuBorder { get { return Color.FromArgb(52,58,68); } }
+  public override Color MenuItemBorder { get { return Color.FromArgb(52,58,68); } }
+  public override Color MenuItemSelected { get { return Color.FromArgb(44,50,60); } }
+  public override Color MenuItemSelectedGradientBegin { get { return Color.FromArgb(44,50,60); } }
+  public override Color MenuItemSelectedGradientEnd { get { return Color.FromArgb(44,50,60); } }
+  public override Color ImageMarginGradientBegin { get { return Color.FromArgb(29,32,38); } }
+  public override Color ImageMarginGradientMiddle { get { return Color.FromArgb(29,32,38); } }
+  public override Color ImageMarginGradientEnd { get { return Color.FromArgb(29,32,38); } }
+  public override Color MenuItemPressedGradientBegin { get { return Color.FromArgb(38,44,53); } }
+  public override Color MenuItemPressedGradientEnd { get { return Color.FromArgb(38,44,53); } }
+  public override Color CheckBackground { get { return Color.FromArgb(32,58,47); } }
+  public override Color CheckSelectedBackground { get { return Color.FromArgb(41,75,60); } }
+  public override Color SeparatorDark { get { return Color.FromArgb(52,58,68); } }
+  public override Color SeparatorLight { get { return Color.FromArgb(52,58,68); } }
+}
+"@ -ReferencedAssemblies System.Drawing, System.Windows.Forms
+}
+
+$script:CurParent = $form
+
+function New-Card([int]$X, [int]$Y, [int]$W, [int]$H) {
+  $c = New-Object System.Windows.Forms.Panel
+  $c.Left = $X; $c.Top = $Y; $c.Width = $W; $c.Height = $H
+  $c.BackColor = $script:Pal.Card
+  $c.Add_Paint({
+    param($s, $e)
+    $pen = New-Object Drawing.Pen($script:Pal.Border)
+    $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+    $pen.Dispose()
+  })
+  $form.Controls.Add($c)
+  return $c
+}
+
 function New-Lbl([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H) {
   $l = New-Object System.Windows.Forms.Label
   $l.Text = $Text; $l.Left = $X; $l.Top = $Y; $l.Width = $W; $l.Height = $H
-  $l.ForeColor = [System.Drawing.Color]::FromArgb(180, 186, 196)
-  $form.Controls.Add($l); return $l
+  $l.ForeColor = $script:Pal.Dim
+  $l.Font = $script:FontUi
+  $l.AutoEllipsis = $true
+  $script:CurParent.Controls.Add($l); return $l
 }
-function New-Btn([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H) {
+
+function New-Head([string]$Text, [int]$X, [int]$Y, [int]$W) {
+  $l = New-Lbl $Text $X $Y $W 16
+  $l.Font = $script:FontCaps
+  $l.ForeColor = [Drawing.Color]::FromArgb(118, 126, 138)
+  return $l
+}
+
+function New-Btn([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Kind = 'ghost') {
+  $p = $script:Pal
   $b = New-Object System.Windows.Forms.Button
   $b.Text = $Text; $b.Left = $X; $b.Top = $Y; $b.Width = $W; $b.Height = $H
   $b.FlatStyle = 'Flat'
-  $b.BackColor = [System.Drawing.Color]::FromArgb(42, 92, 68)
-  $b.ForeColor = [System.Drawing.Color]::White
-  $form.Controls.Add($b); return $b
+  $b.Font = $script:FontUi
+  $b.UseVisualStyleBackColor = $false
+  $b.Cursor = [Windows.Forms.Cursors]::Hand
+  $b.FlatAppearance.BorderSize = 1
+  $b.FlatAppearance.MouseDownBackColor = $p.Field
+  switch ($Kind) {
+    'primary' {
+      $b.BackColor = $p.AccentBg; $b.ForeColor = $p.Text
+      $b.FlatAppearance.BorderColor = $p.Accent
+      $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(41, 75, 60)
+    }
+    'tool' {
+      $b.BackColor = $p.Card; $b.ForeColor = $p.Dim
+      $b.FlatAppearance.BorderColor = $p.Border
+      $b.FlatAppearance.MouseOverBackColor = $p.Hover
+    }
+    'field' {
+      $b.BackColor = $p.Field; $b.ForeColor = $p.Text
+      $b.FlatAppearance.BorderColor = $p.Border
+      $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(30, 34, 41)
+    }
+    'danger' {
+      $b.BackColor = $p.Card; $b.ForeColor = $p.Red
+      $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(74, 52, 54)
+      $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(52, 36, 38)
+    }
+    default {
+      $b.BackColor = $p.Card; $b.ForeColor = $p.Text
+      $b.FlatAppearance.BorderColor = $p.Border
+      $b.FlatAppearance.MouseOverBackColor = $p.Hover
+    }
+  }
+  $script:CurParent.Controls.Add($b); return $b
 }
 
-New-Lbl 'MODEL (direct opencode provider)' 20 12 320 20 | Out-Null
-$cmbModel = New-Object System.Windows.Forms.ComboBox
-$cmbModel.Left = 20; $cmbModel.Top = 32; $cmbModel.Width = 320; $cmbModel.DropDownStyle = 'DropDownList'
-$cmbModel.Anchor = 'Top,Left'
-foreach ($m in @(Get-Models)) { [void]$cmbModel.Items.Add('opencode/' + $m) }
-$cmbModel.SelectedIndex = 0
-$form.Controls.Add($cmbModel)
+function New-Picker([int]$X, [int]$Y, [int]$W, [string[]]$Items, [hashtable]$State) {
+  $chev = [string][char]0x25BE
+  $State.Items = @($Items)
+  if (-not $State.SelectedItem) { $State.SelectedItem = [string]$Items[0] }
+  $b = New-Btn ($State.SelectedItem + '   ' + $chev) $X $Y $W 28 'field'
+  $b.TextAlign = 'MiddleLeft'
+  $b.Padding = New-Object Windows.Forms.Padding(10, 0, 0, 0)
+  $b.Tag = $State
+  $b.Add_Click({
+    param($s, $e)
+    $st = $s.Tag
+    $menu = New-Object Windows.Forms.ContextMenuStrip
+    $menu.Renderer = New-Object Windows.Forms.ToolStripProfessionalRenderer((New-Object DarkMenuColors))
+    $menu.BackColor = $script:Pal.Card
+    $menu.ForeColor = $script:Pal.Text
+    $menu.ShowImageMargin = $false
+    $menu.MaximumSize = New-Object Drawing.Size(0, 420)
+    # Event handlers run after this scope returns, so the target lives in script
+    # scope; a captured local would be gone by the time the item is clicked.
+    $script:PickState = $st
+    $script:PickButton = $s
+    foreach ($it in @($st.Items)) {
+      $mi = New-Object Windows.Forms.ToolStripMenuItem($it)
+      $mi.ForeColor = $script:Pal.Text
+      $mi.BackColor = $script:Pal.Card
+      $mi.Checked = ([string]$it -eq [string]$st.SelectedItem)
+      $mi.Add_Click({
+        param($ms, $me)
+        if (-not $script:PickState) { return }
+        $script:PickState.SelectedItem = [string]$ms.Text
+        $script:PickButton.Text = $script:PickState.SelectedItem + '   ' + [string][char]0x25BE
+      })
+      [void]$menu.Items.Add($mi)
+    }
+    $menu.Show($s, (New-Object Drawing.Point(0, $s.Height)))
+  })
+  return $b
+}
 
-$bTest = New-Btn 'Test Model' 352 30 130 26
+$form.Font = $script:FontUi
+
+# ---- header -----------------------------------------------------------------
+$script:CurParent = $form
+$title = New-Lbl 'WARP CONNECTION' 18 12 340 30
+$title.Font = $script:FontTitle
+$title.ForeColor = $script:Pal.Text
+$sub = New-Lbl 'gateway + direct lanes . app-only egress' 20 40 340 16
+$sub.Font = $script:FontSmall
+
+New-Head 'HEALTH' 470 16 52
+$script:HealthDots = @{}
+$healthTip = New-Object System.Windows.Forms.ToolTip
+$nodeX = 524
+foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
+  $dot = New-Object System.Windows.Forms.Panel
+  $dot.Left = $nodeX; $dot.Top = 18; $dot.Width = 12; $dot.Height = 12
+  $dot.BackColor = [Drawing.Color]::FromArgb(70, 75, 84)
+  $dot.Cursor = [Windows.Forms.Cursors]::Help
+  $healthTip.SetToolTip($dot, "$node : not checked")
+  $form.Controls.Add($dot)
+  $script:HealthDots[$node] = $dot
+  $nodeX += 16
+}
+$lblLane = New-Lbl 'LANE ?' 600 14 140 22
+$lblLane.TextAlign = 'MiddleRight'
+$lblLane.Font = New-Object Drawing.Font('Segoe UI Semibold', 9)
+$lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
+
+# ---- models -----------------------------------------------------------------
+$script:CurParent = New-Card 18 62 724 114
+New-Head 'MODELS' 14 10 200
+New-Head 'DIRECT' 14 44 62
+$directItems = @()
+foreach ($m in @(Get-Models)) { $directItems += ('opencode/' + $m) }
+$script:PickModel = @{ Items = $directItems; SelectedItem = $null }
+$bPickModel = New-Picker 82 36 336 $directItems $script:PickModel
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.SetToolTip($bPickModel, 'model for the direct opencode/<model> provider')
+$bTest = New-Btn 'Test Model' 426 36 110 28 'primary'
 $bTest.Add_Click({ Test-DirectModel (Get-SelectedModel) })
-
-$bOpen = New-Btn 'Open OpenCode (direct)' 492 30 190 26
-$bOpen.Anchor = 'Top,Right'
+$bOpen = New-Btn 'Open OpenCode' 544 36 166 28 'ghost'
 $bOpen.Add_Click({ Start-OpenCode })
 
-New-Lbl 'MODEL (unlimited WARP gateway)' 20 64 320 20 | Out-Null
-$cmbUnlimited = New-Object System.Windows.Forms.ComboBox
-$cmbUnlimited.Left = 20; $cmbUnlimited.Top = 84; $cmbUnlimited.Width = 320; $cmbUnlimited.DropDownStyle = 'DropDownList'
-$cmbUnlimited.Anchor = 'Top,Left'
-foreach ($m in @(Get-UnlimitedModels)) { [void]$cmbUnlimited.Items.Add($m) }
-$cmbUnlimited.SelectedIndex = 0
-$form.Controls.Add($cmbUnlimited)
-
-$bTestUnlimited = New-Btn 'Test Model' 352 82 130 26
+New-Head 'GATEWAY' 14 80 62
+$unlimitedItems = @()
+foreach ($m in @(Get-UnlimitedModels)) { $unlimitedItems += $m }
+$script:PickUnlimited = @{ Items = $unlimitedItems; SelectedItem = $null }
+$bPickUnlimited = New-Picker 82 72 336 $unlimitedItems $script:PickUnlimited
+$tip2 = New-Object System.Windows.Forms.ToolTip
+$tip2.SetToolTip($bPickUnlimited, 'model for the gateway opencode-unlimited/<model> provider')
+$bTestUnlimited = New-Btn 'Test Model' 426 72 110 28 'primary'
 $bTestUnlimited.Add_Click({ Test-UnlimitedModel (Get-SelectedUnlimitedModel) })
+$lblGwHint = New-Lbl 'via 127.0.0.1:8080' 544 78 166 18
+$lblGwHint.Font = $script:FontSmall
 
-New-Lbl 'WARP CONNECTION' 20 118 320 20 | Out-Null
-$bFresh = New-Btn 'Fresh WARP Block' 20 142 160 30
-$bFresh.Add_Click({ Start-Engine @('warp-fresh', (Get-SelectedModel)) 'fresh WARP block' })
-$bForce = New-Btn 'Force WARP (12)' 188 142 160 30
-$bForce.Add_Click({ Start-Engine @('warp-force', (Get-SelectedModel), '12') 'force WARP rotation' })
-$bWgcfFresh = New-Btn 'wgcf Fresh' 356 142 150 30
-$bWgcfFresh.Add_Click({ Start-Engine @('wgcf-fresh', (Get-SelectedModel)) 'wgcf fresh block' })
-$bWgcfReg = New-Btn 'wgcf Register' 514 142 150 30
-$bWgcfReg.Add_Click({ Start-Engine @('wgcf-register', '10') 'register wgcf accounts' })
-
-$bConnectWarp = New-Btn 'Connect WARP' 20 180 160 30
+# ---- lanes ------------------------------------------------------------------
+$script:CurParent = New-Card 18 184 724 74
+New-Head 'EGRESS LANES' 14 8 300
+$bConnectWarp = New-Btn 'Connect WARP' 14 34 168 28 'primary'
 $bConnectWarp.Add_Click({ Start-Engine @('lane-connect', 'warp', '-AppOnly') 'connect WARP' })
-$bConnectWgcf = New-Btn 'Connect wgcf' 188 180 160 30
+$bConnectWgcf = New-Btn 'Connect wgcf' 190 34 168 28 'ghost'
 $bConnectWgcf.Add_Click({ Start-Engine @('lane-connect', 'wgcf') 'connect wgcf' })
-$bWgcfUse = New-Btn 'wgcf Use (auto)' 356 180 150 30
+$bWgcfUse = New-Btn 'wgcf Use (auto)' 366 34 168 28 'ghost'
 $bWgcfUse.Add_Click({ Start-Engine @('wgcf-use') 'pick clean wgcf account' })
-$bDiag = New-Btn 'WARP Diag' 514 180 150 30
-$bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
-
-$bDisconnect = New-Btn 'Disconnect' 120 218 100 28
-$bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
-
-$bRelaunch = New-Btn 'Relaunch' 230 218 100 28
-$bRelaunch.Add_Click({ Relaunch-App })
-
-$bNewId = New-Btn 'New ID' 340 218 90 28
-$bNewId.Add_Click({
-  Clear-AppIdentity
-  Start-Engine @('warp-fresh', (Get-SelectedModel)) 'rotate identity and block'
-})
-
-$bRotateRetry = New-Btn 'Rotate + Retry' 440 218 110 28
-$bRotateRetry.Add_Click({
-  $model = Get-SelectedModel
-  $sid = Get-TestSessionId
-  Start-Engine @('warp-fresh', $model, '2') 'rotate WARP block' -Then @{
-    CmdArgs = @('warp-test-session', $sid, $model)
-    Label = "retry opencode/$model in $sid"
-    KeepOutput = $true
-  }
-})
-
-$bPreflight = New-Btn 'Pre-flight' 560 218 100 28
-$bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
-
-# Gateway is manual on purpose: autostart must never bring it up.
-$bGwStart = New-Btn 'Start Gateway' 120 250 110 26
-$bGwStart.Add_Click({ $script:AutoStartOff = $false; Start-Engine @('start') 'start gateway' })
-$bGwStop = New-Btn 'Stop Gateway' 240 250 110 26
-$bGwStop.Add_Click({ $script:AutoStartOff = $true; Start-Engine @('stop') 'stop gateway' })
 
 # Usque lane: MASQUE/HTTP-2 exits over TCP/443, the only egress on networks that
 # drop WireGuard UDP 2408. Mirrors the full panel: start sets auto=true (the
@@ -1105,10 +1236,12 @@ function Get-UsqueLaneOn {
 
 function Set-UsqueBtnStyle([bool]$On) {
   if (-not $script:UsqueBtn) { return }
+  $p = $script:Pal
   $script:UsqueOn = $On
-  $script:UsqueBtn.Text = 'Usque Lane  ' + [char]0x25CF + ' ' + $(if ($On) { 'On' } else { 'Off' })
-  $script:UsqueBtn.ForeColor = if ($On) { [Drawing.Color]::FromArgb(80, 190, 110) } else { [Drawing.Color]::FromArgb(170, 172, 178) }
-  $script:UsqueBtn.BackColor = if ($On) { [Drawing.Color]::FromArgb(26, 48, 36) } else { [Drawing.Color]::FromArgb(40, 42, 46) }
+  $script:UsqueBtn.Text = 'Usque Lane   ' + $(if ($On) { 'ON' } else { 'OFF' })
+  $script:UsqueBtn.BackColor = if ($On) { $p.AccentBg } else { $p.Card }
+  $script:UsqueBtn.ForeColor = if ($On) { $p.Accent } else { $p.Dim }
+  $script:UsqueBtn.FlatAppearance.BorderColor = if ($On) { $p.Accent } else { $p.Border }
 }
 
 function Update-UsqueToggle {
@@ -1119,7 +1252,7 @@ function Update-UsqueToggle {
 }
 
 $script:UsqueOn = Get-UsqueLaneOn
-$script:UsqueBtn = New-Btn 'Usque Lane' 360 250 150 26
+$script:UsqueBtn = New-Btn 'Usque Lane' 542 34 168 28 'ghost'
 Set-UsqueBtnStyle $script:UsqueOn
 $script:UsqueBtn.Add_Click({
   # The lane stops/starts the CloudflareWARP service, so it needs the elevated
@@ -1141,12 +1274,57 @@ $script:UsqueBtn.Add_Click({
   }
 })
 
-# Cancel stays clickable while a command runs; everything else greys out.
-$script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
-                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight,
-                          $bGwStart, $bGwStop, $script:UsqueBtn)
+# ---- rotation ---------------------------------------------------------------
+$script:CurParent = New-Card 18 266 724 74
+New-Head 'ROTATION' 14 8 300
+$bFresh = New-Btn 'Fresh WARP Block' 14 34 168 28 'primary'
+$bFresh.Add_Click({ Start-Engine @('warp-fresh', (Get-SelectedModel)) 'fresh WARP block' })
+$bForce = New-Btn 'Force WARP (12)' 190 34 168 28 'ghost'
+$bForce.Add_Click({ Start-Engine @('warp-force', (Get-SelectedModel), '12') 'force WARP rotation' })
+$bWgcfFresh = New-Btn 'wgcf Fresh' 366 34 168 28 'ghost'
+$bWgcfFresh.Add_Click({ Start-Engine @('wgcf-fresh', (Get-SelectedModel)) 'wgcf fresh block' })
+$bWgcfReg = New-Btn 'wgcf Register' 542 34 168 28 'ghost'
+$bWgcfReg.Add_Click({ Start-Engine @('wgcf-register', '10') 'register wgcf accounts' })
 
-$bCancel = New-Btn 'Cancel' 20 218 90 28
+# ---- tools ------------------------------------------------------------------
+$script:CurParent = New-Card 18 348 724 74
+New-Head 'TOOLS' 14 8 200
+$bPreflight = New-Btn 'Pre-flight' 14 34 110 28 'tool'
+$bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
+$bDiag = New-Btn 'WARP Diag' 131 34 110 28 'tool'
+$bDiag.Add_Click({ Start-Engine @('warp-diag') 'WARP diagnostics' })
+$bNewId = New-Btn 'New ID' 248 34 110 28 'tool'
+$bNewId.Add_Click({
+  Clear-AppIdentity
+  Start-Engine @('warp-fresh', (Get-SelectedModel)) 'rotate identity and block'
+})
+$bRotateRetry = New-Btn 'Rotate + Retry' 365 34 110 28 'tool'
+$bRotateRetry.Add_Click({
+  $model = Get-SelectedModel
+  $sid = Get-TestSessionId
+  Start-Engine @('warp-fresh', $model, '2') 'rotate WARP block' -Then @{
+    CmdArgs = @('warp-test-session', $sid, $model)
+    Label = "retry opencode/$model in $sid"
+    KeepOutput = $true
+  }
+})
+$bRelaunch = New-Btn 'Relaunch' 482 34 110 28 'tool'
+$bRelaunch.Add_Click({ Relaunch-App })
+$bDisconnect = New-Btn 'Disconnect' 599 34 110 28 'danger'
+$bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
+
+# ---- gateway ----------------------------------------------------------------
+$script:CurParent = New-Card 18 430 724 74
+New-Head 'GATEWAY' 14 8 120
+$bGwStart = New-Btn 'Start Gateway' 14 34 140 28 'primary'
+$bGwStart.Add_Click({ $script:AutoStartOff = $false; Start-Engine @('start') 'start gateway' })
+$bGwStop = New-Btn 'Stop Gateway' 162 34 140 28 'ghost'
+$bGwStop.Add_Click({ $script:AutoStartOff = $true; Start-Engine @('stop') 'stop gateway' })
+$lblGwNote = New-Lbl 'auto-starts with the panel' 314 40 220 18
+$lblGwNote.Font = $script:FontSmall
+
+# Cancel stays clickable while a command runs; everything else greys out.
+$bCancel = New-Btn 'Cancel' 580 34 130 28 'danger'
 $bCancel.Add_Click({
   if ($script:Runner) {
     $label = [string]$script:BusyLabel
@@ -1164,29 +1342,38 @@ $bCancel.Add_Click({
   }
 })
 
-# Health lattice: five nodes, lazily refreshed by the status timer.
-New-Lbl 'health' 448 118 44 20 | Out-Null
-$script:HealthDots = @{}
-$healthTip = New-Object System.Windows.Forms.ToolTip
-$nodeX = 500
-foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
-  $dot = New-Object System.Windows.Forms.Panel
-  $dot.Left = $nodeX; $dot.Top = 120; $dot.Width = 14; $dot.Height = 14
-  $dot.BackColor = [Drawing.Color]::FromArgb(90, 90, 95)
-  $healthTip.SetToolTip($dot, "$node : not checked")
-  $form.Controls.Add($dot)
-  $script:HealthDots[$node] = $dot
-  $nodeX += 18
-}
-$lblLane = New-Lbl 'LANE ?' 610 118 130 20
-$lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
+$script:ActionButtons = @($bPickModel, $bTest, $bPickUnlimited, $bTestUnlimited,
+                          $bConnectWarp, $bConnectWgcf, $bWgcfUse, $script:UsqueBtn,
+                          $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
+                          $bPreflight, $bDiag, $bNewId, $bRotateRetry, $bRelaunch, $bDisconnect,
+                          $bGwStart, $bGwStop)
 
-$lblStatus = New-Lbl 'WARP: checking...' 20 282 720 22
-$lblStatus.Anchor = 'Top,Left,Right'
-$lblHint = New-Lbl 'Direct + gateway WARP models. Gateway auto-starts with the panel; use Start / Stop to control it. Lane connects are app-only.' 20 304 720 20
-$lblHint.Anchor = 'Top,Left,Right'
+# ---- status / hint / console ------------------------------------------------
+$script:CurParent = $form
+$lblStatus = New-Lbl 'WARP: checking...' 18 512 724 20
+$lblStatus.Font = New-Object Drawing.Font('Segoe UI', 9)
+$lblStatus.ForeColor = [Drawing.Color]::FromArgb(206, 212, 220)
+$lblHint = New-Lbl 'Direct + gateway WARP models. Lane connects are app-only.' 18 534 724 18
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor
+
+$script:CurParent = New-Card 18 558 724 204
+New-Head 'OUTPUT' 14 8 100
+$txtOutput = New-Object System.Windows.Forms.TextBox
+$txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
+$txtOutput.Left = 14; $txtOutput.Top = 28; $txtOutput.Width = 696; $txtOutput.Height = 166
+$txtOutput.BackColor = [System.Drawing.Color]::FromArgb(15, 17, 20)
+$txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(200, 207, 216)
+$txtOutput.BorderStyle = 'None'
+$txtOutput.Font = $script:FontLog
+$txtOutput.Add_Paint({
+  param($s, $e)
+  $pen = New-Object Drawing.Pen($script:Pal.Border)
+  $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+  $pen.Dispose()
+})
+$script:CurParent.Controls.Add($txtOutput)
+
 $script:BusySince = [int64]0
 $script:BootRetryUntil = [int64]0
 $script:BootRetryLast = [int64]0
@@ -1226,16 +1413,6 @@ function Update-BusyUi {
   $lblHint.ForeColor = [Drawing.Color]::FromArgb(255, 190, 90)
   foreach ($b in $script:ActionButtons) { $b.Enabled = $false }
 }
-
-$txtOutput = New-Object System.Windows.Forms.TextBox
-$txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
-$txtOutput.Left = 20; $txtOutput.Top = 330; $txtOutput.Width = 720; $txtOutput.Height = 192
-$txtOutput.Anchor = 'Top,Bottom,Left,Right'
-$txtOutput.BackColor = [System.Drawing.Color]::FromArgb(16, 18, 20)
-$txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(210, 216, 224)
-$txtOutput.Font = New-Object System.Drawing.Font('Consolas', 9)
-$form.Controls.Add($txtOutput)
-
 $script:PanelStateAt = [int64]0
 $script:HealthAt = [int64]0
 $timer = New-Object System.Windows.Forms.Timer
