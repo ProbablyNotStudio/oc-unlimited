@@ -1,3 +1,7 @@
+## v1.13.98 - 2026-12-03
+
+- **usque indicator on the status strip.** The line now reads `WARP x | wgcf y | usque on L/T | active z | gateway up | ID ...`. The status probe parses `usque-pool.json` and counts an exit only when it is `healthy` in state *and* its pid is a live `usque` process, so a stale state file cannot claim the lane is up; it reports `off`, `starting`, `on L/T`, or `error`.
+- Verified on the live panel: `WARP Disconnected | wgcf Stopped | usque on 5/5 | active | gateway up | ID ...`, Pester 530/530.
 ## v1.13.97 - 2026-12-03
 
 - **No stored WARP reserve.** `UsqueStandbyTarget` 2 -> 0: the usque lane no longer pre-registers standby exit configs before it is started, so a block is never registered ahead of the moment it carries traffic (a stored block can be walled by the time it is used). The lane registers its first exit on start; a few seconds slower, no dead reserve.

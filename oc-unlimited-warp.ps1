@@ -755,7 +755,7 @@ function Start-StatusProbe {
   } catch {}
   $ps = [System.Management.Automation.PowerShell]::Create()
   $null = $ps.AddScript({
-    param($cli, $stateFile, $gwPort)
+    param($cli, $stateFile, $gwPort, $usqueFile)
     function Invoke-BoundWarpStatus {
       param([string]$Exe)
       $stem = Join-Path ([IO.Path]::GetTempPath()) ('oc-panel-warp-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
@@ -824,11 +824,31 @@ function Start-StatusProbe {
         foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
       }
     } catch {}
-    [pscustomobject]@{ warp = $warp; wgcf = $wgcf; active = $active; gateway = $gw; ip = $ip }
+    # usque is the app-only lane: enabled in state AND its exits are alive.
+    $usque = 'off'
+    $usqueLive = 0
+    $usqueTotal = 0
+    try {
+      if (Test-Path -LiteralPath $usqueFile) {
+        $uq = Get-Content -LiteralPath $usqueFile -Raw | ConvertFrom-Json
+        $exits = @($uq.exits)
+        $usqueTotal = $exits.Count
+        if ($uq.enabled) {
+          $alive = @{}
+          foreach ($pr in @(Get-Process -Name 'usque' -ErrorAction SilentlyContinue)) { $alive[[int]$pr.Id] = $true }
+          foreach ($ex in $exits) {
+            if ($ex.healthy -and $alive.ContainsKey([int]$ex.pid)) { $usqueLive++ }
+          }
+          $usque = if ($usqueLive -gt 0) { "on $usqueLive/$usqueTotal" } else { 'starting' }
+        }
+      }
+    } catch { $usque = 'error' }
+    [pscustomobject]@{ warp = $warp; wgcf = $wgcf; usque = $usque; active = $active; gateway = $gw; ip = $ip }
   })
   $null = $ps.AddArgument($cli)
   $null = $ps.AddArgument($stateFile)
   $null = $ps.AddArgument($gwPort)
+  $null = $ps.AddArgument((Join-Path $root 'usque-pool.json'))
   $script:Probe = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
 }
 
@@ -861,7 +881,7 @@ function Poll-StatusProbe {
         }
       } catch {}
       $dirty = if ($script:Dirty) { '[DIRTY] ' } else { '' }
-      $lblStatus.Text = "$dirty" + "WARP $($r.warp)   |   wgcf $($r.wgcf)   |   active $($r.active)   |   gateway $($r.gateway)   |   ID $idShort"
+      $lblStatus.Text = "$dirty" + "WARP $($r.warp)   |   wgcf $($r.wgcf)   |   usque $($r.usque)   |   active $($r.active)   |   gateway $($r.gateway)   |   ID $idShort"
     }
   } catch {
     Log "status probe failed: $($_.Exception.Message)"
