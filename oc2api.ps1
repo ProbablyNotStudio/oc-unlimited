@@ -8702,14 +8702,14 @@ function Add-UsqueExit {
     Add-UsqueBlockChange -Port $port -OldIp '' -NewIp ([string]$best.Ip) -Source $best.Source -Reason $Reason | Out-Null
     Add-UsqueAttemptRecord -Op 'append' -Label ("append-{0}" -f $maxIndex) -Ok ([bool]$best.Unique) -Mode ([string]$best.Mode) -ErrorText $(if ($best.Unique) { '' } else { 'shared /64' }) | Out-Null
 
-    # The gateway reads its proxy list only at startup, so the new port becomes
-    # usable after a restart. One restart per appended exit, never per probe.
+    # Adopt the expanded list without a restart: a restart here truncates any
+    # in-flight client stream, and the new port is usable the moment the gateway
+    # reloads its proxy list. Apply-GatewayProxies verifies the reload.
     $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
-    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines)) {
-      Write-Warn '  append: could not write the gateway proxy list; the exit stays idle until the next pass'
+    if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) {
+      Write-Ok '  append: gateway reloaded on the expanded proxy list'
     } else {
-      if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok '  append: gateway restarted on the expanded proxy list' }
-      else { Write-Warn '  append: gateway did not adopt the expanded proxy list; the new exit is not in rotation yet' }
+      Write-Warn '  append: gateway did not adopt the expanded proxy list; the new exit is not in rotation yet'
     }
 
     if ($best.Unique) {

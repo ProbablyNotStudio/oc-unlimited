@@ -1,3 +1,8 @@
+## v1.13.101 - 2026-12-03
+
+- **Append refill no longer restarts the gateway.** Found live while exercising the new maintain driver: `Add-UsqueExit` still called `Restart-GatewayForProxies` after an append, so a rotation that collided on a `/64` (dedupe drops to 5, append refills to 6) stopped the gateway and cut in-flight streams. It now adopts the expanded list through the verified hot reload (`Apply-GatewayProxies`), like dedupe/refresh/stop. This is the last restart on the rotation path.
+- Verified live: a post-fix `usque-maintain` pass rotated one exit (collision + retry, one busy exit deferred) and left the gateway PID unchanged (8468 -> 8468), `/healthz` ready 6/6. `Apply-GatewayProxies` hot reload is proven by the dedupe step keeping the same PID on the prior pass. Pester 535/535 (the append test now scopes to the function body and forbids `Restart-GatewayForProxies`/`Stop-Gateway`).
+
 ## v1.13.100 - 2026-12-03
 
 - **Lane start is self-contained.** Starting usque now pauses the gateway's own WARP pool first (the pool outranks `config.json.proxies`); if the pool cannot be paused it aborts instead of serving a loopback lane that cannot route. Stop restores the proxy list, then resumes the pool.

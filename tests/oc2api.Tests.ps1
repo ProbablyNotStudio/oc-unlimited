@@ -4806,17 +4806,17 @@ Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
     $oc | Should Match 'if \(\$total -ge \$Wanted\) \{ return \$true \}'
     $oc | Should Match 'a stale process may still hold port 8080'
   }
-  It 'appends and refreshes proxies only through the verifying restart' {
+  It 'appends and refreshes proxies through the hot-reload path' {
     $ocAppend = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
-    $ocAppend | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
-    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
-    $ocMaint | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
-    # The body of Add-UsqueExit must not stop the gateway without verifying it
-    # came back: ScriptBlock.File is the whole file, so scope the check to the
-    # function text instead of grepping the source globally.
+    # Scope to the function body: a restart in Add-UsqueExit truncates in-flight
+    # streams, so the append must adopt the list via the verified hot reload.
     $body = [regex]::Match($ocAppend, '(?s)function Add-UsqueExit \{.*?\n\}').Value
     $body.Length | Should BeGreaterThan 200
+    $body | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$lines\)'
+    $body | Should Not Match 'Restart-GatewayForProxies'
     $body | Should Not Match 'Stop-Gateway \| Out-Null'
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match 'Apply-GatewayProxies -ProxyLines'
   }
   It 'retires duplicates and stops the lane through the hot-reload path' {
     $ocDedupe = Get-Content -LiteralPath (Get-Command Remove-UsqueDuplicateExits).ScriptBlock.File -Raw
