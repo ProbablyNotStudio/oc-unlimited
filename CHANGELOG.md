@@ -1,3 +1,8 @@
+## v1.13.97 - 2026-12-03
+
+- **No stored WARP reserve.** `UsqueStandbyTarget` 2 -> 0: the usque lane no longer pre-registers standby exit configs before it is started, so a block is never registered ahead of the moment it carries traffic (a stored block can be walled by the time it is used). The lane registers its first exit on start; a few seconds slower, no dead reserve.
+- Purged what was already stored: 7 stale `wgcf-accounts\account_*` profiles (all older than the 30 min purge threshold; archived to `backups\wgcf-inventory-purged-*`, not deleted), 551 accumulated usque scratch configs and 2 standby configs.
+- `InventoryTarget` stays 1 on purpose: `Repair-WgcfInventory` clamps to `[Math]::Max(1, target)`, so one account is registered at the moment a rotation runs dry - registering 0 would leave the fallback lane with nothing to activate. The stored pile was the problem, not the on-demand single.
 ## v1.13.96 - 2026-12-03
 
 - **WARP panel redesign.** Every group now sits on its own bordered card (MODELS, EGRESS LANES, ROTATION, TOOLS, GATEWAY, OUTPUT), header carries the title, a status subtitle, the five-node health lattice and the lane pill, and the window grew to 760x780 so nothing is crammed.

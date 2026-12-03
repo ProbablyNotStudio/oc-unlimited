@@ -7275,7 +7275,7 @@ $script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
 # client-visible anonymous failure instead of a canary: the free tier answers
 # 429 to any request that is not the official shape, even from a brand-new /64,
 # so a probe cannot tell "burned block" from "not allowed to ask".
-$script:UsqueStandbyTarget = 2
+$script:UsqueStandbyTarget = 0
 $script:UsquePressureRotateSeconds = 60
 $script:UsquePressureWindowSeconds = 120
 # Registration is throttled per source IP, so a rotated fleet must not burst:
