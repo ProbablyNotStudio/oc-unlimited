@@ -1474,8 +1474,8 @@ Describe 'wgcf rotated registration is opt-in' {
 Describe 'explicit state model' {
   It 'names every machine exactly once and lists legal states' {
     $names = @($script:StateMachines | ForEach-Object { $_.Name })
-    $names.Count | Should Be 12
-    (@($names | Select-Object -Unique).Count) | Should Be 12
+    $names.Count | Should Be 13
+    (@($names | Select-Object -Unique).Count) | Should Be 13
     foreach ($m in $script:StateMachines) {
       @($m.States).Count -gt 0 | Should Be $true
       $m.Scope | Should Match '^(engine|supervisor|panel)$'
@@ -1511,6 +1511,20 @@ Describe 'explicit state model' {
     $q.machines[4].state | Should Be 'overflow'
     $q2 = Get-StateSnapshot -Signals @{ Pid = 1; QueuePid = 9; QueueStats = [pscustomobject]@{ rejected = 0; queued = 2; active = 1; peakQueued = 2 } }
     $q2.machines[4].state | Should Be 'busy'
+  }
+
+  It 'names the carrying egress lane and flags a configured but dead usque lane' {
+    $u = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; UsqueState = [pscustomobject]@{ enabled = $true; exits = @([pscustomobject]@{ pid = 1 }, [pscustomobject]@{ pid = 2 }) }; UsqueAlive = $true; ProxyHealthy = 2; ProxyTotal = 2 }
+    $lane = @($u.machines | Where-Object { $_.name -eq 'lane' })[0]
+    $lane.state | Should Be 'usque'
+    $lane.healthy | Should Be $true
+    $d = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; UsqueState = [pscustomobject]@{ enabled = $true; exits = @([pscustomobject]@{ pid = 1 }) }; UsqueAlive = $false; ProxyHealthy = 1; ProxyTotal = 1 }
+    $dead = @($d.machines | Where-Object { $_.name -eq 'lane' })[0]
+    $dead.state | Should Be 'usque'
+    $dead.healthy | Should Be $false
+    $dead.next | Should Match 'usque-maintain'
+    $w = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; WarpEnabled = $true; WarpBlock = $true }
+    (@($w.machines | Where-Object { $_.name -eq 'lane' })[0]).state | Should Be 'warp'
   }
 
   It 'treats a missing panel as informational, not a fault' {

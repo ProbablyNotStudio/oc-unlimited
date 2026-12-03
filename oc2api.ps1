@@ -6867,6 +6867,7 @@ function Rotate-Backups {
 # here changes behaviour; it observes and names what the engines already do.
 $script:StateMachines = @(
   [pscustomobject]@{ Name = 'gateway';         Scope = 'engine';     States = @('stopped', 'starting', 'ready', 'draining', 'degraded');                 Summary = 'gateway process and /healthz readiness' }
+  [pscustomobject]@{ Name = 'lane';            Scope = 'engine';     States = @('usque', 'warp', 'wgcf', 'direct', 'degraded');                            Summary = 'which egress path currently carries model traffic' }
   [pscustomobject]@{ Name = 'wgcfTunnel';      Scope = 'engine';     States = @('active', 'stale', 'none');                                                Summary = 'WireGuard account tunnel vs warp-cli' }
   [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'warp-proxy', 'warp-proxy-degraded', 'degraded', 'unknown'); Summary = 'warp-failover route ownership' }
   [pscustomobject]@{ Name = 'inventory';       Scope = 'engine';     States = @('healthy', 'refill-due', 'sweeping');                                      Summary = 'clean wgcf account pool' }
@@ -6890,6 +6891,8 @@ function New-MachineState {
   $healthy = switch ($State) {
     'ready'              { $true }
     'active'             { $true }
+    'usque'              { $true }
+    'direct'             { $true }
     'none'               { $true }
     'healthy'            { $true }
     'listening'          { $true }
@@ -6927,6 +6930,61 @@ function New-MachineState {
     informational = $false
     detail        = $Detail
     next          = $Next
+  }
+}
+
+# One read-only answer to "which egress path is carrying model traffic, and is it
+# actually carrying?". This decides nothing and writes nothing: callers render it.
+# Owner order matches the real precedence (usque lane first, then the gateway's
+# own WARP pool, then a wgcf wire tunnel, else the host's direct route).
+function Get-LaneState {
+  param([hashtable]$Signals = @{})
+  $sig = { param($k, $d) if ($Signals.ContainsKey($k) -and $null -ne $Signals[$k]) { $Signals[$k] } else { $d } }
+  $ready = [bool](& $sig 'Ready' $false)
+  $warpEnabled = [bool](& $sig 'WarpEnabled' $false)
+  $warpBlock = [bool](& $sig 'WarpBlock' $true)
+  $tunnel = [string](& $sig 'TunnelStatus' 'Missing')
+  $warpCli = [bool](& $sig 'WarpCliConnected' $false)
+  $usque = & $sig 'UsqueState' $null
+  $usqueEnabled = [bool]($usque -and $usque.PSObject.Properties['enabled'] -and [bool]$usque.enabled)
+  $usqueAlive = [bool](& $sig 'UsqueAlive' $false)
+  $exits = if ($usque) { @($usque.exits).Count } else { 0 }
+  $ph = [int](& $sig 'ProxyHealthy' -1)
+  $pt = [int](& $sig 'ProxyTotal' 0)
+  # With a proxy list, at least one healthy proxy must carry; without one the
+  # gateway routes directly, so readiness is the only proof available.
+  $carry = if ($pt -gt 0) { $ph -gt 0 } else { $ready }
+  $owner = 'direct'
+  $detail = ''
+  $next = ''
+  if ($usqueEnabled) {
+    $owner = 'usque'
+    $detail = ('usque {0} exit(s), proxies {1}/{2}' -f $exits, $ph, $pt)
+    if ($usqueAlive -and $carry) { $next = '' } elseif (-not $usqueAlive) { $next = 'oc2api.ps1 usque-maintain' }
+    else { $next = 'check the usque exits / gateway proxy health' }
+  } elseif ($warpEnabled -and $warpBlock) {
+    $owner = 'warp'
+    $detail = ('gateway WARP pool, proxies {0}/{1}' -f $ph, $pt)
+    if (-not $ready) { $next = 'oc2api.ps1 warp-diag' }
+  } elseif ($tunnel -eq 'Running' -and -not $warpCli) {
+    $owner = 'wgcf'
+    $detail = ('wgcf tunnel, proxies {0}/{1}' -f $ph, $pt)
+    if (-not $ready) { $next = 'oc2api.ps1 wgcf-resume' }
+  } else {
+    $owner = 'direct'
+    $detail = if ($pt -gt 0) { ('direct, proxies {0}/{1}' -f $ph, $pt) } else { 'direct (no proxy list)' }
+    if (-not $ready) { $next = 'oc2api.ps1 start' }
+  }
+  $healthy = $ready -and $carry -and ($owner -ne 'usque' -or $usqueAlive)
+  [pscustomobject]@{
+    owner          = $owner
+    healthy        = [bool]$healthy
+    detail         = $detail
+    next           = $next
+    alive          = $usqueAlive
+    exits          = [int]$exits
+    proxiesHealthy = [int]$ph
+    proxiesTotal   = [int]$pt
   }
 }
 
@@ -7062,6 +7120,11 @@ function Get-StateSnapshot {
     [void]$machines.Add($row)
   }
 
+  $lane = Get-LaneState -Signals $Signals
+  $laneRow = New-MachineState 'lane' $lane.owner $lane.detail $lane.next
+  $laneRow.healthy = [bool]$lane.healthy
+  [void]$machines.Add($laneRow)
+
   $unhealthy = @($machines | Where-Object { -not $_.healthy }).Count
   $informational = @($machines | Where-Object { $_.informational }).Count
   $completion = if ($Signals.ContainsKey('CompletionStamp')) { $Signals['CompletionStamp'] } else { try { Get-LastCompletionStamp } catch { $null } }
@@ -7088,11 +7151,19 @@ function Get-StateSignals {
     if ($h) {
       $j = $h | ConvertFrom-Json
       $s.WarpBlock = [bool]$j.warp
+      if ($j.proxies) {
+        try { $s.ProxyHealthy = [int]$j.proxies.healthy } catch { $s.ProxyHealthy = -1 }
+        try { $s.ProxyTotal = [int]$j.proxies.total } catch { $s.ProxyTotal = 0 }
+      }
     }
   } catch {}
   try { $s.WarpEnabled = [bool](Get-GatewayWarpEnabled) } catch { $s.WarpEnabled = $false }
   try { $s.TunnelStatus = [string](Get-WgcfTunnelServiceStatus) } catch { $s.TunnelStatus = 'Missing' }
   try { $s.WgcfState = Read-WgcfState } catch { $s.WgcfState = $null }
+  # Read-only lane signals: the state file and whether any usque exit is alive.
+  # These never start, stop or rotate the lane.
+  try { $s.UsqueState = Read-UsqueState } catch { $s.UsqueState = $null }
+  try { $s.UsqueAlive = [bool](Test-UsqueLaneActive) } catch { $s.UsqueAlive = $false }
   try {
     $rs = $null
     $rsp = Join-Path $root 'warp-failover-state.json'
@@ -7204,6 +7275,7 @@ function Show-State {
       scheduler = [bool]$signals.SchedulerOn
     }
     $snap | Add-Member -NotePropertyName pool -NotePropertyValue $pool -Force
+    $snap | Add-Member -NotePropertyName lane -NotePropertyValue (Get-LaneState -Signals $signals) -Force
     $snap | ConvertTo-Json -Depth 8
     return
   }

@@ -1,3 +1,9 @@
+## v1.13.102 - 2026-12-03
+
+- **One readable answer to "what is carrying model traffic".** `oc2api.ps1 state` now includes a `lane` row (and a top-level `lane` object in `--json`) that names the owner (`usque`, `warp`, `wgcf`, `direct`) and whether it is actually carrying: gateway ready plus at least one healthy proxy, and for usque at least one live exit. It is derived from the same signals the panel uses, so the dot, the engine and `state` can stop disagreeing.
+- **Read-only by construction.** `Get-LaneState` reads the health block, `usque-pool.json` and whether a usque exit process is alive. It starts, stops, rotates and rewrites nothing; the gateway proxy list, WARP pool and models are untouched. Verified live while usque was carrying: gateway PID unchanged (8468), `/healthz` ready 6/6, completion `OK`, `lane.owner=usque`.
+- The row is appended after the panel rows so the documented machine indexes (`machines[0..4]`) stay stable for existing consumers. Pester 536/536.
+
 ## v1.13.101 - 2026-12-03
 
 - **Append refill no longer restarts the gateway.** Found live while exercising the new maintain driver: `Add-UsqueExit` still called `Restart-GatewayForProxies` after an append, so a rotation that collided on a `/64` (dedupe drops to 5, append refills to 6) stopped the gateway and cut in-flight streams. It now adopts the expanded list through the verified hot reload (`Apply-GatewayProxies`), like dedupe/refresh/stop. This is the last restart on the rotation path.
