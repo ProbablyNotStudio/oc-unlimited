@@ -1,3 +1,9 @@
+## v1.13.91 - 2026-12-03
+
+- `start` no longer blocks on WARP registration. `oc2api.ps1 start` (and `open`) spawns the gateway and returns in ~2 s with "WARP registers in the background"; the pool keeps warming inside the gateway. Use `start wait` (or `start ready`) for the old block-until-ready behaviour that automation and cold boot need.
+- `Start-Gateway -NoWait` waits only 1.5 s to catch an immediate crash, then returns; the already-starting branch returns immediately instead of waiting out the 300 s warm-up window. The panel's Start button is therefore instant. `run`, session-resume and lane-connect still call the blocking function, so they never proceed against a half-up gateway.
+- Verified: `start` from stopped returned exit 0 in 2143 ms with the gateway PID spawned; `open` while warming returned instantly with "already starting ... WARP continues".
+
 ## v1.13.90 - 2026-12-03
 
 - Upgraded the gateway to upstream **v1.5.2** (opencode2api_v1.5.2_windows_amd64). The free lane now validates the exact tool vocabulary and refuses every tool-bearing request from v1.4.7 with FreeUsageLimitError - the model answered a plain "PONG" probe but the CLI/desktop failed on every real turn. v1.5.2 rewrites client tool descriptions (NBSP) and carries the current official tool set, so 	ools requests answer 200 again.

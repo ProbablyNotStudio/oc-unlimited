@@ -7,7 +7,8 @@
   the egress block, so a fresh WARP /64 means a fresh bucket.
 
   Usage:
-    oc2api.cmd start           start the gateway (background, hidden)
+    oc2api.cmd start [wait]    start it now, do not wait for WARP (wait = block until ready)
+    oc2api.cmd open            alias of start (instant; WARP registers in the background)
     oc2api.cmd stop            stop it
     oc2api.cmd restart         restart
     oc2api.cmd status          health, WARP pool, exposed models
@@ -134,6 +135,7 @@ function Rotate-Log([string]$Path, [int64]$MaxBytes = 20971520) {
 }
 
 function Start-Gateway {
+  param([switch]$NoWait)
   [void](Repair-StaleUsqueLane)
   $existing = Get-GatewayPid
   if ($existing) {
@@ -144,6 +146,10 @@ function Start-Gateway {
     $ageSec = -1
     try { $ageSec = [int]((Get-Date) - (Get-Process -Id $existing -ErrorAction Stop).StartTime).TotalSeconds } catch {}
     if ($ageSec -ge 0 -and $ageSec -lt 300) {
+      if ($NoWait) {
+        Write-Ok ("gateway already starting (PID {0}); WARP continues registering in the background" -f $existing)
+        return $true
+      }
       Write-Info ("gateway is still starting (PID {0}, {1}s); leaving it up" -f $existing, $ageSec)
       return $false
     }
@@ -167,6 +173,17 @@ function Start-Gateway {
             -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
   $proc.Id | Set-Content $pidFile -Encoding ASCII
 
+  if ($NoWait) {
+    # Launch only: do not wait for WARP registration. Give the process a moment
+    # to fail on a bad config or a taken port, then return so "open" is instant.
+    Start-Sleep -Milliseconds 1500
+    if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
+      Write-Err "gateway exited immediately; see $logFile.err"
+      return $false
+    }
+    Write-Ok "gateway started (PID $($proc.Id)) on $apiUrl - WARP registers in the background"
+    return $true
+  }
   if (Wait-Health 90) {
     Write-Ok "gateway ready (PID $($proc.Id)) on $apiUrl"
     return $true
@@ -10402,7 +10419,12 @@ if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and (Test-UsqueLane
 }
 
 switch ($cmd) {
-  'start'   { if (Start-Gateway) { exit 0 } else { exit 1 } }
+  'start'   {
+    $wait = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?(wait|ready)$' }).Count -gt 0
+    if ($wait) { if (Start-Gateway) { exit 0 } else { exit 1 } }
+    elseif (Start-Gateway -NoWait) { exit 0 } else { exit 1 }
+  }
+  'open'    { if (Start-Gateway -NoWait) { exit 0 } else { exit 1 } }
   'stop'    { if (Stop-Gateway) { exit 0 } else { exit 1 } }
   'restart' {
     # Abort when the old process is still alive: spawning a second gateway on
@@ -11127,7 +11149,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|lane-connect [warp|wgcf] [-SystemImpact]|lane-app-stop|usque-pool [count] [l4|http2] [-Fresh] [-SystemImpact]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start [wait]|open|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|lane-connect [warp|wgcf] [-SystemImpact]|lane-app-stop|usque-pool [count] [l4|http2] [-Fresh] [-SystemImpact]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }
