@@ -343,7 +343,9 @@ function Test-Chat([string]$model) {
   if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return }
   Write-Info "sending test prompt to '$model'..."
   # generous budget: reasoning models (glm, beam) spend the first tokens thinking
-  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
+  # A tools array makes this a real client-shaped probe: OpenCode always sends one.
+  $tools = @(@{ type = 'function'; function = @{ name = 'bash'; description = 'run a shell command'; parameters = @{ type = 'object'; properties = @{ command = @{ type = 'string' } }; required = @('command') } } })
+  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400; tools = $tools; tool_choice = 'auto' } | ConvertTo-Json -Depth 10 -Compress
   $tmp = [IO.Path]::GetTempFileName()
   $cfgPath = $tmp + '.cfg'
   Set-Content $tmp $body -NoNewline
@@ -362,8 +364,15 @@ function Test-Chat([string]$model) {
   try {
     $j = $out | ConvertFrom-Json
     if ($j.error) { Write-Err ("upstream: " + $j.error.message); return }
-    $txt = $j.choices[0].message.content
-    Write-Ok ("reply: " + ("$txt".Trim()))
+    $msg = $j.choices[0].message
+    if ($msg.content) {
+      Write-Ok ("reply: " + ("$($msg.content)".Trim()))
+    } elseif ($msg.tool_calls) {
+      $names = (@($msg.tool_calls) | ForEach-Object { $_.function.name }) -join ', '
+      Write-Ok ("tool call: $names (tool path OK)")
+    } else {
+      Write-Ok 'empty content, no tool call'
+    }
     Write-Host ("  usage: prompt={0} completion={1}" -f $j.usage.prompt_tokens, $j.usage.completion_tokens) -ForegroundColor DarkGray
   } catch {
     Write-Err "unexpected response:"

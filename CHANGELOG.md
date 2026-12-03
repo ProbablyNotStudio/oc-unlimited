@@ -1,3 +1,9 @@
+## v1.13.92 - 2026-12-03
+
+- `oc2api.ps1 test` now sends a real client-shaped request: it includes a `tools` array and `tool_choice: auto`, exactly what OpenCode sends on every turn. The old tool-less probe passed while the CLI failed on v1.4.7; a PONG from `test` now means the tool path works, not just a bare chat.
+- `Test-Chat` accepts either a text reply or a tool call (`tool path OK`) as success, so a model that chooses a tool instead of answering still proves the request shape is accepted.
+- Verified: `test` -> `reply: PONG` (prompt=5804, tools present) and the real CLI `opencode-unlimited/deepseek-v4.1-flash-free` -> PONG, both on the same gateway minute.
+
 ## v1.13.91 - 2026-12-03
 
 - `start` no longer blocks on WARP registration. `oc2api.ps1 start` (and `open`) spawns the gateway and returns in ~2 s with "WARP registers in the background"; the pool keeps warming inside the gateway. Use `start wait` (or `start ready`) for the old block-until-ready behaviour that automation and cold boot need.
