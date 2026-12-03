@@ -1,3 +1,15 @@
+## v1.13.99 - 2026-12-03
+
+- **Dead usque button fixed.** The Usque Lane start now passes `usque-pool 6 http2 -SystemImpact` after a confirm, so it actually starts instead of exiting 3 under the app-only guard; `http2` avoids the broken `l4` transport.
+- **Lane-owned verbs say why.** While usque carries egress, the verbs `oc2api.ps1` refuses (fresh/warp-fresh/warp-force/disconnect/wgcf-*/lane-connect/...) are blocked in the panel with a clear message instead of launching a child that silently exits 3.
+- **Cancel cannot strand the lane.** Cancelling or closing a usque run now runs `usque-stop`, so `usque-pool.json` cannot stay `enabled` with dead pids (the exact failure produced earlier).
+- **Output card fits.** The card is 724x176 (textbox 138) inside the 744x741 client area; the 21 px bottom clip is gone.
+- **Health dot tells the truth.** The first dot is now `lane`: usque carrying is green, a Disconnected WARP client is only amber when nothing else carries; its tooltip updates.
+- **Stuck gateway recovers.** A gateway that stays `not ready` for 180 s is restarted instead of serving 503 forever.
+- **No false failures.** A warning on stderr with exit 0 no longer marks the panel dirty; runner output is decoded as UTF-8 (mojibake gone).
+- **Identity survives a bad probe.** An empty egress IP no longer wipes the app identity (was 15 rotations/day from transient trace failures).
+- **Usque toggle requires a healthy exit**, not just any live `usque` pid.
+- Verified: live panel screenshot (`usque on 5/5`, full output card), gateway `ready:true`, Pester 535/535.
 ## v1.13.98 - 2026-12-03
 
 - **usque indicator on the status strip.** The line now reads `WARP x | wgcf y | usque on L/T | active z | gateway up | ID ...`. The status probe parses `usque-pool.json` and counts an exit only when it is `healthy` in state *and* its pid is a live `usque` process, so a stale state file cannot claim the lane is up; it reports `off`, `starting`, `on L/T`, or `error`.

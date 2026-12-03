@@ -266,6 +266,8 @@ function Get-AppIdentity {
   $ip = [string]$script:EgressIp
   $old = $null
   try { if (Test-Path -LiteralPath $script:IdentityFile) { $old = Get-Content -LiteralPath $script:IdentityFile -Raw | ConvertFrom-Json } } catch {}
+  # A transient trace failure must not wipe a good identity.
+  if (-not $ip -and $old -and ([string]$old.id -match '^warpid_[0-9a-f]{16}$')) { return [string]$old.id }
   if ($old -and $ip -and ([string]$old.ip -eq $ip) -and ([string]$old.id -match '^warpid_[0-9a-f]{16}$')) {
     return [string]$old.id
   }
@@ -297,6 +299,18 @@ function Stop-TunnelCleanup {
     Log 'cleanup: wgcf-cleanup started'
   } catch {
     Log "cleanup failed: $($_.Exception.Message)"
+  }
+}
+
+function Stop-UsqueCleanup {
+  # Cancelling usque-pool mid-start leaves state enabled with dead exits; take
+  # the lane down through the engine so proxies are restored and WARP returns.
+  try {
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $manager + '"'), 'usque-stop')
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    Log 'cleanup: usque-stop started'
+  } catch {
+    Log "usque cleanup failed: $($_.Exception.Message)"
   }
 }
 
@@ -387,8 +401,15 @@ function Update-Health {
   $key = 'local-test-key'
   try { $key = [string](Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json).server_keys[0] } catch {}
 
+  # The lane dot answers "is there egress": usque carrying counts as healthy,
+  # and a Disconnected WARP client is only a warning when nothing else carries.
   $warpState = if ([string]$script:Health['warp']) { [string]$script:Health['warp'] } else { 'unknown' }
-  Set-HealthDot 'warp' $(if ($warpState -eq 'Connected') { 'ok' } elseif ($warpState -eq 'Disconnected') { 'warn' } else { 'unknown' })
+  $usqueOn = Get-UsqueLaneOn
+  $laneDot = if ($usqueOn) { 'ok' } elseif ($warpState -eq 'Connected') { 'ok' } elseif ($warpState -eq 'Disconnected') { 'warn' } else { 'unknown' }
+  Set-HealthDot 'lane' $laneDot
+  if ($script:HealthTip) {
+    $script:HealthTip.SetToolTip($script:HealthDots['lane'], ('lane : usque ' + $(if ($usqueOn) { 'on' } else { 'off' }) + ', WARP ' + $warpState))
+  }
 
   Set-HealthDot 'egress' $(if ($script:EgressIp) { 'ok' } else { 'unknown' })
 
@@ -440,6 +461,20 @@ function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput, [
     [Windows.Forms.MessageBox]::Show('A command is still running.', 'OpenCode Unlimited WARP')
     return
   }
+  # oc2api.ps1 refuses these while the usque lane owns egress; say so in the
+  # panel instead of launching a child that exits 3 without doing anything.
+  $laneOwned = @('fresh', 'warp-fresh', 'warp-force', 'disconnect', 'wgcf-fresh', 'wgcf-next',
+    'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory',
+    'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup',
+    'wgcf-setup', 'lane-connect')
+  if ($CmdArgs -and $CmdArgs.Count -gt 0 -and $laneOwned -contains [string]$CmdArgs[0] -and (Get-UsqueLaneOn)) {
+    $msg = 'blocked: the usque lane owns egress - stop it before rotating WARP/wgcf'
+    $txtOutput.AppendText($msg + "`r`n")
+    $lblHint.Text = $msg
+    $lblHint.ForeColor = [Drawing.Color]::FromArgb(240, 180, 60)
+    Log $msg
+    return
+  }
   if (-not $KeepOutput) { $script:BusySince = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   $script:Then = $Then
   try {
@@ -482,7 +517,7 @@ function Add-RunnerText([string]$Path, [string]$PosKey) {
       $buf = New-Object byte[] $n
       $read = $fs.Read($buf, 0, $n)
       if ($read -le 0) { return }
-      $chunk = [Text.Encoding]::Default.GetString($buf, 0, $read)
+      $chunk = [Text.Encoding]::UTF8.GetString($buf, 0, $read)
       $txtOutput.AppendText($chunk)
       foreach ($ln in ($chunk -split "`r?`n")) {
         if ($ln.Trim()) { Write-PanelLogLine $ln }
@@ -501,9 +536,10 @@ function Finish-Runner {
   Add-RunnerText $r.Out 'OutPos'
   Add-RunnerText $r.Err 'ErrPos'
   $code = Get-RunnerExit $r
+  # The child's exit code is the authority; a warning written to stderr by a
+  # successful run must not mark the app dirty.
   $bad = $false
   if ($null -eq $code -or [int]$code -ne 0) { $bad = $true }
-  if ([int64]$r.ErrPos -gt 0) { $bad = $true }
   $msg = if (-not $bad) { 'finished (exit 0)' }
     elseif ($null -eq $code) { 'finished with an error (exit unknown)' }
     else { "finished with an error (exit $code)" }
@@ -1177,12 +1213,13 @@ New-Head 'HEALTH' 470 16 52
 $script:HealthDots = @{}
 $healthTip = New-Object System.Windows.Forms.ToolTip
 $nodeX = 524
-foreach ($node in @('warp', 'egress', 'gateway', 'router', 'session')) {
+foreach ($node in @('lane', 'egress', 'gateway', 'router', 'session')) {
   $dot = New-Object System.Windows.Forms.Panel
   $dot.Left = $nodeX; $dot.Top = 18; $dot.Width = 12; $dot.Height = 12
   $dot.BackColor = [Drawing.Color]::FromArgb(70, 75, 84)
   $dot.Cursor = [Windows.Forms.Cursors]::Help
   $healthTip.SetToolTip($dot, "$node : not checked")
+  $script:HealthTip = $healthTip
   $form.Controls.Add($dot)
   $script:HealthDots[$node] = $dot
   $nodeX += 16
@@ -1245,6 +1282,9 @@ function Get-UsqueLaneOn {
   try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
   if (-not $j.enabled) { return $false }
   foreach ($e in @($j.exits)) {
+    # Match the status strip: an exit only counts when it is healthy and alive,
+    # so one surviving process cannot make a dead lane look active.
+    if (-not $e -or -not $e.healthy) { continue }
     $ep = 0
     if ($e -and [int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
       $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
@@ -1289,8 +1329,12 @@ $script:UsqueBtn.Add_Click({
     Set-UsqueBtnStyle $false
     Start-Engine @('usque-stop') 'stop usque lane'
   } else {
+    $r = [Windows.Forms.MessageBox]::Show(
+      "Start the usque lane?`n`nThis stops the CloudflareWARP service (MASQUE over TCP/443), points the gateway at loopback proxies and keeps egress app-only. Any request in flight will fail.",
+      'OpenCode Unlimited WARP', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
     Set-UsqueBtnStyle $true
-    Start-Engine @('usque-pool') 'start usque lane (TCP/443 exits)'
+    Start-Engine @('usque-pool', '6', 'http2', '-SystemImpact') 'start usque lane (TCP/443 exits)'
   }
 })
 
@@ -1358,7 +1402,9 @@ $bCancel.Add_Click({
     Write-FailureRecord $label 'cancelled by user' (-1)
     $script:Dirty = $true
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
+    if ($label -match 'usque') { Stop-UsqueCleanup }
     Update-BusyUi
+    Update-UsqueToggle
   }
 })
 
@@ -1377,11 +1423,11 @@ $lblHint = New-Lbl 'Direct + gateway WARP models. Lane connects are app-only.' 1
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor
 
-$script:CurParent = New-Card 18 558 724 204
+$script:CurParent = New-Card 18 558 724 176
 New-Head 'OUTPUT' 14 8 100
 $txtOutput = New-Object System.Windows.Forms.TextBox
 $txtOutput.Multiline = $true; $txtOutput.ReadOnly = $true; $txtOutput.ScrollBars = 'Vertical'
-$txtOutput.Left = 14; $txtOutput.Top = 28; $txtOutput.Width = 696; $txtOutput.Height = 166
+$txtOutput.Left = 14; $txtOutput.Top = 28; $txtOutput.Width = 696; $txtOutput.Height = 138
 $txtOutput.BackColor = [System.Drawing.Color]::FromArgb(15, 17, 20)
 $txtOutput.ForeColor = [System.Drawing.Color]::FromArgb(200, 207, 216)
 $txtOutput.BorderStyle = 'None'
@@ -1397,6 +1443,7 @@ $script:CurParent.Controls.Add($txtOutput)
 $script:BusySince = [int64]0
 $script:BootRetryUntil = [int64]0
 $script:BootRetryLast = [int64]0
+$script:NotReadySince = [int64]0
 $script:AutoStartOff = $false
 
 # Match the full panel: the logon autostart opens this panel, not the gateway,
@@ -1407,8 +1454,20 @@ $script:AutoStartOff = $false
 function Maybe-StartGateway {
   if ($script:AutoStartOff) { return }
   if ($script:Runner) { return }
-  if ($script:GatewayState -eq 'up' -or $script:GatewayState -eq 'not ready') { return }
+  if ($script:GatewayState -eq 'up') { $script:NotReadySince = [int64]0; return }
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:GatewayState -eq 'not ready') {
+    # Alive but burning exits: give WARP time to register, then restart once
+    # instead of leaving the board at 503 forever.
+    if (-not $script:NotReadySince) { $script:NotReadySince = $now; return }
+    if (($now - $script:NotReadySince) -lt 180) { return }
+    $script:NotReadySince = [int64]0
+    $script:BootRetryLast = $now
+    Log 'startup: gateway stuck not ready for 180s; restarting'
+    Start-Engine @('restart') 'startup: restart stuck gateway'
+    return
+  }
+  $script:NotReadySince = [int64]0
   if ($script:BootRetryLast -and ($now - $script:BootRetryLast) -lt 60) { return }
   $script:BootRetryLast = $now
   Start-Engine @('start') 'startup: start gateway'
@@ -1487,6 +1546,7 @@ $form.Add_FormClosing({
     $script:BusyLabel = ''
     $script:BusyCmd = @()
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
+    if ($label -match 'usque') { Stop-UsqueCleanup }
   }
   if ($script:Probe) {
     try { $script:Probe.PS.Stop() } catch {}

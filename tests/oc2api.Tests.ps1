@@ -5294,10 +5294,40 @@ Describe 'WARP connection build' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Set-HealthDot'
     $p | Should Match '\$script:HealthDots'
-    $p | Should Match 'foreach \(\$node in @\(''warp'', ''egress'', ''gateway'', ''router'', ''session''\)\)'
+    $p | Should Match 'foreach \(\$node in @\(''lane'', ''egress'', ''gateway'', ''router'', ''session''\)\)'
     $p | Should Match 'function Update-Health'
     $p | Should Match 'LANE \$lane'
     $p | Should Match 'CLOSED'
+    $p | Should Match 'New-Card 18 558 724 176'
+    $p | Should Match 'usque \$\(\$r\.usque\)'
+  }
+  It 'blocks lane-owned verbs while the usque lane carries egress' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '\$laneOwned = @\(''fresh'', ''warp-fresh'''
+    $p | Should Match 'blocked: the usque lane owns egress'
+  }
+  It 'stops the usque lane when a usque run is cancelled' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Stop-UsqueCleanup'
+    $p | Should Match 'if \(\$label -match ''usque''\) \{ Stop-UsqueCleanup \}'
+    $p | Should Match 'usque-stop'
+  }
+  It 'restarts a gateway that stays not ready instead of serving 503 forever' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Maybe-StartGateway(?s).*?\n\}').Value
+    $fn | Should Match 'not ready'
+    $fn | Should Match 'stuck not ready for 180s'
+    $fn | Should Match 'Start-Engine @\(''restart''\)'
+  }
+  It 'does not treat a stderr warning on a zero exit as a failure' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $fn | Should Not Match 'ErrPos -gt 0'
+  }
+  It 'writes a good identity when a probe returns no ip' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Get-AppIdentity(?s).*?\n\}').Value
+    $fn | Should Match 'if \(-not \$ip'
   }
 
   It 'audits scope and marks cancelled runs dirty' {
@@ -5422,7 +5452,9 @@ Describe 'WARP connection build' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match "lane-connect', 'warp', '-AppOnly'"
     $p | Should Match "lane-connect', 'wgcf'"
-    $p | Should Not Match '-SystemImpact'
+    $p | Should Not Match "lane-connect'[^\r\n]*-SystemImpact"
+    # Only the usque lane touches the system; connect buttons stay app-only.
+    $p | Should Match "usque-pool', '6', 'http2', '-SystemImpact'"
     # A healthy gateway must refresh the lane timestamp on every probe, or the
     # lane turns DEGRADED after five minutes of uninterrupted healthy service.
     $fn = [regex]::Match($p, 'function Update-Health(?s).*?\n\}').Value
