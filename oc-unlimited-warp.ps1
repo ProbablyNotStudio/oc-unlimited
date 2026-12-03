@@ -401,14 +401,21 @@ function Update-Health {
   $key = 'local-test-key'
   try { $key = [string](Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json).server_keys[0] } catch {}
 
-  # The lane dot answers "is there egress": usque carrying counts as healthy,
-  # and a Disconnected WARP client is only a warning when nothing else carries.
+  # The lane dot answers "is there egress": usque carrying counts as healthy, a
+  # configured lane with live but unhealthy exits is amber, and a Disconnected
+  # WARP client is only a warning when nothing else carries.
   $warpState = if ([string]$script:Health['warp']) { [string]$script:Health['warp'] } else { 'unknown' }
-  $usqueOn = Get-UsqueLaneOn
-  $laneDot = if ($usqueOn) { 'ok' } elseif ($warpState -eq 'Connected') { 'ok' } elseif ($warpState -eq 'Disconnected') { 'warn' } else { 'unknown' }
+  $uq = Get-UsqueLaneInfo
+  $laneDot = if ($uq.Enabled -and $uq.Alive -gt 0) {
+      if ($uq.Healthy -gt 0) { 'ok' } else { 'warn' }
+    } elseif ($uq.Enabled) { 'warn' }
+    elseif ($warpState -eq 'Connected') { 'ok' }
+    elseif ($warpState -eq 'Disconnected') { 'warn' }
+    else { 'unknown' }
   Set-HealthDot 'lane' $laneDot
   if ($script:HealthTip) {
-    $script:HealthTip.SetToolTip($script:HealthDots['lane'], ('lane : usque ' + $(if ($usqueOn) { 'on' } else { 'off' }) + ', WARP ' + $warpState))
+    $usqueText = if ($uq.Enabled) { "on $($uq.Healthy)/$($uq.Total) h, $($uq.Alive) alive" } else { 'off' }
+    $script:HealthTip.SetToolTip($script:HealthDots['lane'], ('lane : usque ' + $usqueText + ', WARP ' + $warpState))
   }
 
   Set-HealthDot 'egress' $(if ($script:EgressIp) { 'ok' } else { 'unknown' })
@@ -467,7 +474,7 @@ function Start-Engine([string[]]$CmdArgs, [string]$Label, [switch]$KeepOutput, [
     'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory',
     'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup',
     'wgcf-setup', 'lane-connect')
-  if ($CmdArgs -and $CmdArgs.Count -gt 0 -and $laneOwned -contains [string]$CmdArgs[0] -and (Get-UsqueLaneOn)) {
+  if ($CmdArgs -and $CmdArgs.Count -gt 0 -and $laneOwned -contains [string]$CmdArgs[0] -and (Get-UsqueLaneInfo).Enabled) {
     $msg = 'blocked: the usque lane owns egress - stop it before rotating WARP/wgcf'
     $txtOutput.AppendText($msg + "`r`n")
     $lblHint.Text = $msg
@@ -533,6 +540,7 @@ function Add-RunnerText([string]$Path, [string]$PosKey) {
 function Finish-Runner {
   if (-not $script:Runner) { return }
   $r = $script:Runner
+  $cmd0 = if ($script:BusyCmd.Count -gt 0) { [string]$script:BusyCmd[0] } else { '' }
   Add-RunnerText $r.Out 'OutPos'
   Add-RunnerText $r.Err 'ErrPos'
   $code = Get-RunnerExit $r
@@ -552,6 +560,9 @@ function Finish-Runner {
   } else {
     $script:FailureHint = ''
   }
+  # An intentional usque start/stop stops CloudflareWARP, which moves the
+  # default route. Re-baseline instead of raising the system-edit alarm.
+  if ($cmd0 -eq 'usque-pool' -or $cmd0 -eq 'usque-stop') { $script:PurityBase = $null }
   Assert-Purity
   $then = $script:Then
   $script:Then = $null
@@ -850,20 +861,11 @@ function Start-StatusProbe {
         } catch { $gw = 'down' }
       }
     } catch {}
-    $ip = ''
-    try {
-      # The identity must follow the app-only WARP /64, not the host's home IP.
-      $trace = & curl.exe -s -x http://127.0.0.1:40000 --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
-      foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
-      if (-not $ip) {
-        $trace = & curl.exe -s --noproxy '*' --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
-        foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
-      }
-    } catch {}
     # usque is the app-only lane: enabled in state AND its exits are alive.
     $usque = 'off'
     $usqueLive = 0
     $usqueTotal = 0
+    $usquePort = 0
     try {
       if (Test-Path -LiteralPath $usqueFile) {
         $uq = Get-Content -LiteralPath $usqueFile -Raw | ConvertFrom-Json
@@ -873,12 +875,30 @@ function Start-StatusProbe {
           $alive = @{}
           foreach ($pr in @(Get-Process -Name 'usque' -ErrorAction SilentlyContinue)) { $alive[[int]$pr.Id] = $true }
           foreach ($ex in $exits) {
-            if ($ex.healthy -and $alive.ContainsKey([int]$ex.pid)) { $usqueLive++ }
+            if ($ex.healthy -and $alive.ContainsKey([int]$ex.pid)) {
+              $usqueLive++
+              if ($usquePort -eq 0 -and [int]$ex.port -gt 0) { $usquePort = [int]$ex.port }
+            }
           }
           $usque = if ($usqueLive -gt 0) { "on $usqueLive/$usqueTotal" } else { 'starting' }
         }
       }
     } catch { $usque = 'error' }
+    $ip = ''
+    try {
+      # The identity must follow the lane that actually owns egress: a usque
+      # exit's /64 when the lane is on, else the app-only WARP proxy, else host.
+      if ($usquePort -gt 0) {
+        $trace = & curl.exe -s --socks5-hostname ('127.0.0.1:' + $usquePort) --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+      } else {
+        $trace = & curl.exe -s -x http://127.0.0.1:40000 --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+      }
+      foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
+      if (-not $ip) {
+        $trace = & curl.exe -s --noproxy '*' --connect-timeout 2 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>$null
+        foreach ($ln in @($trace)) { if ([string]$ln -match '^ip=(.+)$') { $ip = [string]$Matches[1].Trim(); break } }
+      }
+    } catch {}
     [pscustomobject]@{ warp = $warp; wgcf = $wgcf; usque = $usque; active = $active; gateway = $gw; ip = $ip }
   })
   $null = $ps.AddArgument($cli)
@@ -1277,21 +1297,129 @@ function Test-PanelElevated {
 }
 
 function Get-UsqueLaneOn {
+  # Match the engine guard: configured + any live exit. Healthy is a separate
+  # signal (the strip and dot show it), not the ownership test - a pid that is
+  # alive still owns the loopback port the gateway is pointed at.
   $p = Join-Path $root 'usque-pool.json'
   if (-not (Test-Path -LiteralPath $p)) { return $false }
   try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
   if (-not $j.enabled) { return $false }
   foreach ($e in @($j.exits)) {
-    # Match the status strip: an exit only counts when it is healthy and alive,
-    # so one surviving process cannot make a dead lane look active.
-    if (-not $e -or -not $e.healthy) { continue }
+    if (-not $e) { continue }
     $ep = 0
-    if ($e -and [int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
+    if ([int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
       $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
       if ($proc -and $proc.ProcessName -eq 'usque') { return $true }
     }
   }
   return $false
+}
+
+function Get-UsqueLaneInfo {
+  $nowSec = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:UsqueInfoCache -and $script:UsqueInfoAt -and ($nowSec - [int64]$script:UsqueInfoAt) -lt 2) { return $script:UsqueInfoCache }
+  $info = [pscustomobject]@{ Configured = $false; Enabled = $false; Auto = $false; Target = 6; Mode = 'http2'; Alive = 0; Healthy = 0; Total = 0 }
+  $p = Join-Path $root 'usque-pool.json'
+  if (-not (Test-Path -LiteralPath $p)) { $script:UsqueInfoCache = $info; $script:UsqueInfoAt = $nowSec; return $info }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $script:UsqueInfoCache = $info; $script:UsqueInfoAt = $nowSec; return $info }
+  $info.Configured = $true
+  $info.Enabled = [bool]$j.enabled
+  $info.Auto = [bool]$j.auto
+  if ($j.PSObject.Properties['target_count'] -and [int]$j.target_count -gt 0) { $info.Target = [int]$j.target_count }
+  elseif ($j.PSObject.Properties['count'] -and [int]$j.count -gt 0) { $info.Target = [int]$j.count }
+  if ($j.mode) { $info.Mode = [string]$j.mode }
+  $exits = @($j.exits)
+  $info.Total = $exits.Count
+  foreach ($e in $exits) {
+    if (-not $e) { continue }
+    $ep = 0
+    if ([int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
+      $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
+      if ($proc -and $proc.ProcessName -eq 'usque') {
+        $info.Alive++
+        if ($e.healthy) { $info.Healthy++ }
+      }
+    }
+  }
+  $script:UsqueInfoCache = $info
+  $script:UsqueInfoAt = $nowSec
+  return $info
+}
+
+# Lane maintenance and rebuild run as detached children so the panel's single
+# runner stays free for operator commands. A maintain pass never restarts the
+# gateway and skips busy exits, so this cannot truncate an opencode stream.
+function Start-UsqueDetached([string[]]$CmdArgs, [string]$Tag) {
+  if (-not (Test-PanelElevated)) { return $false }
+  if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
+  $logDir = Join-Path $root 'wgcf-accounts\logs'
+  try { if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } } catch {}
+  $stem = Join-Path $logDir ('usque-' + $Tag)
+  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $manager + '"')) + @($CmdArgs)
+  try {
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -PassThru `
+          -RedirectStandardOutput ($stem + '.out') -RedirectStandardError ($stem + '.err')
+    Write-PanelLogLine ("USQUE $Tag started pid=$($p.Id): $($CmdArgs -join ' ')")
+    return $true
+  } catch {
+    Write-PanelLogLine ("USQUE $Tag launch failed: " + $_.Exception.Message)
+    return $false
+  }
+}
+
+$script:UsqueRebuildAt = [int64]0
+$script:UsqueMaintainAt = [int64]0
+$script:UsqueMaintSpawnAt = [int64]0
+
+# After a reboot or crash the state still says enabled+auto but every pid is
+# dead, and the gateway would boot on dead loopback proxies. Rebuild the lane
+# before the gateway serves; usque-pool honours the stored count and mode.
+function Maybe-RebuildUsqueLane {
+  if (-not (Test-PanelElevated)) { return }
+  if ($script:Runner) { return }
+  $info = Get-UsqueLaneInfo
+  if (-not $info.Configured -or -not $info.Enabled -or -not $info.Auto) { return }
+  if ($info.Alive -gt 0) { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:UsqueRebuildAt -and ($now - $script:UsqueRebuildAt) -lt 180) { return }
+  $script:UsqueRebuildAt = $now
+  Log 'usque: lane enabled but no exit is alive; rebuilding'
+  [void](Start-UsqueDetached @('usque-pool', [string]$info.Target, [string]$info.Mode, '-SystemImpact') 'rebuild')
+}
+
+# One rotation per engine tick keeps a full cycle at rotate_minutes instead of
+# two or three times that. Detached, so no modal "command is still running".
+function Maybe-MaintainUsqueLane {
+  if ($script:Runner) { return }
+  $info = Get-UsqueLaneInfo
+  if (-not $info.Enabled -or $info.Alive -eq 0) { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  # Re-read the state cheaply at most every 30s; spawning a child on every 1s
+  # timer tick would be wasteful.
+  if ($script:UsqueMaintainAt -and ($now - $script:UsqueMaintainAt) -lt 30) { return }
+  $script:UsqueMaintainAt = $now
+  $tick = 180
+  $last = [int64]0
+  try {
+    $j = Get-Content -LiteralPath (Join-Path $root 'usque-pool.json') -Raw | ConvertFrom-Json
+    $rm = if ($j.PSObject.Properties['rotate_minutes']) { [int]$j.rotate_minutes } else { 15 }
+    $n = if ($info.Total -gt 0) { $info.Total } else { 1 }
+    if ($rm -gt 0) { $tick = [int][Math]::Ceiling(($rm * 60) / $n) }
+    else { $tick = 300 }
+    if ($j.PSObject.Properties['last_rotate']) { try { $last = [int64]$j.last_rotate } catch { $last = 0 } }
+  } catch {}
+  if ($tick -lt 60) { $tick = 60 }
+  # Spawn only when a rotation is actually due, measured from the real last
+  # rotate so the engine's own spacing gate is always open. A fixed 180s timer
+  # drifted against the engine clock and made every second pass skip, stretching
+  # the full cycle to ~30 min. Also reconcile a dead/unhealthy exit promptly.
+  $due = ($last -le 0 -or ($now - $last) -ge $tick)
+  $needReconcile = ($info.Alive -lt $info.Total) -or ($info.Healthy -lt $info.Alive)
+  if (-not $due -and -not $needReconcile) { return }
+  # Hard floor so a persistently unhealthy exit cannot cause a spawn storm.
+  if ($script:UsqueMaintSpawnAt -and ($now - $script:UsqueMaintSpawnAt) -lt 120) { return }
+  $script:UsqueMaintSpawnAt = $now
+  [void](Start-UsqueDetached @('usque-maintain') 'maintain')
 }
 
 function Set-UsqueBtnStyle([bool]$On) {
@@ -1333,8 +1461,11 @@ $script:UsqueBtn.Add_Click({
       "Start the usque lane?`n`nThis stops the CloudflareWARP service (MASQUE over TCP/443), points the gateway at loopback proxies and keeps egress app-only. Any request in flight will fail.",
       'OpenCode Unlimited WARP', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
     if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $li = Get-UsqueLaneInfo
+    $n = if ($li.Target -gt 0) { [string]$li.Target } else { '6' }
+    $mode = if ($li.Mode) { [string]$li.Mode } else { 'http2' }
     Set-UsqueBtnStyle $true
-    Start-Engine @('usque-pool', '6', 'http2', '-SystemImpact') 'start usque lane (TCP/443 exits)'
+    Start-Engine @('usque-pool', $n, $mode, '-SystemImpact') 'start usque lane (TCP/443 exits)'
   }
 })
 
@@ -1392,6 +1523,7 @@ $bCancel = New-Btn 'Cancel' 580 34 130 28 'danger'
 $bCancel.Add_Click({
   if ($script:Runner) {
     $label = [string]$script:BusyLabel
+    $cmd0 = if ($script:BusyCmd.Count -gt 0) { [string]$script:BusyCmd[0] } else { '' }
     Remove-Runner $script:Runner
     $script:Runner = $null
     $script:BusyLabel = ''
@@ -1402,7 +1534,7 @@ $bCancel.Add_Click({
     Write-FailureRecord $label 'cancelled by user' (-1)
     $script:Dirty = $true
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
-    if ($label -match 'usque') { Stop-UsqueCleanup }
+    if ($cmd0 -eq 'usque-pool' -or $cmd0 -eq 'usque-stop') { Stop-UsqueCleanup }
     Update-BusyUi
     Update-UsqueToggle
   }
@@ -1457,6 +1589,10 @@ function Maybe-StartGateway {
   if ($script:GatewayState -eq 'up') { $script:NotReadySince = [int64]0; return }
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if ($script:GatewayState -eq 'not ready') {
+    # A configured usque lane with no live exit is on dead loopback proxies;
+    # restarting the gateway cannot repair that. Let the lane rebuild own it.
+    $li = Get-UsqueLaneInfo
+    if ($li.Enabled -and $li.Alive -eq 0) { $script:NotReadySince = $now; return }
     # Alive but burning exits: give WARP time to register, then restart once
     # instead of leaving the board at 503 forever.
     if (-not $script:NotReadySince) { $script:NotReadySince = $now; return }
@@ -1504,6 +1640,8 @@ $timer.Add_Tick({
     if (Runner-Done) { Finish-Runner } else { Update-BusyUi }
   }
   Poll-StatusProbe
+  Maybe-RebuildUsqueLane
+  Maybe-MaintainUsqueLane
   Maybe-StartGateway
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if ($now -ge ($script:StatusLastAt + $script:StatusIntervalSec)) {
@@ -1541,12 +1679,13 @@ $form.Add_FormClosing({
   $timer.Stop()
   if ($script:Runner) {
     $label = [string]$script:BusyLabel
+    $cmd0 = if ($script:BusyCmd.Count -gt 0) { [string]$script:BusyCmd[0] } else { '' }
     Remove-Runner $script:Runner
     $script:Runner = $null
     $script:BusyLabel = ''
     $script:BusyCmd = @()
     if ($label -match 'fresh|rotation|wgcf|connect') { Stop-TunnelCleanup }
-    if ($label -match 'usque') { Stop-UsqueCleanup }
+    if ($cmd0 -eq 'usque-pool' -or $cmd0 -eq 'usque-stop') { Stop-UsqueCleanup }
   }
   if ($script:Probe) {
     try { $script:Probe.PS.Stop() } catch {}
@@ -1560,6 +1699,7 @@ $form.Add_FormClosing({
 })
 $txtOutput.AppendText("WARP Connection ready. Direct opencode/<model> and gateway opencode-unlimited/<model> available.`r`n")
 Start-StatusProbe
+Maybe-RebuildUsqueLane
 Maybe-StartGateway
 # Application.Run keeps the message loop alive after Hide(); ShowDialog would
 # return as soon as the form is hidden and take the whole panel down with it.

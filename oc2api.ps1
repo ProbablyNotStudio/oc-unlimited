@@ -7264,11 +7264,11 @@ $script:UsqueAutoCooldownSec = 600
 # already burned is refreshed before the whole fleet sits in its cooldown.
 # 0 disables timed rotation; usque-replace still works by hand.
 $script:UsqueRotateMinutes = 15
-# Transport for each exit. 'l4' opens one HTTP/3 CONNECT stream per client
+# Transport for each exit. 'http2' (TCP/443) works on networks that drop QUIC
+# and is the safe default here. 'l4' opens one HTTP/3 CONNECT stream per client
 # connection: no userspace TCP/IP stack and no idle tunnel for Cloudflare to
-# time out, and it starts ~3x faster than http2 in local measurements. 'http2'
-# (TCP/443) is kept as an automatic fallback for networks that drop QUIC.
-$script:UsqueExitMode = 'l4'
+# time out, and it starts ~3x faster, but it needs UDP/443 to stay open.
+$script:UsqueExitMode = 'http2'
 $script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
 # Standby pool: pre-registered identities ready to swap in so a rotation never
 # pays an 8 s registration inside the swap window. Pressure rotation reacts to a
@@ -7812,7 +7812,7 @@ function Test-UsqueUpstreamPressure {
   if (-not $text) { return $false }
   $cutoff = [DateTimeOffset]::Now.AddSeconds(-1 * $WindowSeconds)
   foreach ($line in ($text -split "`n")) {
-    if ($line -notmatch 'FreeUsageLimitError|"status":429|"status":403') { continue }
+    if ($line -notmatch 'FreeUsageLimitError|"status":(429|403|503)|"outcome":"error"') { continue }
     $when = $null
     if ($line -match '"time":"([^"]+)"') { try { $when = [DateTimeOffset]::Parse($Matches[1]) } catch { $when = $null } }
     if ($when -and $when -lt $cutoff) { continue }
@@ -8224,6 +8224,20 @@ function Start-UsquePool {
     return $false
   }
 
+  # The gateway's own userspace WARP pool outranks config.json.proxies. If it is
+  # enabled, the loopback lane never carries egress on a default config unless
+  # the pool is paused first. Abort rather than serve a lane that cannot route.
+  $warpPoolWasOn = Get-GatewayWarpEnabled
+  $poolSuspended = $false
+  if ($warpPoolWasOn) {
+    $sus = Suspend-GatewayWarpPoolForLane
+    if ($sus -eq 'n/a') {
+      Write-Err 'usque pool: could not pause the gateway WARP pool; the loopback lane cannot own egress'
+      return $false
+    }
+    $poolSuspended = $true
+  }
+
   if (-not (Test-Path -LiteralPath $script:UsqueAccountsDir)) { New-Item -ItemType Directory -Force -Path $script:UsqueAccountsDir | Out-Null }
   $logDir = Join-Path $script:UsqueAccountsDir 'logs'
   if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
@@ -8397,10 +8411,11 @@ function Start-UsquePool {
     Stop-UsqueProcesses -Exits $old -Keep $keep
 
     $proxyLines = ConvertTo-UsqueProxyLines -Exits $healthy
-    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $proxyLines)) { throw 'could not write gateway proxies' }
-
-    Write-Info 'restarting gateway on the usque proxies...'
-    if (-not (Restart-GatewayForProxies -Wanted @($proxyLines).Count)) { throw 'gateway did not adopt the usque proxies' }
+    if (@($proxyLines).Count -eq 0) { throw 'no healthy usque proxies to publish' }
+    Write-Info 'adopting the usque proxies on the gateway...'
+    # Hot reload first: a lane start must not truncate an in-flight opencode
+    # stream. Restart-GatewayForProxies is only the fallback inside Apply.
+    if (-not (Apply-GatewayProxies -ProxyLines @($proxyLines))) { throw 'gateway did not adopt the usque proxies' }
     # Start-Gateway repairs a lane whose exits are gone. If that repair fired, the
     # marker is disabled and the gateway is serving the old proxies - never call
     # that a working lane.
@@ -8413,6 +8428,7 @@ function Start-UsquePool {
     try { Stop-UsqueProcesses -Exits (@($exits) + @($started | ForEach-Object { [pscustomobject]@{ pid = $_.Id } })) } catch {}
     try { Stop-Gateway | Out-Null } catch {}
     try { if ($prevSnapshot) { Restore-GatewayProxies -ConfigPath $config -Snapshot $prevSnapshot | Out-Null } } catch {}
+    if ($poolSuspended) { try { [void](Resume-GatewayWarpPoolAfterLane) } catch {} }
     try {
       Write-UsqueState -State ([pscustomobject]@{
         enabled = $false; auto = $true; count = 0; exits = @(); prev = $prevSnapshot
@@ -8773,11 +8789,49 @@ function Remove-UsqueDuplicateExits {
   $st | Add-Member -NotePropertyName count -NotePropertyValue @($st.exits).Count -Force
   Write-UsqueState -State $st
   $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
-  if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-    if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count) }
-    else { Write-Warn '  append: gateway did not adopt the proxy list after retiring duplicates' }
+  if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) {
+    Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count)
+  } else {
+    Write-Warn '  append: gateway did not adopt the proxy list after retiring duplicates'
   }
   return $drop.Count
+}
+
+# The lane owns config.json.proxies whenever the state says enabled, even if
+# every exit pid died. Rotation guards must key on that intent so a dead fleet
+# cannot be swapped out from under the gateway without an explicit usque-stop.
+function Test-UsqueLaneConfigured {
+  $st = Read-UsqueState
+  return [bool]($st -and [bool]$st.enabled)
+}
+
+# Replace/append writes a scratch config and its .out/.err per attempt, and
+# nothing else deletes them. Sweep the ones no live exit references and that are
+# older than the retention window so a real rotation cadence does not grow the
+# directory without bound.
+function Remove-UsqueScratch {
+  param([int]$KeepHours = 6)
+  try {
+    $st = Read-UsqueState
+    $keep = @()
+    if ($st) { $keep = @($st.exits | Where-Object { $_ -and $_.config } | ForEach-Object { [IO.Path]::GetFileName([string]$_.config) }) }
+    $cut = (Get-Date).AddHours(-1 * [Math]::Max(1, $KeepHours))
+    $dir = $script:UsqueAccountsDir
+    if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+    $removed = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object {
+      $_.Extension -eq '.json' -and $_.Name -match '^exit-(replace|append)-' -and ($keep -notcontains $_.Name) -and $_.LastWriteTime -lt $cut
+    })) {
+      $stem = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+      try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch {}
+      $logDir = Join-Path $dir 'logs'
+      foreach ($ext in @('.out', '.err')) {
+        $lp = Join-Path $logDir ($stem + $ext)
+        if (Test-Path -LiteralPath $lp) { try { Remove-Item -LiteralPath $lp -Force -ErrorAction Stop } catch {} }
+      }
+    }
+    return $removed
+  } catch { return 0 }
 }
 
 # Keep the running lane honest without rebuilding it: bring back dead exits on
@@ -9015,15 +9069,14 @@ function Invoke-UsqueMaintain {
       if ($missing.Count -gt 0) {
         Write-Info ('  gateway proxy list is missing {0} healthy exit(s); refreshing' -f $missing.Count)
         $lines = ConvertTo-UsqueProxyLines -Exits @($st2.exits | Where-Object { $wantPorts -contains [int]$_.port })
-        if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-          if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok 'gateway ready on the refreshed proxy list' }
-          else { Write-Warn 'gateway did not adopt the refreshed proxy list' }
-        }
+        if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) { Write-Ok 'gateway ready on the refreshed proxy list' }
+        else { Write-Warn 'gateway did not adopt the refreshed proxy list' }
       }
     }
     # Refill after the swap, never before it: the pool exists to make the next
     # rotation fast, and one enrollment per pass keeps upstream rate limits calm.
     if ($st2 -and [bool]$st2.enabled) { Invoke-UsqueStandbyRefill | Out-Null }
+    try { [void](Remove-UsqueScratch) } catch {}
     return $true
   } catch {
     Write-Warn ('usque maintenance failed: ' + $_.Exception.Message)
@@ -9990,14 +10043,17 @@ function Stop-UsquePool {
   $restored = $false
   if ($state.prev -and $null -ne $state.prev.proxies) {
     try {
-      [void](Restore-GatewayProxies -ConfigPath $config -Snapshot $state.prev)
-      $restored = $true
+      $applied = Apply-GatewayProxies -ProxyLines @($state.prev.proxies) -ProxyFile ([string]$state.prev.proxyfile)
+      if ($applied) { $restored = $true }
+      else { Write-Warn 'usque stop: gateway did not adopt the restored proxy list' }
     } catch { Write-Warn ('could not restore gateway proxies: ' + $_.Exception.Message) }
   }
 
-  if ($gatewayWasRunning -or (Get-GatewayPid)) {
-    # The gateway reads its proxy list only at startup, so a restored config
-    # needs a real restart; poll until it serves the restored count.
+  # The lane may have paused the gateway's userspace WARP pool. Restore it only
+  # after the proxy list is back; this can itself restart the gateway.
+  try { [void](Resume-GatewayWarpPoolAfterLane) } catch {}
+
+  if (-not $restored -and ($gatewayWasRunning -or (Get-GatewayPid))) {
     $wanted = 0
     if ($state.prev -and $null -ne $state.prev.proxies) { $wanted = @($state.prev.proxies).Count }
     if (-not (Restart-GatewayForProxies -Wanted $wanted)) {
@@ -10429,7 +10485,7 @@ $usqueOwnedCmds = @('fresh', 'warp-fresh', 'warp-force', 'disconnect', 'wgcf-fre
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
-if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and (Test-UsqueLaneActive)) {
+if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and ((Test-UsqueLaneActive) -or (Test-UsqueLaneConfigured))) {
   Write-Err 'usque lane is active; run "oc2api.ps1 usque-stop" before rotating WARP/wgcf'
   exit 3
 }

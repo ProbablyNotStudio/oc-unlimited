@@ -4220,9 +4220,9 @@ Describe 'Usque transport selection' {
     (@(Get-UsqueExitModeChain -Mode 'bogus') -join ',') | Should Be 'http2'
   }
 
-  It 'defaults the lane to l4 and exposes usque-mode' {
+  It 'defaults the lane to http2 and exposes usque-mode' {
     $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
-    $oc | Should Match "UsqueExitMode = 'l4'"
+    $oc | Should Match "UsqueExitMode = 'http2'"
     $oc | Should Match "'usque-mode'"
     $oc | Should Match 'usque-mode <l4\|http2>'
   }
@@ -4818,22 +4818,23 @@ Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
     $body.Length | Should BeGreaterThan 200
     $body | Should Not Match 'Stop-Gateway \| Out-Null'
   }
-  It 'retires duplicates and stops the lane through the verifying restart' {
+  It 'retires duplicates and stops the lane through the hot-reload path' {
     $ocDedupe = Get-Content -LiteralPath (Get-Command Remove-UsqueDuplicateExits).ScriptBlock.File -Raw
     $dedupeBody = [regex]::Match($ocDedupe, '(?s)function Remove-UsqueDuplicateExits \{.*?\n\}').Value
     $dedupeBody.Length | Should BeGreaterThan 200
-    $dedupeBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
+    $dedupeBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$lines\)'
     $ocStop = Get-Content -LiteralPath (Get-Command Stop-UsquePool).ScriptBlock.File -Raw
     $stopBody = [regex]::Match($ocStop, '(?s)function Stop-UsquePool \{.*?\n\}').Value
     $stopBody.Length | Should BeGreaterThan 200
+    $stopBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$state\.prev\.proxies\)'
     $stopBody | Should Match 'Restart-GatewayForProxies -Wanted \$wanted'
     $stopBody | Should Match 'gateway did not come back on the restored proxy list'
   }
-  It 'builds the pool through the verifying restart' {
+  It 'builds the pool through the hot-reload path' {
     $ocPool = Get-Content -LiteralPath (Get-Command Start-UsquePool).ScriptBlock.File -Raw
     $poolBody = [regex]::Match($ocPool, '(?s)function Start-UsquePool \{.*?\n\}').Value
     $poolBody.Length | Should BeGreaterThan 200
-    $poolBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$proxyLines\)\.Count'
+    $poolBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$proxyLines\)'
     $poolBody | Should Match "gateway did not adopt the usque proxies"
   }
 }
@@ -5309,7 +5310,7 @@ Describe 'WARP connection build' {
   It 'stops the usque lane when a usque run is cancelled' {
     $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
     $p | Should Match 'function Stop-UsqueCleanup'
-    $p | Should Match 'if \(\$label -match ''usque''\) \{ Stop-UsqueCleanup \}'
+    $p | Should Match "if \(\`$cmd0 -eq 'usque-pool' -or \`$cmd0 -eq 'usque-stop'\) \{ Stop-UsqueCleanup \}"
     $p | Should Match 'usque-stop'
   }
   It 'restarts a gateway that stays not ready instead of serving 503 forever' {
@@ -5454,7 +5455,7 @@ Describe 'WARP connection build' {
     $p | Should Match "lane-connect', 'wgcf'"
     $p | Should Not Match "lane-connect'[^\r\n]*-SystemImpact"
     # Only the usque lane touches the system; connect buttons stay app-only.
-    $p | Should Match "usque-pool', '6', 'http2', '-SystemImpact'"
+    $p | Should Match "usque-pool', \`$n, \`$mode, '-SystemImpact'"
     # A healthy gateway must refresh the lane timestamp on every probe, or the
     # lane turns DEGRADED after five minutes of uninterrupted healthy service.
     $fn = [regex]::Match($p, 'function Update-Health(?s).*?\n\}').Value

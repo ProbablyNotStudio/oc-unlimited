@@ -1,3 +1,15 @@
+## v1.13.100 - 2026-12-03
+
+- **Lane start is self-contained.** Starting usque now pauses the gateway's own WARP pool first (the pool outranks `config.json.proxies`); if the pool cannot be paused it aborts instead of serving a loopback lane that cannot route. Stop restores the proxy list, then resumes the pool.
+- **Rotation stops restarting the gateway.** Pool build, duplicate retire, proxy refresh, and stop now adopt the new list via the CSRF hot reload (`Apply-GatewayProxies`), with a restart only as fallback. An in-flight opencode stream is no longer truncated by a lane change.
+- **Rotation never cuts a live stream.** Maintain skips busy exits (established connection within 20 min) and every rotation passes `-DeferIfBusy`, so a busy exit is left for the next pass even on the deferred path.
+- **Dead fleet cannot be rotated out from under the gateway.** A configured lane with every pid dead (`Test-UsqueLaneConfigured`) still blocks WARP/wgcf rotation; only `usque-stop` releases it. The panel's stuck-gateway restart no longer churns while the lane owns egress but is rebuilding.
+- **Rotation cadence actually holds.** The panel's maintain tick is gated on the real `last_rotate` (30 s read throttle, 120 s spawn floor) instead of a fixed 180 s timer, which drifted and made every second pass skip (~30 min full cycle); one exit still rotates per pass with no gateway restart. The panel rebuilds a configured+auto lane with no live exit before the gateway serves.
+- **Unbounded scratch kept in check.** `Remove-UsqueScratch` prunes `exit-replace-*`/`exit-append-*` configs and their `.out/.err` older than 6 h that no live exit references.
+- **Pressure + transport.** The pressure matcher now also catches `503` and `"outcome":"error"`; the default exit transport is `http2` (the `l4` SOCKS path is broken on this network).
+- **UI truth.** The lane dot is green only when a healthy usque exit carries, amber when the lane is live but no exit is healthy; the usque tooltip shows `on H/T h, A alive`. Start uses the stored target/mode; Cancel/close runs `usque-stop` only for `usque-pool`/`usque-stop` runs (no over-broad `usque` match).
+- Verified: Pester 535/535, gateway `ready:true` proxies 5/5, live completion `OK`, five distinct `/64` exits, no gateway restart on proxy adoption.
+
 ## v1.13.99 - 2026-12-03
 
 - **Dead usque button fixed.** The Usque Lane start now passes `usque-pool 6 http2 -SystemImpact` after a confirm, so it actually starts instead of exiting 3 under the app-only guard; `http2` avoids the broken `l4` transport.
