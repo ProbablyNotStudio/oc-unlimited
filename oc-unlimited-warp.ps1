@@ -417,6 +417,7 @@ function Update-Health {
 
   $sessionOk = Test-Path -LiteralPath (Join-Path $root 'wgcf-accounts\test-session.json')
   Set-HealthDot 'session' $(if ($sessionOk) { 'ok' } else { 'warn' })
+  Update-UsqueToggle
 
   # Refresh on every healthy probe: recording only the first recovery leaves
   # the lane amber forever after five minutes of continuous healthy service.
@@ -523,6 +524,7 @@ function Finish-Runner {
   $script:BusyLabel = ''
   $script:BusyCmd = @()
   Update-BusyUi
+  Update-UsqueToggle
   if (-not $bad -and $then) {
     if ($then.KeepOutput) { Start-Engine @($then.CmdArgs) $then.Label -KeepOutput }
     else { Start-Engine @($then.CmdArgs) $then.Label }
@@ -1076,10 +1078,73 @@ $bGwStart.Add_Click({ $script:AutoStartOff = $false; Start-Engine @('start') 'st
 $bGwStop = New-Btn 'Stop Gateway' 240 250 110 26
 $bGwStop.Add_Click({ $script:AutoStartOff = $true; Start-Engine @('stop') 'stop gateway' })
 
+# Usque lane: MASQUE/HTTP-2 exits over TCP/443, the only egress on networks that
+# drop WireGuard UDP 2408. Mirrors the full panel: start sets auto=true (the
+# supervisor keeps it up), stop restores the proxy list and WARP.
+function Test-PanelElevated {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch { return $false }
+}
+
+function Get-UsqueLaneOn {
+  $p = Join-Path $root 'usque-pool.json'
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
+  if (-not $j.enabled) { return $false }
+  foreach ($e in @($j.exits)) {
+    $ep = 0
+    if ($e -and [int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
+      $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
+      if ($proc -and $proc.ProcessName -eq 'usque') { return $true }
+    }
+  }
+  return $false
+}
+
+function Set-UsqueBtnStyle([bool]$On) {
+  if (-not $script:UsqueBtn) { return }
+  $script:UsqueOn = $On
+  $script:UsqueBtn.Text = 'Usque Lane  ' + [char]0x25CF + ' ' + $(if ($On) { 'On' } else { 'Off' })
+  $script:UsqueBtn.ForeColor = if ($On) { [Drawing.Color]::FromArgb(80, 190, 110) } else { [Drawing.Color]::FromArgb(170, 172, 178) }
+  $script:UsqueBtn.BackColor = if ($On) { [Drawing.Color]::FromArgb(26, 48, 36) } else { [Drawing.Color]::FromArgb(40, 42, 46) }
+}
+
+function Update-UsqueToggle {
+  if (-not $script:UsqueBtn) { return }
+  $on = Get-UsqueLaneOn
+  if ($on -eq $script:UsqueOn) { return }
+  Set-UsqueBtnStyle $on
+}
+
+$script:UsqueOn = Get-UsqueLaneOn
+$script:UsqueBtn = New-Btn 'Usque Lane' 360 250 150 26
+Set-UsqueBtnStyle $script:UsqueOn
+$script:UsqueBtn.Add_Click({
+  # The lane stops/starts the CloudflareWARP service, so it needs the elevated
+  # panel (the logon task). Say why instead of failing inside the child.
+  if (-not (Test-PanelElevated)) {
+    [Windows.Forms.MessageBox]::Show('The usque lane stops and starts the CloudflareWARP service, so it needs the elevated panel (the logon task).', 'OpenCode Unlimited WARP')
+    return
+  }
+  if ($script:UsqueOn) {
+    $r = [Windows.Forms.MessageBox]::Show(
+      "Stop the usque lane, restore the proxy list and reconnect WARP?`n`nAny request in flight will fail.",
+      'OpenCode Unlimited WARP', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+    Set-UsqueBtnStyle $false
+    Start-Engine @('usque-stop') 'stop usque lane'
+  } else {
+    Set-UsqueBtnStyle $true
+    Start-Engine @('usque-pool') 'start usque lane (TCP/443 exits)'
+  }
+})
+
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
                           $bConnectWarp, $bConnectWgcf, $bWgcfUse, $bDiag, $bDisconnect, $bNewId, $bRotateRetry, $bPreflight,
-                          $bGwStart, $bGwStop)
+                          $bGwStart, $bGwStop, $script:UsqueBtn)
 
 $bCancel = New-Btn 'Cancel' 20 218 90 28
 $bCancel.Add_Click({

@@ -1,3 +1,8 @@
+## v1.13.95 - 2026-12-03
+
+- WARP panel gains a **Usque Lane** toggle (row under the gateway buttons), mirroring the full panel. On = `usque-pool` (MASQUE/HTTP-2 exits over TCP/443, the only egress when the network drops WireGuard UDP 2408); Off = `usque-stop` with a confirm, restoring the proxy list and WARP. The lamp reads live state from `usque-pool.json` plus the exit PIDs, refreshes after every command and on the 30s health tick, greys out while another command runs, and refuses on a non-elevated panel (the lane stops/starts the CloudflareWARP service).
+- Verified: panel relaunched, UIA finds the button at 360,250 in a 760x560 window; 3 click cycles (Pre-flight) show it greyed during the run and back to "Usque Lane ● Off"; panel log confirms the command; `Get-UsqueLaneOn` 5/5 (missing/disabled/wrong-process/dead-pid/no-exits).
+
 ## v1.13.94 - 2026-12-03
 
 - WARP panel now starts the gateway itself on launch, like the full panel. The logon autostart only opens the panel, so a reboot used to leave the gateway STOPPED until a manual click. It retries every 60s with no expiry, so a laptop opened offline still comes up on its own once WARP can register. **Stop Gateway** sets a flag that suppresses the auto-start until **Start Gateway** is pressed.
