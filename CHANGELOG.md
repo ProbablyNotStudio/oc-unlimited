@@ -1,3 +1,8 @@
+## v1.13.94 - 2026-12-03
+
+- WARP panel now starts the gateway itself on launch, like the full panel. The logon autostart only opens the panel, so a reboot used to leave the gateway STOPPED until a manual click. It retries every 60s with no expiry, so a laptop opened offline still comes up on its own once WARP can register. **Stop Gateway** sets a flag that suppresses the auto-start until **Start Gateway** is pressed.
+- Verified: panel relaunched, gateway spawned by the panel and `/healthz` ready in ~36s; 7/7 logic self-checks (down/gap/up/warming/manual-stop/busy).
+
 ## v1.13.93 - 2026-12-03
 
 - `oc2api.ps1 test` now exits non-zero on failure. `Test-Chat` returns `$true`/`$false`; the `test` verb exits `3` when the gateway is down, the request fails, or upstream errors. The panel's Test Model button (it reads exit code + stderr only) now shows red instead of a false green.

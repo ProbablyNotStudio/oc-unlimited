@@ -1072,9 +1072,9 @@ $bPreflight.Add_Click({ Start-Engine @('preflight') 'pre-flight checks' })
 
 # Gateway is manual on purpose: autostart must never bring it up.
 $bGwStart = New-Btn 'Start Gateway' 120 250 110 26
-$bGwStart.Add_Click({ Start-Engine @('start') 'start gateway' })
+$bGwStart.Add_Click({ $script:AutoStartOff = $false; Start-Engine @('start') 'start gateway' })
 $bGwStop = New-Btn 'Stop Gateway' 240 250 110 26
-$bGwStop.Add_Click({ Start-Engine @('stop') 'stop gateway' })
+$bGwStop.Add_Click({ $script:AutoStartOff = $true; Start-Engine @('stop') 'stop gateway' })
 
 # Cancel stays clickable while a command runs; everything else greys out.
 $script:ActionButtons = @($bTest, $bTestUnlimited, $bFresh, $bForce, $bWgcfFresh, $bWgcfReg,
@@ -1118,11 +1118,29 @@ $lblLane.ForeColor = [Drawing.Color]::FromArgb(160, 160, 165)
 
 $lblStatus = New-Lbl 'WARP: checking...' 20 282 720 22
 $lblStatus.Anchor = 'Top,Left,Right'
-$lblHint = New-Lbl 'Direct + gateway WARP models. Gateway is manual: use Start / Stop Gateway. Lane connects are app-only.' 20 304 720 20
+$lblHint = New-Lbl 'Direct + gateway WARP models. Gateway auto-starts with the panel; use Start / Stop to control it. Lane connects are app-only.' 20 304 720 20
 $lblHint.Anchor = 'Top,Left,Right'
 $script:HintIdle = $lblHint.Text
 $script:HintColor = $lblHint.ForeColor
 $script:BusySince = [int64]0
+$script:BootRetryUntil = [int64]0
+$script:BootRetryLast = [int64]0
+$script:AutoStartOff = $false
+
+# Match the full panel: the logon autostart opens this panel, not the gateway,
+# so bring the gateway up on launch. `start` is instant and idempotent; the
+# gateway is fail-closed, so an offline start just exits and the next tick
+# retries. No link test and no expiry: a laptop opened without a connection
+# still comes up on its own once WARP can register. Stop sets AutoStartOff.
+function Maybe-StartGateway {
+  if ($script:AutoStartOff) { return }
+  if ($script:Runner) { return }
+  if ($script:GatewayState -eq 'up' -or $script:GatewayState -eq 'not ready') { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:BootRetryLast -and ($now - $script:BootRetryLast) -lt 60) { return }
+  $script:BootRetryLast = $now
+  Start-Engine @('start') 'startup: start gateway'
+}
 
 function Update-BusyUi {
   if (-not $script:Runner) {
@@ -1165,6 +1183,7 @@ $timer.Add_Tick({
     if (Runner-Done) { Finish-Runner } else { Update-BusyUi }
   }
   Poll-StatusProbe
+  Maybe-StartGateway
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if ($now -ge ($script:StatusLastAt + $script:StatusIntervalSec)) {
     $script:StatusLastAt = $now
@@ -1219,6 +1238,7 @@ $form.Add_FormClosing({
 })
 $txtOutput.AppendText("WARP Connection ready. Direct opencode/<model> and gateway opencode-unlimited/<model> available.`r`n")
 Start-StatusProbe
+Maybe-StartGateway
 # Application.Run keeps the message loop alive after Hide(); ShowDialog would
 # return as soon as the form is hidden and take the whole panel down with it.
 [Windows.Forms.Application]::Run($form)
