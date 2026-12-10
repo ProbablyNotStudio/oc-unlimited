@@ -71,16 +71,14 @@ const RESET_CMD_BASE = process.env.OC_ROUTER_RESET_CMD ||
 // used to break ties between models that are equally available.
 const DEFAULT_CHAIN = [
   'deepseek-v4.1-flash-free',
-  'glm-5.3-flash-free',
   'mimo-v2.6-flash-free',
-  'minimax-m3.1-flash-free',
   'big-pickle',
   'nemotron-3.5-super-vl-free',
-  'longcat-2.5-free',
-  'beam-free',
-  'inkling-2-small-free',
+  'seaglass-alpha-free',
+  'muse-ember-1.1-free',
+  'subq-savant-1.4-free',
+  'flint-v1.1-free',
   'iceman-free',
-  'flint-40b-free',
   'nemotron-3.5-lightning-free',
   'hy4-flash-free'
 ]
@@ -91,10 +89,10 @@ const CHAIN = (process.env.OC_ROUTER_CHAIN || '')
 // models.txt is the shared free-model list reconciled with the live gateway by
 // models-sync. Reading it here keeps failover from walking into models the
 // gateway no longer exposes (a 400 protocol error ends the whole chain).
+const LIST_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'models.txt')
 function readModelList() {
   try {
-    const file = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'models.txt')
-    const list = fs.readFileSync(file, 'utf8')
+    const list = fs.readFileSync(LIST_FILE, 'utf8')
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s && !s.startsWith('#'))
@@ -102,13 +100,33 @@ function readModelList() {
   } catch {}
   return DEFAULT_CHAIN
 }
-const ORDER = CHAIN.length ? CHAIN : readModelList()
+let ORDER = CHAIN.length ? CHAIN : readModelList()
 
 // A cold start may have to walk past every exhausted model in the chain before
 // it finds an open one, so the default budget covers the whole list. Derive it
 // from the chain so adding a model can never silently drop one from failover;
 // an explicit OC_ROUTER_MAX_TRIES may still cap it below the chain length.
-const MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, ORDER.length, 1, ORDER.length)
+let MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, ORDER.length, 1, ORDER.length)
+
+// models-sync rewrites models.txt while this process may be running. Reload on
+// change so a retired id can never be retried until someone restarts the router.
+let listStamp = CHAIN.length ? 0 : listFileStamp()
+
+function listFileStamp() {
+  try { return fs.statSync(LIST_FILE).mtimeMs } catch { return 0 }
+}
+
+function refreshOrder() {
+  if (CHAIN.length) return
+  const stamp = listFileStamp()
+  if (!stamp || stamp === listStamp) return
+  listStamp = stamp
+  const list = readModelList()
+  if (!list.length) return
+  ORDER = list
+  MAX_TRIES = clampInt(process.env.OC_ROUTER_MAX_TRIES, ORDER.length, 1, ORDER.length)
+  logLine(`model list reloaded from models.txt (${ORDER.length} models)`)
+}
 
 const HOP = new Set([
   'host', 'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -557,6 +575,14 @@ async function routeChat(req, res, body) {
       lastText = detail
 
       if (kind === 'request') {
+        // A retired id left in the chain is a model problem, not a payload
+        // problem: the same request already answers on another model. Cool it
+        // and keep walking instead of bricking the client until a restart.
+        if (upstream.status === 404 && /not found in the upstream model catalog|model_not_found/i.test(detail)) {
+          markFail(model, 'missing', COOLDOWN_MAX_SEC)
+          logLine(`missing model ${model}: ${detail.slice(0, 160)}`)
+          continue
+        }
         // The payload is wrong, not the model. Hand the error back untouched.
         logLine(`request error ${upstream.status} from ${model}: ${detail.slice(0, 160)}`)
         res.statusCode = upstream.status
@@ -672,6 +698,7 @@ async function warmProbe() {
 }
 
 async function probe() {
+  refreshOrder()
   const json = process.argv.includes('--json')
   const rows = []
   for (const model of ORDER) {
@@ -697,6 +724,7 @@ async function probe() {
 
 function startServer() {
   const server = http.createServer((req, res) => {
+    refreshOrder()
     const url = new URL(req.url || '/', 'http://127.0.0.1')
 
     if (url.pathname === '/_router') { sendJson(res, 200, snapshot()); return }

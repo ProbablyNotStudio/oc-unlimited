@@ -105,6 +105,13 @@ function startStub(port) {
       }))
       return
     }
+    if (model === 'delta-free' && /RETIRED/.test(body.toString('utf8'))) {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        error: { message: 'model "retired-free" was not found in the upstream model catalog', code: 'model_not_found' }
+      }))
+      return
+    }
     if (model === 'delta-free' && /BADPAYLOAD/.test(body.toString('utf8'))) {
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'messages: expected an array', type: 'invalid_request_error' } }))
@@ -373,13 +380,25 @@ async function main() {
       /"he"/.test(streamText) && /"llo"/.test(streamText) && /\[DONE\]/.test(streamText),
       `${streamText.split('data:').length - 1} data frames`)
 
-    // 6. Non-chat routes pass straight through.
+    // 6. A retired model id answers 404 upstream; it must fail over, not fail.
+    const seenBeforeRetired = stub.seen.length
+    res = await post(routerPort, { model: 'delta-free', messages: [{ role: 'user', content: 'RETIRED' }], max_tokens: 4 })
+    const retiredLegs = stub.seen.slice(seenBeforeRetired)
+    check('retired model id fails over to the next model', res.status === 200 &&
+      res.headers.get('x-router-model') !== 'delta-free', `status=${res.status} served by ${res.headers.get('x-router-model')}`)
+    check('retired model id is tried once before failover', retiredLegs[0] === 'delta-free' && retiredLegs.length === 2,
+      `legs=${retiredLegs.join(',')}`)
+    const retiredWarm = (await getJson(routerPort, '/_router')).models.find((m) => m.id === 'delta-free')
+    check('retired model id is cooled down', retiredWarm && retiredWarm.state === 'cooling',
+      `state=${retiredWarm ? retiredWarm.state : 'missing'}`)
+
+    // 7. Non-chat routes pass straight through.
     res = await fetch(`http://127.0.0.1:${routerPort}/v1/models`)
     const models = await res.json()
     check('GET /v1/models passes through', res.status === 200 && Array.isArray(models.data) && models.data.length === 5,
       `status=${res.status} count=${models.data ? models.data.length : 'n/a'}`)
 
-    // 7. Everything quarantined fails open: one attempt, then a clear error.
+    // 8. Everything quarantined fails open: one attempt, then a clear error.
     await fetch(`http://127.0.0.1:${routerPort}/_router/reset`)
     const beforeFailOpen = (await getJson(routerPort, '/_router')).models.filter((m) => m.state === 'cooling').length
     check('reset clears quarantine', beforeFailOpen === 0, `${beforeFailOpen} cooling after reset`)
@@ -390,7 +409,7 @@ async function main() {
     check('cold reset walks the chain once', failOpenLegs >= 1 && failOpenLegs <= CHAIN.split(',').length,
       `legs=${failOpenLegs}`)
 
-    // 8. State file is written so a restart keeps what it learned.
+    // 9. State file is written so a restart keeps what it learned.
     const written = fs.existsSync(stateFile)
     check('quarantine state persists to disk', written, written ? stateFile : 'missing')
     if (written) {
@@ -402,7 +421,7 @@ async function main() {
     check('no unhandled crash in router output', !/uncaught|unhandled rejection/.test(router.getOutput()),
       router.getOutput().split('\n').filter(Boolean).slice(-1)[0] || 'clean')
 
-    // 9. When every model is blocked, the router walks the whole chain once
+    // 10. When every model is blocked, the router walks the whole chain once
     //    (the gateway rotates exits per attempt, so a stamped 429 is stale) and
     //    then reports a clear exhaustion error instead of hanging or looping.
     const deadPort = await freePort()

@@ -1,3 +1,11 @@
+## v1.13.104 - 2026-12-11
+
+- **A stale model chain bricked chat.** The router reads `models.txt` once at boot. The Dec 10 model sync landed at 16:58, after the router started at 16:39, so when `deepseek-v4.1-flash-free` hit its quota the failover walked into the retired `flint-40b-free` and the gateway's 404 was handed to the client as a hard error: `model "flint-40b-free" was not found in the upstream model catalog`.
+- **The chain heals itself.** `refreshOrder()` stats `models.txt` on each request and reloads the candidate order and try budget when its mtime changes, so `models-sync` no longer needs a router restart.
+- **A retired id fails over instead of failing.** A 404 carrying `not found in the upstream model catalog` or `model_not_found` is now a model fault: cool it (`COOLDOWN_MAX_SEC`) and try the next candidate. Other request-level 4xx still pass through untouched.
+- **Default chain refreshed** to the 11 live ids; it applies only when `models.txt` is missing.
+- Verified: `node --check`; `tools\router-selftest.mjs` 58/58 (adds retired-id failover; keeps 11-model default chain and budget assertions); live router restarted on PID 7700 and serving `:8083` with 11 models. Live proof: `deepseek-v4.1-flash-free` (quota-walled) and `flint-40b-free` (retired) both answered 200 from `subq-savant-1.4-free` on try 2.
+
 ## v1.13.103 - 2026-12-10
 
 - **Free model list synced to the live gateway (11 models).** `models-sync` added `flint-v1.1-free`, `muse-ember-1.1-free`, and `subq-savant-1.4-free`, and dropped `flint-40b-free` because the upstream no longer serves it.
