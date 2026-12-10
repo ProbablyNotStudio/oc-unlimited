@@ -3,10 +3,12 @@
 # Keep in sync with ~/.config/opencode/opencode.jsonc.
 deepseek-v4.1-flash-free
 big-pickle
-flint-40b-free
+flint-v1.1-free
 hy4-flash-free
 iceman-free
 mimo-v2.6-flash-free
+muse-ember-1.1-free
 nemotron-3.5-lightning-free
 nemotron-3.5-super-vl-free
 seaglass-alpha-free
+subq-savant-1.4-free

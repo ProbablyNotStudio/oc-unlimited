@@ -1,3 +1,10 @@
+## v1.13.103 - 2026-12-10
+
+- **Free model list synced to the live gateway (11 models).** `models-sync` added `flint-v1.1-free`, `muse-ember-1.1-free`, and `subq-savant-1.4-free`, and dropped `flint-40b-free` because the upstream no longer serves it.
+- **Provider block corrected.** `~/.config/opencode/opencode.jsonc` `opencode-unlimited` now lists exactly the 11 live ids (added the three above; removed the dead `beam-free`, `longcat-2.5-free`, `flint-40b-free`, `tidepool-alpha-free`). Applied through config-guard (check pass, snapshot, reload, `opencode models` shows 11).
+- **Dead ids are real dead ends.** Direct probes returned `not found in the upstream model catalog` for `glm-5.3-flash-free`, `inkling-2-small-free`, `tidepool-alpha-free`, `tinsel-alpha-free`, `flint-40b-free`, `longcat-2.5-free`, `minimax-m3.1-flash-free`, `crouton-alpha-free`, `beam-free`; only the 11 live ids answer. README corrected from the stale 13-model/dead-id list.
+- Verified: new models answer through the router (`flint-v1.1-free` completion OK); Pester 536/536.
+
 ## v1.13.102 - 2026-12-03
 
 - **One readable answer to "what is carrying model traffic".** `oc2api.ps1 state` now includes a `lane` row (and a top-level `lane` object in `--json`) that names the owner (`usque`, `warp`, `wgcf`, `direct`) and whether it is actually carrying: gateway ready plus at least one healthy proxy, and for usque at least one live exit. It is derived from the same signals the panel uses, so the dot, the engine and `state` can stop disagreeing.

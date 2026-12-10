@@ -5,7 +5,7 @@ OpenCode's free models with **no account and no quota wall**, on Windows.
 A local OpenAI-compatible gateway (`opencode2api`) serves OpenCode's free models
 through the **anonymous lane** and rotates its own **userspace Cloudflare WARP
 IPv6 exits**. Wire your OpenCode at it and `deepseek-v4.1-flash-free`,
-`big-pickle`, `glm-5.3-flash-free` and friends just answer.
+`big-pickle`, `flint-v1.1-free` and friends just answer.
 
 ## At a glance
 
@@ -92,11 +92,15 @@ Verified on this machine:
 ```
 deepseek-v4.1-flash-free  -> PONG
 big-pickle                -> PONG
-glm-5.3-flash-free        -> PONG
+flint-v1.1-free           -> OK
+hy4-flash-free            -> PONG
+iceman-free               -> PONG
 mimo-v2.6-flash-free      -> PONG
-beam-free                 -> PONG
-crouton-alpha-free        -> PONG
-flint-40b-free / iceman-free / inkling-2-small-free / nemotron-3.5-lightning-free / nemotron-3.5-super-vl-free -> exposed
+muse-ember-1.1-free       -> OK
+nemotron-3.5-lightning-free -> PONG
+nemotron-3.5-super-vl-free  -> PONG
+seaglass-alpha-free         -> PONG
+subq-savant-1.4-free        -> OK
 ```
 
 Gateway log for one request:
@@ -262,7 +266,7 @@ Do that before moving `webui.listen` off `127.0.0.1`.
   `OC_QUEUE_UPSTREAM`.
 - `router` runs `tools/model-router.mjs` (Node) on `127.0.0.1:8083` in front of
   the gateway with free-model failover and the warp-reset hook. The chain
-  defaults to the gateway's free-model list (currently 13 models, hy4-flash-free
+  defaults to the gateway's free-model list (currently 11 models, hy4-flash-free
   included) and the try budget follows it automatically. `router on` starts the
   sidecar if needed and rewrites `opencode.jsonc` to `:8083`
   (restart the TUI to apply); `router off` points it back at `:8080` and stops
@@ -288,11 +292,11 @@ Already applied to `%USERPROFILE%\.config\opencode\opencode.jsonc`
         "baseURL": "http://127.0.0.1:8080/v1",
         "apiKey": "local-test-key"
       },
-      "models": { "deepseek-v4.1-flash-free": {}, "big-pickle": {}, "glm-5.3-flash-free": {},
-                  "mimo-v2.6-flash-free": {}, "beam-free": {}, "crouton-alpha-free": {},
-                  "flint-40b-free": {}, "iceman-free": {}, "inkling-2-small-free": {},
-                  "nemotron-3.5-lightning-free": {},
-                  "nemotron-3.5-super-vl-free": {} }
+      "models": { "deepseek-v4.1-flash-free": {}, "big-pickle": {}, "flint-v1.1-free": {},
+                  "hy4-flash-free": {}, "iceman-free": {}, "mimo-v2.6-flash-free": {},
+                  "muse-ember-1.1-free": {}, "nemotron-3.5-lightning-free": {},
+                  "nemotron-3.5-super-vl-free": {}, "seaglass-alpha-free": {},
+                  "subq-savant-1.4-free": {} }
     }
   }
 }
