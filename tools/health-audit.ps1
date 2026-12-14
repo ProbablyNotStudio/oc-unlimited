@@ -123,7 +123,7 @@ function Test-MutexHeld {
 }
 
 # --- gateway ---------------------------------------------------------------
-$health = Get-HttpJson 'http://127.0.0.1:8080/healthz' 3000
+$health = Get-HttpJson 'http://127.0.0.1:8090/healthz' 3000
 if ($health) {
     if ($health.ready) {
         Add-Result 'gateway' 'PASS' ("ready {0}; models {1}/{2}; proxies {3}/{4}" -f $health.version, $health.models.exposed, $health.models.total, $health.proxies.healthy, $health.proxies.total) ''
@@ -137,7 +137,7 @@ if ($health) {
         Add-Result 'gateway.proxies' 'WARN' ("{0}/{1} proxies healthy" -f $health.proxies.healthy, $health.proxies.total) 'check upstream / rotate'
     }
 } else {
-    Add-Result 'gateway' 'FAIL' 'healthz unreachable (127.0.0.1:8080)' 'start the gateway / panel'
+    Add-Result 'gateway' 'FAIL' 'healthz unreachable (127.0.0.1:8090)' 'start the gateway / panel'
 }
 
 # --- wgcf pool -------------------------------------------------------------

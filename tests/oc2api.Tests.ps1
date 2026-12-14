@@ -4818,7 +4818,7 @@ Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
     $oc = Get-Content -LiteralPath (Get-Command Restart-GatewayForProxies).ScriptBlock.File -Raw
     $oc | Should Match 'if \(-not \(Stop-Gateway\)\) \{ return \$false \}'
     $oc | Should Match 'if \(\$total -ge \$Wanted\) \{ return \$true \}'
-    $oc | Should Match 'a stale process may still hold port 8080'
+    $oc | Should Match 'a stale process may still hold port 8090'
   }
   It 'appends and refreshes proxies through the hot-reload path' {
     $ocAppend = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
@@ -5144,7 +5144,7 @@ Describe 'council and sift use warp models only' {
     $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw
     $c | Should Match 'function ConvertTo-WarpModel'
     $c | Should Match 'gateway takes bare ids on its warp/unlimited lane'
-    $c | Should Match '\$BaseUrl = ''http://127\.0\.0\.1:8080/v1/chat/completions'''
+    $c | Should Match '\$BaseUrl = ''http://127\.0\.0\.1:8090/v1/chat/completions'''
     $c | Should Match '\$ApiKey = ''local-test-key'''
     $c | Should Match '\$Models \| ForEach-Object \{ ConvertTo-WarpModel \$_ \}'
     $c | Should Match '\$Chairman = ConvertTo-WarpModel \$Chairman'
@@ -5154,7 +5154,7 @@ Describe 'council and sift use warp models only' {
 
   It 'sift forwards only warp models to council' {
     $s = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $script:repoRoot) 'sift\sift.ps1') -Raw
-    $s | Should Match "BaseUrl = 'http://127\.0\.0\.1:8080/v1/chat/completions'"
+    $s | Should Match "BaseUrl = 'http://127\.0\.0\.1:8090/v1/chat/completions'"
     $s | Should Match "ApiKey = 'local-test-key'"
     $s | Should Match 'gateway takes bare ids; strip any provider prefix'
   }

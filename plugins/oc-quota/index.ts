@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 
-const GATEWAY = (globalThis as any).process?.env?.OC_QUOTA_GATEWAY ?? "http://127.0.0.1:8080"
+const GATEWAY = (globalThis as any).process?.env?.OC_QUOTA_GATEWAY ?? "http://127.0.0.1:8090"
 const KEY = (globalThis as any).process?.env?.OC_QUOTA_KEY ?? "local-test-key"
 const TIMEOUT_MS = Number((globalThis as any).process?.env?.OC_QUOTA_TIMEOUT_MS) || 5_000
 
@@ -53,7 +53,7 @@ export default Plugin.define({
       editor.add({
         name: "gateway_status",
         description:
-          "Read the local OpenCode Unlimited gateway /healthz: ready flag, WARP pool (active/size/standby/cooling), exposed model count, key/proxy health. Use this instead of curling 127.0.0.1:8080 or re-deriving pool state.",
+          "Read the local OpenCode Unlimited gateway /healthz: ready flag, WARP pool (active/size/standby/cooling), exposed model count, key/proxy health. Use this instead of curling 127.0.0.1:8090 or re-deriving pool state.",
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async (_input, context) => {
           try {

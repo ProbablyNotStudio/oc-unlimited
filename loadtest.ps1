@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Continue'
 try { Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue } catch {}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
-$url  = 'http://127.0.0.1:8080/v1/chat/completions'
+$url  = 'http://127.0.0.1:8090/v1/chat/completions'
 $key  = 'local-test-key'
 try {
   $cfgPath = Join-Path $PSScriptRoot 'config.json'

@@ -15,7 +15,7 @@ if (-not $ofmKey) {
   }
 }
 $models = @(
-  @{ Label = 'WARP'; Url = 'http://127.0.0.1:8080/v1/chat/completions'; Key = 'local-test-key'; Model = 'deepseek-v4.1-flash-free' }
+  @{ Label = 'WARP'; Url = 'http://127.0.0.1:8090/v1/chat/completions'; Key = 'local-test-key'; Model = 'deepseek-v4.1-flash-free' }
 )
 if ($ofmKey) { $models += @{ Label = 'WorkBuddy'; Url = 'http://127.0.0.1:18900/v1/chat/completions'; Key = $ofmKey; Model = 'workbuddy/deepseek-v4.1-flash' } }
 else { Write-Host 'WorkBuddy seat skipped: set OC_OFM_KEY or configure our-free-model in opencode.jsonc' -ForegroundColor DarkYellow }

@@ -1,6 +1,6 @@
 # direct-lane.ps1 - lane #2: real opencode client straight at opencode.ai.
 #
-# Lane #1 is the engine (127.0.0.1:8080) whose free wall is the shared anonymous
+# Lane #1 is the engine (127.0.0.1:8090) whose free wall is the shared anonymous
 # credential bucket - proven insensitive to egress/identity rotation. Lane #2 is
 # the built-in `opencode/<model>` provider: every run is a fresh anonymous client
 # (throwaway DB, no auth.json), so the only axis left is egress IP. On a wall we

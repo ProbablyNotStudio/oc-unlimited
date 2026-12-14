@@ -1,3 +1,9 @@
+## v1.13.105 - 2026-12-14
+
+- **Gateway moved off 8080.** `steamwebhelper` holds `::1:8080` and another app needs `:8080`, so the gateway now binds `127.0.0.1:8090` (`config.json` `listen`). Router (`:8083`) upstreams to `:8090`; dashboard stays `:8081`.
+- **Every client follows the port.** Engine, both GUIs, queue proxy, ocdash, health-audit, council, loadtest, bench/study/tracker tools, snapshots, `config.example.json`, docs and the guard's health URL. Local clients outside the repo: `sift\sift.ps1`, the live `oc-quota` plugin and config-guard's `-Gateway` default.
+- Verified: `safe-patch` gate PASS on both passes (Pester 536/536; syntax and encoding preserved per file); gateway PID 17280 `ready` on `:8090`; `/v1/models` answers on `:8090` and `:8083`; dashboard 200; router PID 11160 on `:8083 -> :8090` tracking 11 models; live completion through the router (`subq-savant-1.4-free`) returned `port ok`.
+
 ## v1.13.104 - 2026-12-11
 
 - **A stale model chain bricked chat.** The router reads `models.txt` once at boot. The Dec 10 model sync landed at 16:58, after the router started at 16:39, so when `deepseek-v4.1-flash-free` hit its quota the failover walked into the retired `flint-40b-free` and the gateway's 404 was handed to the client as a hard error: `model "flint-40b-free" was not found in the upstream model catalog`.

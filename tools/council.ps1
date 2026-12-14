@@ -10,7 +10,7 @@
   Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent.
 
   All seats and the chairman run on the local gateway's warp models only
-  (opencode-unlimited/<model> via 127.0.0.1:8080). Any provider prefix in
+  (opencode-unlimited/<model> via 127.0.0.1:8090). Any provider prefix in
   -Models/-Chairman is replaced; OFM/nvidia profile routes are ignored.
 #>
 [CmdletBinding()]
@@ -50,7 +50,7 @@ function ConvertTo-WarpModel {
 }
 
 if ($BaseUrl -eq 'https://opencode.ai/inference/openai/v1/chat/completions') {
-  $BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions'
+  $BaseUrl = 'http://127.0.0.1:8090/v1/chat/completions'
 }
 if ($ApiKey -eq 'public') { $ApiKey = 'local-test-key' }
 $Models = @($Models | ForEach-Object { ConvertTo-WarpModel $_ } | Where-Object { $_ } | Select-Object -Unique)

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const LISTEN = process.env.OC_QUEUE_LISTEN || '127.0.0.1:8082'
-const UPSTREAM = (process.env.OC_QUEUE_UPSTREAM || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const UPSTREAM = (process.env.OC_QUEUE_UPSTREAM || 'http://127.0.0.1:8090').replace(/\/+$/, '')
 const CONCURRENCY = clampInt(process.env.OC_QUEUE_CONCURRENCY, 4, 1, 64)
 const MAX_DEPTH = clampInt(process.env.OC_QUEUE_MAX_DEPTH, 32, 1, 4096)
 const MAX_BODY = clampInt(process.env.OC_QUEUE_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024, 256 * 1024 * 1024)

@@ -17,7 +17,7 @@
 //   node tools/model-router.mjs --probe         # one-shot health table
 //   node tools/model-router.mjs --probe --json  # machine readable
 //
-// Point a client at http://127.0.0.1:8083/v1 instead of :8080/v1. Responses
+// Point a client at http://127.0.0.1:8083/v1 instead of :8090/v1. Responses
 // carry x-router-model (who answered), x-router-tries, and x-router-reset
 // (set to "done" when the answer came from the post-reset second pass).
 
@@ -28,7 +28,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const LISTEN = process.env.OC_ROUTER_LISTEN || '127.0.0.1:8083'
-const UPSTREAM = (process.env.OC_ROUTER_UPSTREAM || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const UPSTREAM = (process.env.OC_ROUTER_UPSTREAM || 'http://127.0.0.1:8090').replace(/\/+$/, '')
 const SERVER_KEY = process.env.OC_ROUTER_KEY || readServerKey()
 
 // The gateway rotates WARP exits inside a single request and retires a burned

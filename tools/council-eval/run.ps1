@@ -18,7 +18,7 @@ if (-not (Test-Path -LiteralPath $council)) { throw ('council.ps1 not found: ' +
 if (-not $OutDir) { $OutDir = Join-Path $env:TEMP ('council-eval-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-$baseUrl = 'http://127.0.0.1:8080/v1/chat/completions'
+$baseUrl = 'http://127.0.0.1:8090/v1/chat/completions'
 $apiKey = 'local-test-key'
 $parsed = Get-Content -LiteralPath (Join-Path $here 'gold.json') -Raw | ConvertFrom-Json
 $gold = @($parsed)

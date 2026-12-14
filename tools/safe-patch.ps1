@@ -38,7 +38,7 @@ $call = @{
   BackupDir = 'backups'
   TestScript = (Join-Path $PSScriptRoot 'gate-tests.ps1')
   BusyPattern = 'oc2api\.ps1'
-  HealthUrl = 'http://127.0.0.1:8080/healthz'
+  HealthUrl = 'http://127.0.0.1:8090/healthz'
   Deep = [bool]$Deep
   Force = [bool]$Force
 }

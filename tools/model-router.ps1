@@ -8,7 +8,7 @@
   tools/model-router.mjs, which re-sends a request to the next free model in
   the chain and remembers which models are cooling down.
 
-  Clients point at http://127.0.0.1:8083/v1 instead of http://127.0.0.1:8080/v1.
+  Clients point at http://127.0.0.1:8083/v1 instead of http://127.0.0.1:8090/v1.
   Any model id works: ask for a blocked model and it is served by an open one,
   with x-router-model naming the model that answered.
 

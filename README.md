@@ -261,7 +261,7 @@ Do that before moving `webui.listen` off `127.0.0.1`.
 - `queue` runs `queue-proxy.mjs` (Node) on `127.0.0.1:8082` in front of the
   gateway: at most 4 in-flight `/v1` requests, depth 32, `429` on overflow,
   with stats at `/_queue`. `queue on` rewrites `opencode.jsonc` to `:8082`
-  (restart the TUI to apply); `queue off` points it back at `:8080`. Override
+  (restart the TUI to apply); `queue off` points it back at `:8090`. Override
   with `OC_QUEUE_CONCURRENCY`, `OC_QUEUE_MAX_DEPTH`, `OC_QUEUE_LISTEN`, and
   `OC_QUEUE_UPSTREAM`.
 - `router` runs `tools/model-router.mjs` (Node) on `127.0.0.1:8083` in front of
@@ -269,7 +269,7 @@ Do that before moving `webui.listen` off `127.0.0.1`.
   defaults to the gateway's free-model list (currently 11 models, hy4-flash-free
   included) and the try budget follows it automatically. `router on` starts the
   sidecar if needed and rewrites `opencode.jsonc` to `:8083`
-  (restart the TUI to apply); `router off` points it back at `:8080` and stops
+  (restart the TUI to apply); `router off` points it back at `:8090` and stops
   the sidecar. `router status` shows per-model health plus the reset counters.
   If the sidecar dies while `oc-router.pid` still names it, the route
   supervisor (`warp-failover.ps1`) revives it via `router start` — max 3
@@ -289,7 +289,7 @@ Already applied to `%USERPROFILE%\.config\opencode\opencode.jsonc`
       "npm": "@ai-sdk/openai-compatible",
       "name": "OpenCode Unlimited (WARP)",
       "options": {
-        "baseURL": "http://127.0.0.1:8080/v1",
+        "baseURL": "http://127.0.0.1:8090/v1",
         "apiKey": "local-test-key"
       },
       "models": { "deepseek-v4.1-flash-free": {}, "big-pickle": {}, "flint-v1.1-free": {},
@@ -465,10 +465,10 @@ cannot fix that; waiting out the refill, or re-minting the credential identity
 (warp-reset, below), can.
 
 `oc-router.cmd start` runs `tools/model-router.mjs` on
-`http://127.0.0.1:8083/v1`. Point clients there instead of `:8080`:
+`http://127.0.0.1:8083/v1`. Point clients there instead of `:8090`:
 
 ```
-opencode-unlimited  baseURL http://127.0.0.1:8080/v1   (direct, may 429)
+opencode-unlimited  baseURL http://127.0.0.1:8090/v1   (direct, may 429)
                     baseURL http://127.0.0.1:8083/v1   (router, routes around 429)
 ```
 

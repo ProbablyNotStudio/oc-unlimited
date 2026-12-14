@@ -13,7 +13,7 @@
 // Env:
 //   OC_DASH_LISTEN   host:port (default 127.0.0.1:8084; 8083 is the model router)
 //   OC_UNLIMITED_ROOT  repo root (default: parent of this file's dir)
-//   OC_DASH_GATEWAY  gateway base (default http://127.0.0.1:8080)
+//   OC_DASH_GATEWAY  gateway base (default http://127.0.0.1:8090)
 //   OC_QUOTA_KEY     gateway bearer key (default local-test-key)
 //   OC_DASH_LOG      log file (default <root>/ocdash.log)
 
@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = process.env.OC_UNLIMITED_ROOT || path.resolve(HERE, '..')
 const ACCT = path.join(ROOT, 'wgcf-accounts')
-const GATEWAY = (process.env.OC_DASH_GATEWAY || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const GATEWAY = (process.env.OC_DASH_GATEWAY || 'http://127.0.0.1:8090').replace(/\/+$/, '')
 const KEY = process.env.OC_QUOTA_KEY || 'local-test-key'
 const LISTEN = process.env.OC_DASH_LISTEN || '127.0.0.1:8084'
 const LOG_FILE = process.env.OC_DASH_LOG || path.join(ROOT, 'ocdash.log')

@@ -66,7 +66,7 @@ $compactNote = "`n`nIMPORTANT: return the complete JSON object in one piece. Kee
 $retryNote = ''
 $routes = @(
   @{ Model = $Model; Url = $BaseUrl; Key = $ApiKey },
-  @{ Model = 'deepseek-v4.1-flash-free'; Url = 'http://127.0.0.1:8080/v1/chat/completions'; Key = 'local-test-key' }
+  @{ Model = 'deepseek-v4.1-flash-free'; Url = 'http://127.0.0.1:8090/v1/chat/completions'; Key = 'local-test-key' }
 )
 $content = ''
 foreach ($route in $routes) {

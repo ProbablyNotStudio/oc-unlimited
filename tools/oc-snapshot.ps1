@@ -346,7 +346,7 @@ function Get-StateCapture([string]$Root) {
     try { $cap.pid = (Get-Content -LiteralPath $pidFile -Raw).Trim() } catch { }
   }
   try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8080/healthz' -TimeoutSec 3 -UseBasicParsing
+    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8090/healthz' -TimeoutSec 3 -UseBasicParsing
     $cap.gateway = @{ status = [int]$r.StatusCode; body = ($r.Content -as [string]) }
   } catch {
     $cap.gateway = @{ status = 'unreachable'; error = $_.Exception.Message }

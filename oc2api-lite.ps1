@@ -11,7 +11,7 @@
 <#
   oc2api - Windows manager for the opencode2api unlimited-free gateway.
 
-  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8080 that
+  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8090 that
   serves OpenCode's free models through the anonymous lane (no account, no key),
   rotating its own userspace Cloudflare WARP IPv6 exits. Free quota is scoped to
   the egress block, so a fresh WARP /64 means a fresh bucket.
@@ -36,7 +36,7 @@ $root    = $PSScriptRoot
 $config  = Join-Path $root 'config.json'
 $pidFile = Join-Path $root 'oc2api.pid'
 $logFile = Join-Path $root 'oc2api.log'
-$apiUrl  = 'http://127.0.0.1:8080'
+$apiUrl  = 'http://127.0.0.1:8090'
 # Single source of truth for the key: config.json server_keys[0].
 $apiKey  = 'local-test-key'
 if (Test-Path $config) {
@@ -5740,7 +5740,7 @@ function Show-QueueStatus {
   if (Test-Path $ocJsonc) {
     $txt = Get-Content $ocJsonc -Raw
     if ($txt -match '127\.0\.0\.1:8082') { Write-Ok 'opencode.jsonc baseURL -> queue (8082)' }
-    else { Write-Info 'opencode.jsonc baseURL -> gateway (8080); run "queue on" to route through the queue' }
+    else { Write-Info 'opencode.jsonc baseURL -> gateway (8090); run "queue on" to route through the queue' }
   }
   return [bool]$s
 }
@@ -6149,7 +6149,7 @@ switch ($cmd) {
       'start' { if (Start-QueueProxy) { exit 0 } else { exit 1 } }
       'stop'  { if (Stop-QueueProxy) { exit 0 } else { exit 1 } }
       'on'    { if (-not (Get-QueueStats)) { if (-not (Start-QueueProxy)) { exit 1 } }; if (Set-QueueBaseUrl -Port 8082) { exit 0 } else { exit 1 } }
-      'off'   { if (Set-QueueBaseUrl -Port 8080) { exit 0 } else { exit 1 } }
+      'off'   { if (Set-QueueBaseUrl -Port 8090) { exit 0 } else { exit 1 } }
       default { if (Show-QueueStatus) { exit 0 } else { exit 1 } }
     }
   }

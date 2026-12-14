@@ -107,7 +107,7 @@ $script:Exe = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $script:Exe) { $script:Exe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe' }
 $script:SessionDb= Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
-$script:ApiUrl    = 'http://127.0.0.1:8080'
+$script:ApiUrl    = 'http://127.0.0.1:8090'
 # Windows PowerShell 5.1 on .NET Framework exposes only Environment.TickCount
 # (int32, wraps every 49.7 days). TickCount64 silently binds to $null there, which
 # turned every throttle check into "0 -lt N" and froze the health probe forever.
@@ -5416,7 +5416,7 @@ function Refresh-StatusCore {
     $dot.ForeColor = $script:C.Yellow
     $lblState.Text = 'Gateway: DEGRADED'
     $lblState.ForeColor = $script:C.Yellow
-    $lblInfo.Text = "$($h.raw)`r`nAPI: http://127.0.0.1:8080/v1"
+    $lblInfo.Text = "$($h.raw)`r`nAPI: http://127.0.0.1:8090/v1"
     return
   }
   $tunnel = 'Missing'
@@ -5488,7 +5488,7 @@ function Refresh-StatusCore {
   } catch {}
   # Three lines fit the card: the old four-line string put the model counters
   # outside the label height, so the last line was always clipped.
-  $lblInfo.Text = ("{0}   api :8080/v1   {1}`r`n{2}`r`n{3}" -f $warpLine, $(if ($h.keys.anonymous) { 'anon' } else { 'keyed' }), $laneLine, $msgLine)
+  $lblInfo.Text = ("{0}   api :8090/v1   {1}`r`n{2}`r`n{3}" -f $warpLine, $(if ($h.keys.anonymous) { 'anon' } else { 'keyed' }), $laneLine, $msgLine)
 }
 
 function Update-ElevationLabel {

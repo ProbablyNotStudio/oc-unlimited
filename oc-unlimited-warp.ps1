@@ -223,7 +223,7 @@ function Get-UnlimitedModels {
   # offline fallback when the gateway is down.
   $list = @()
   try {
-    $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:8080/v1/models')
+    $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:8090/v1/models')
     $req.Timeout = 3000
     $req.Proxy = $null
     $req.Headers.Add('Authorization', 'Bearer local-test-key')
@@ -327,7 +327,7 @@ function Write-PanelLogLine([string]$Line) {
 }
 
 function Get-FailureSuggestion([string]$Text, [int]$Code) {
-  if ($Text -match 'gateway.*not ready|healthz.*unreachable|connection refused.*8080') { return 'Connect WARP (starts the gateway)' }
+  if ($Text -match 'gateway.*not ready|healthz.*unreachable|connection refused.*8090') { return 'Connect WARP (starts the gateway)' }
   if ($Text -match 'model_not_found|not found in the upstream model catalog') { return 'Relaunch (refresh model list)' }
   if ($Text -match 'Free usage limit|quota|429') { return 'Rotate + Retry' }
   if ($Text -match '8083|router') { return 'Connect WARP (reload gateway lane)' }
@@ -360,7 +360,7 @@ function Get-PuritySnapshot {
     if ($r.Count) { $route = [string]$r[0].InterfaceAlias }
   } catch {}
   $ports = ''
-  foreach ($p in @(8080, 8083)) {
+  foreach ($p in @(8090, 8083)) {
     try { $ports += if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { "$p=up;" } else { "$p=down;" } } catch {}
   }
   return [pscustomobject]@{ Path = [string]$env:PATH; Route = $route; Ports = $ports }
@@ -388,7 +388,7 @@ function Set-HealthDot([string]$Name, [string]$State) {
 }
 
 function Update-Health {
-  $gwPort = 8080
+  $gwPort = 8090
   $rtPort = 8083
   $epFile = Join-Path $root 'wgcf-accounts\endpoints.json'
   try {
@@ -792,7 +792,7 @@ function Start-StatusProbe {
   if ($script:Probe) { return }
   $cli = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
   $stateFile = $wgcfStateFile
-  $gwPort = 8080
+  $gwPort = 8090
   try {
     $epFile = Join-Path $root 'wgcf-accounts\endpoints.json'
     if (Test-Path -LiteralPath $epFile) {
@@ -1273,7 +1273,7 @@ $tip2 = New-Object System.Windows.Forms.ToolTip
 $tip2.SetToolTip($bPickUnlimited, 'model for the gateway opencode-unlimited/<model> provider')
 $bTestUnlimited = New-Btn 'Test Model' 426 72 110 28 'primary'
 $bTestUnlimited.Add_Click({ Test-UnlimitedModel (Get-SelectedUnlimitedModel) })
-$lblGwHint = New-Lbl 'via 127.0.0.1:8080' 544 78 166 18
+$lblGwHint = New-Lbl 'via 127.0.0.1:8090' 544 78 166 18
 $lblGwHint.Font = $script:FontSmall
 
 # ---- lanes ------------------------------------------------------------------

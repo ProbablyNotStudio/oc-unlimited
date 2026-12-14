@@ -73,7 +73,7 @@ function Get-WgcfState {
 
 function Get-GatewayReady {
   try {
-    $h = Invoke-RestMethod 'http://127.0.0.1:8080/healthz' -TimeoutSec 3
+    $h = Invoke-RestMethod 'http://127.0.0.1:8090/healthz' -TimeoutSec 3
     return [bool]$h.ready
   } catch { return $false }
 }
