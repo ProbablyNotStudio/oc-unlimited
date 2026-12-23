@@ -168,7 +168,7 @@ function Start-Gateway {
   Write-Info 'starting gateway (WARP registration takes a few seconds)...'
   Rotate-Log $logFile
   Rotate-Log "$logFile.err"
-  $proc = Start-Process -FilePath $exe -ArgumentList @('-config', $config) `
+  $proc = Start-Process -FilePath $exe -ArgumentList @('-config', ('"' + $config + '"')) `
             -WorkingDirectory $root -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
   $proc.Id | Set-Content $pidFile -Encoding ASCII
