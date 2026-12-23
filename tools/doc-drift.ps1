@@ -46,8 +46,8 @@ $engine = Get-Content -LiteralPath $enginePath -Raw
 
 # name, expected value, literal claim that must exist in AGENTS.md
 $expect = @(
-    @{ Name = 'InventoryTarget';    Value = 5;     Doc = '`$script:InventoryTarget` (5' },
-    @{ Name = 'InventoryLowWater';  Value = 4;     Doc = '`$script:InventoryLowWater` (4' },
+    @{ Name = 'InventoryTarget';    Value = 1;     Doc = '`$script:InventoryTarget` (1' },
+    @{ Name = 'InventoryLowWater';  Value = 0;     Doc = '`$script:InventoryLowWater` (0' },
     @{ Name = 'InventoryMax';       Value = 50;    Doc = '`$script:InventoryMax` 50' },
     @{ Name = 'GrowBatch';          Value = 5;     Doc = '`$script:GrowBatch` (5' },
     @{ Name = 'InventoryRounds';    Value = 6;     Doc = '`$script:InventoryRounds` (6' },

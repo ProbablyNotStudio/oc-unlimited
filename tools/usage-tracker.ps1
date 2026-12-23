@@ -16,7 +16,7 @@ if (-not $Root -or -not (Test-Path -LiteralPath $Root)) {
 }
 $logPath = Join-Path $Root 'oc2api.log'
 $burnsPath = Join-Path $Root 'wgcf-accounts\burns.log'
-$apiUrl = 'http://127.0.0.1:8080'
+$apiUrl = 'http://127.0.0.1:8090'
 
 function Get-Health {
   try {

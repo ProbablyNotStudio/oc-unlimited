@@ -13,6 +13,7 @@
 # runtime state and caches
 /gui-state.json
 /warp-failover-state.json
+/warp-failover-proxy-rotations.json
 /usque-pool.json
 /usque-auto.json
 /usque-block-changes.jsonl
@@ -21,12 +22,14 @@
 /free-usage-resume.json
 /free-usage-resume-last.json
 /oc-router-state.json
+/oc-router-watchdog.json
+/warp-reset-state.json
 /config.no-warp-test.json*
 /config.ipv4-test.json*
 
 # logs / pid files
 *.log
-*.log.err
+*.log.*
 *.pid
 
 # backups and broken copies
@@ -38,6 +41,7 @@
 # machine-local notes
 /MEMORY.md
 /AGENTS.md
+/HANDOFF.md
 
 # editors / OS
 .vscode/
@@ -45,3 +49,10 @@
 *.swp
 Thumbs.db
 desktop.ini
+stage-*/
+# transient Superpowers workflow artifacts
+/.superpowers/
+/docs/superpowers/
+# zen key probe results: upstream error bodies may echo keys - never commit
+/zen-keys.jsonl
+

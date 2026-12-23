@@ -19,7 +19,7 @@
 [CmdletBinding()]
 param(
   [string]$Root,
-  [string]$ApiBase = 'http://127.0.0.1:8080',
+  [string]$ApiBase = 'http://127.0.0.1:8090',
   [string]$Model = 'deepseek-v4.1-flash-free',
   [string[]]$Efforts = @('low', 'high'),
   [int]$Runs = 2,

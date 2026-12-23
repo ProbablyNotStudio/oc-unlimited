@@ -11,7 +11,7 @@
 <#
   oc2api - Windows manager for the opencode2api unlimited-free gateway.
 
-  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8080 that
+  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8090 that
   serves OpenCode's free models through the anonymous lane (no account, no key),
   rotating its own userspace Cloudflare WARP IPv6 exits. Free quota is scoped to
   the egress block, so a fresh WARP /64 means a fresh bucket.
@@ -36,7 +36,7 @@ $root    = $PSScriptRoot
 $config  = Join-Path $root 'config.json'
 $pidFile = Join-Path $root 'oc2api.pid'
 $logFile = Join-Path $root 'oc2api.log'
-$apiUrl  = 'http://127.0.0.1:8080'
+$apiUrl  = 'http://127.0.0.1:8090'
 # Single source of truth for the key: config.json server_keys[0].
 $apiKey  = 'local-test-key'
 if (Test-Path $config) {
@@ -49,7 +49,7 @@ if (Test-Path $config) {
 }
 $modelsFile = Join-Path $root 'models.txt'
 
-$exe = Join-Path $root 'opencode2api_v1.4.7_windows_amd64\opencode2api.exe'
+$exe = Join-Path $root 'opencode2api_v1.5.2_windows_amd64\opencode2api.exe'
 if (-not (Test-Path $exe)) {
   $found = Get-ChildItem $root -Recurse -Filter 'opencode2api.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($found) { $exe = $found.FullName }
@@ -210,10 +210,12 @@ function Show-Status {
 
 function Test-Chat([string]$model) {
   if (-not $model) { $model = 'deepseek-v4.1-flash-free' }
-  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return }
+  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return $false }
   Write-Info "sending test prompt to '$model'..."
   # generous budget: reasoning models (glm, beam) spend the first tokens thinking
-  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
+  # A tools array makes this a real client-shaped probe: OpenCode always sends one.
+  $tools = @(@{ type = 'function'; function = @{ name = 'bash'; description = 'run a shell command'; parameters = @{ type = 'object'; properties = @{ command = @{ type = 'string' } }; required = @('command') } } })
+  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400; tools = $tools; tool_choice = 'auto' } | ConvertTo-Json -Depth 10 -Compress
   $tmp = [IO.Path]::GetTempFileName()
   Set-Content $tmp $body -NoNewline
   $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
@@ -222,17 +224,26 @@ function Test-Chat([string]$model) {
   if ($curlExit -ne 0) {
     Write-Err ("test request failed (curl exit {0}); stopped after 35s. Check gateway WARP egress and upstream logs." -f $curlExit)
     if ($out) { Write-Host ($out | Out-String).Trim() }
-    return
+    return $false
   }
   try {
     $j = $out | ConvertFrom-Json
-    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return }
-    $txt = $j.choices[0].message.content
-    Write-Ok ("reply: " + ("$txt".Trim()))
+    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return $false }
+    $msg = $j.choices[0].message
+    if ($msg.content) {
+      Write-Ok ("reply: " + ("$($msg.content)".Trim()))
+    } elseif ($msg.tool_calls) {
+      $names = (@($msg.tool_calls) | ForEach-Object { $_.function.name }) -join ', '
+      Write-Ok ("tool call: $names (tool path OK)")
+    } else {
+      Write-Ok 'empty content, no tool call'
+    }
     Write-Host ("  usage: prompt={0} completion={1}" -f $j.usage.prompt_tokens, $j.usage.completion_tokens) -ForegroundColor DarkGray
+    return $true
   } catch {
     Write-Err "unexpected response:"
     Write-Host $out
+    return $false
   }
 }
 
@@ -5729,7 +5740,7 @@ function Show-QueueStatus {
   if (Test-Path $ocJsonc) {
     $txt = Get-Content $ocJsonc -Raw
     if ($txt -match '127\.0\.0\.1:8082') { Write-Ok 'opencode.jsonc baseURL -> queue (8082)' }
-    else { Write-Info 'opencode.jsonc baseURL -> gateway (8080); run "queue on" to route through the queue' }
+    else { Write-Info 'opencode.jsonc baseURL -> gateway (8090); run "queue on" to route through the queue' }
   }
   return [bool]$s
 }
@@ -6094,7 +6105,7 @@ switch ($cmd) {
     Show-State -Json:$json
     exit 0
   }
-  'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'test'    { if (Test-Chat ($rest | Select-Object -First 1)) { exit 0 } else { exit 3 } }
   'testall' {
     if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
     $list = Get-ModelList
@@ -6138,7 +6149,7 @@ switch ($cmd) {
       'start' { if (Start-QueueProxy) { exit 0 } else { exit 1 } }
       'stop'  { if (Stop-QueueProxy) { exit 0 } else { exit 1 } }
       'on'    { if (-not (Get-QueueStats)) { if (-not (Start-QueueProxy)) { exit 1 } }; if (Set-QueueBaseUrl -Port 8082) { exit 0 } else { exit 1 } }
-      'off'   { if (Set-QueueBaseUrl -Port 8080) { exit 0 } else { exit 1 } }
+      'off'   { if (Set-QueueBaseUrl -Port 8090) { exit 0 } else { exit 1 } }
       default { if (Show-QueueStatus) { exit 0 } else { exit 1 } }
     }
   }

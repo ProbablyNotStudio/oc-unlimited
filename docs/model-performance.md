@@ -1,6 +1,6 @@
 # Improving model performance on the free lane
 
-Scope: the 12 free models reachable through `http://127.0.0.1:8080` (opencode zen free tier via
+Scope: the 12 free models reachable through `http://127.0.0.1:8090` (opencode zen free tier via
 the usque lane). Weights and decoding live upstream, so every lever here is either **request
 shaping**, **inference-time compute** (sampling more), or **harness design** (how the agent uses
 the model). Nothing here requires a premium key.

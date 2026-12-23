@@ -5,7 +5,7 @@ OpenCode's free models with **no account and no quota wall**, on Windows.
 A local OpenAI-compatible gateway (`opencode2api`) serves OpenCode's free models
 through the **anonymous lane** and rotates its own **userspace Cloudflare WARP
 IPv6 exits**. Wire your OpenCode at it and `deepseek-v4.1-flash-free`,
-`big-pickle`, `glm-5.3-flash-free` and friends just answer.
+`big-pickle`, `flint-v1.1-free` and friends just answer.
 
 ## At a glance
 
@@ -92,11 +92,15 @@ Verified on this machine:
 ```
 deepseek-v4.1-flash-free  -> PONG
 big-pickle                -> PONG
-glm-5.3-flash-free        -> PONG
+flint-v1.1-free           -> OK
+hy4-flash-free            -> PONG
+iceman-free               -> PONG
 mimo-v2.6-flash-free      -> PONG
-beam-free                 -> PONG
-crouton-alpha-free        -> PONG
-flint-40b-free / iceman-free / inkling-2-small-free / nemotron-3.5-lightning-free / nemotron-3.5-super-vl-free -> exposed
+muse-ember-1.1-free       -> OK
+nemotron-3.5-lightning-free -> PONG
+nemotron-3.5-super-vl-free  -> PONG
+seaglass-alpha-free         -> PONG
+subq-savant-1.4-free        -> OK
 ```
 
 Gateway log for one request:
@@ -121,7 +125,7 @@ oc-unlimited\
   plugins\oc-quota\                    OpenCode footer / quota / diag plugin
   oc2api.log / oc2api.log.err          gateway logs
   oc2api.pid                           running gateway PID
-  opencode2api_v1.4.7_windows_amd64\
+  opencode2api_v1.5.2_windows_amd64\
     opencode2api.exe                   the gateway (v1.4.7, sha256-verified)
 ```
 
@@ -136,7 +140,7 @@ output and exit codes, call the script directly:
 
 | Command | Does |
 |---|---|
-| `oc2api.cmd start` | Start the gateway (waits for `/healthz`, fails loudly if WARP cannot init) |
+| `oc2api.cmd start` | Start the gateway in the background (returns at once; `start wait` waits for `/healthz`) |
 | `oc2api.cmd status` | Show WARP pool, exposed models, and whether it is ready |
 | `oc2api.cmd restart` / `oc2api.cmd stop` | Bounce / stop the gateway |
 | `oc2api.cmd run` | Ensure it is up, then open OpenCode |
@@ -152,7 +156,10 @@ output and exit codes, call the script directly:
 | `oc2api.cmd doctor` | Read-only health/consistency check (exit 1 on FAIL) |
 | `oc2api.cmd doctor --json` | Same checks as JSON |
 | `oc2api.cmd doctor --fix` | Repair only pid/key/models drift + temp leftovers |
+| `oc2api.cmd state [--json]` | Per-machine state snapshot; `--json` adds `informational`, `history`, `completion` |
+| `oc2api.cmd backups [dry\|N]` | Prune safe-patch backups to the newest N (default 50); `dry` only reports |
 | `oc2api.cmd warp-diag` | WARP pool + distinct `/64` exits |
+| `oc2api.cmd warp-reset [model]` | new WARP registration identity; clears the free-usage wall (failed resets capped 4/h, 12/h ceiling; daemon-down attempts record nothing and never consume the cap) |
 | `oc2api.cmd logs` | Tail the gateway log |
 | `oc2api.cmd support` | Redacted diagnostics zip in `support\` |
 
@@ -169,10 +176,11 @@ output and exit codes, call the script directly:
 | `oc2api.cmd usque-stop` | Restore the gateway proxy list and reconnect the WARP client |
 | panel `Usque Lane` toggle | Start/stop the lane with auto mode in one click (Direct-client WARP card) |
 | `oc2api.cmd queue start` / `queue on` | Node queue sidecar on `:8082` (4 concurrent, 32 deep) |
+| `oc2api.cmd router on` / `router off` | Node model-router sidecar on `:8083` (failover + warp-reset hook) |
 | `oc2api.cmd webui-password <pw>` | Store the dashboard password (kept out of the repo) |
 
-`start` waits for `/healthz` to report ready (WARP registration takes a few
-seconds) and fails loudly instead of silently falling back.
+`start` spawns the gateway and returns at once; WARP registration continues in
+the background. Use `start wait` to block until `/healthz` reports ready.
 
 ### When WireGuard UDP is blocked
 
@@ -253,9 +261,19 @@ Do that before moving `webui.listen` off `127.0.0.1`.
 - `queue` runs `queue-proxy.mjs` (Node) on `127.0.0.1:8082` in front of the
   gateway: at most 4 in-flight `/v1` requests, depth 32, `429` on overflow,
   with stats at `/_queue`. `queue on` rewrites `opencode.jsonc` to `:8082`
-  (restart the TUI to apply); `queue off` points it back at `:8080`. Override
+  (restart the TUI to apply); `queue off` points it back at `:8090`. Override
   with `OC_QUEUE_CONCURRENCY`, `OC_QUEUE_MAX_DEPTH`, `OC_QUEUE_LISTEN`, and
   `OC_QUEUE_UPSTREAM`.
+- `router` runs `tools/model-router.mjs` (Node) on `127.0.0.1:8083` in front of
+  the gateway with free-model failover and the warp-reset hook. The chain
+  defaults to the gateway's free-model list (currently 11 models, hy4-flash-free
+  included) and the try budget follows it automatically. `router on` starts the
+  sidecar if needed and rewrites `opencode.jsonc` to `:8083`
+  (restart the TUI to apply); `router off` points it back at `:8090` and stops
+  the sidecar. `router status` shows per-model health plus the reset counters.
+  If the sidecar dies while `oc-router.pid` still names it, the route
+  supervisor (`warp-failover.ps1`) revives it via `router start` — max 3
+  revives per rolling hour (`oc-router-watchdog.json`).
 
 ## OpenCode wiring
 
@@ -271,14 +289,14 @@ Already applied to `%USERPROFILE%\.config\opencode\opencode.jsonc`
       "npm": "@ai-sdk/openai-compatible",
       "name": "OpenCode Unlimited (WARP)",
       "options": {
-        "baseURL": "http://127.0.0.1:8080/v1",
+        "baseURL": "http://127.0.0.1:8090/v1",
         "apiKey": "local-test-key"
       },
-      "models": { "deepseek-v4.1-flash-free": {}, "big-pickle": {}, "glm-5.3-flash-free": {},
-                  "mimo-v2.6-flash-free": {}, "beam-free": {}, "crouton-alpha-free": {},
-                  "flint-40b-free": {}, "iceman-free": {}, "inkling-2-small-free": {},
-                  "nemotron-3.5-lightning-free": {},
-                  "nemotron-3.5-super-vl-free": {} }
+      "models": { "deepseek-v4.1-flash-free": {}, "big-pickle": {}, "flint-v1.1-free": {},
+                  "hy4-flash-free": {}, "iceman-free": {}, "mimo-v2.6-flash-free": {},
+                  "muse-ember-1.1-free": {}, "nemotron-3.5-lightning-free": {},
+                  "nemotron-3.5-super-vl-free": {}, "seaglass-alpha-free": {},
+                  "subq-savant-1.4-free": {} }
     }
   }
 }
@@ -438,16 +456,19 @@ if you ever want to drop the gateway entirely.
 
 ### When a free model answers 429 (model router)
 
-The upstream free tier throttles **per model family, not per egress block**. A
-blocked model answers 429 on every exit at once (`"attempts":12`, twelve
-identical `anon:429` legs in `oc2api.log`), while other free models on the same
-lane keep answering. More exits cannot fix that; a different model can.
+The upstream free tier throttles through **one global bucket keyed on the
+shared `public` credential** - not per egress block. Identical `Retry-After`
+values ticked in lockstep across three different `/64` exits, public proxies,
+and the home IP, and a walled model answers 429 on every exit at once
+(`"attempts":12`, twelve identical `anon:429` legs in `oc2api.log`). More exits
+cannot fix that; waiting out the refill, or re-minting the credential identity
+(warp-reset, below), can.
 
 `oc-router.cmd start` runs `tools/model-router.mjs` on
-`http://127.0.0.1:8083/v1`. Point clients there instead of `:8080`:
+`http://127.0.0.1:8083/v1`. Point clients there instead of `:8090`:
 
 ```
-opencode-unlimited  baseURL http://127.0.0.1:8080/v1   (direct, may 429)
+opencode-unlimited  baseURL http://127.0.0.1:8090/v1   (direct, may 429)
                     baseURL http://127.0.0.1:8083/v1   (router, routes around 429)
 ```
 
@@ -473,6 +494,19 @@ re-probing a ten-hour block every five minutes. The header is capped at one hour
 by default (`OC_ROUTER_RETRY_AFTER_MAX_SEC`, 60–86400; raise it to 86400 to
 trust the header outright) so a model is re-tested hourly rather than parked for
 the whole window.
+
+When the whole chain walls at once - the global bucket on the shared `public`
+credential emptied - the router can clear the wall itself instead of returning
+the 429: it fires `oc2api.ps1 warp-reset`, which re-mints the system WARP
+registration identity (~15 s), opens the models back up, and serves the retry.
+The hook is on by default and is bounded: one reset in flight at a time, at
+least 60 s between attempts, and the child is never killed mid-reset
+(`OC_ROUTER_RESET=0` to disable; `OC_ROUTER_RESET_TIMEOUT_SEC` default 120,
+30-300, only stops waiting; `OC_ROUTER_RESET_MIN_GAP_SEC` default 60, 10-600).
+A post-reset success adds an `x-router-reset: done` response header, and
+`GET /_router` gains a `reset` row (`enabled/lastAt/lastResult/attempts/refused`).
+Refusals (the warp-reset outcome cap) and failures fall back to the normal
+exhausted 429/502 response.
 
 The chain is `OC_ROUTER_CHAIN` (comma separated) if you want a different order.
 `node tools/router-selftest.mjs` proves the routing against a stub upstream and
@@ -678,7 +712,7 @@ Notes:
   own `/64` on the wire; in `warp-cli` mode the profiles are not used and
   rotation falls back to `warp-cli`.
 
-### Clean inventory (5 stored, refill at 4)
+### Clean inventory (1 verified spare, refill at 0)
 
 The pool is managed as a set of **clean** accounts, not as a directory count:
 
@@ -690,8 +724,9 @@ The pool is managed as a set of **clean** accounts, not as a directory count:
 - the panel re-verifies the next `8` stored clean accounts every `3` minutes
   (read-only userspace probes), so a small fresh buffer stays ready without
   scanning the whole pool;
-- when the clean set drops to the low-water mark (`4`), the pool registers
-  replacements until it is back at the target (`5`, ceiling `50`).
+- when the clean set drops to the low-water mark (`0`), the pool registers
+  replacements until it is back at the target (`1`, ceiling `50`). This is the
+  1:1 policy: one active block plus one verified spare, never an unverified pile.
 
 Account *creation* has no ceiling — only the stored clean set does — so a thin
 pool refills instead of refusing to grow. `wgcf-inventory [target] [low-water]`
@@ -748,8 +783,7 @@ run is ignored whenever the lock is actually free.
 - There is no second gateway, standby install, or failover daemon. If the panel
   or `oc2api.ps1` is broken, use the Lite app (`OpenCode Unlimited Lite.cmd`):
   it drives its own pinned engine copy against the same gateway, config, and
-  account pool. Remove a leftover standby by deleting the `standby\` folder and
-  the `OpenCode Unlimited HA` scheduled task.
+  account pool.
 - WARP's pool is shared. If a region's exits are saturated, the gateway keeps
   churning fresh exits; retrying a model usually lands on a clean `/64` (that is
   exactly what happened with `big-pickle` here — first call `429`, second `PONG`).

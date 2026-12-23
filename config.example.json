@@ -1,4 +1,4 @@
-﻿﻿{
+﻿{
     "rotation":  {
                      "sota":  {
                                   "alias":  "sota",
@@ -16,7 +16,7 @@
                                },
                      "first_output_seconds":  30
                  },
-    "listen":  "127.0.0.1:8080",
+    "listen":  "127.0.0.1:8090",
     "server_keys":  [
                         "local-test-key"
                     ],

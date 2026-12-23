@@ -1,13 +1,14 @@
 ﻿<#
   oc2api - Windows manager for the opencode2api unlimited-free gateway.
 
-  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8080 that
+  The gateway runs a local OpenAI-compatible endpoint on 127.0.0.1:8090 that
   serves OpenCode's free models through the anonymous lane (no account, no key),
   rotating its own userspace Cloudflare WARP IPv6 exits. Free quota is scoped to
   the egress block, so a fresh WARP /64 means a fresh bucket.
 
   Usage:
-    oc2api.cmd start           start the gateway (background, hidden)
+    oc2api.cmd start [wait]    start it now, do not wait for WARP (wait = block until ready)
+    oc2api.cmd open            alias of start (instant; WARP registers in the background)
     oc2api.cmd stop            stop it
     oc2api.cmd restart         restart
     oc2api.cmd status          health, WARP pool, exposed models
@@ -29,7 +30,7 @@ $pidFile = Join-Path $root 'oc2api.pid'
 # reports failure. Tests shrink it so a denied kill is asserted without a wait.
 $script:GatewayStopWaitSec = 10
 $logFile = Join-Path $root 'oc2api.log'
-$apiUrl  = 'http://127.0.0.1:8080'
+$apiUrl  = 'http://127.0.0.1:8090'
 # Single source of truth for the key: config.json server_keys[0].
 $apiKey  = 'local-test-key'
 if (Test-Path $config) {
@@ -42,7 +43,7 @@ if (Test-Path $config) {
 }
 $modelsFile = Join-Path $root 'models.txt'
 
-$exe = Join-Path $root 'opencode2api_v1.4.7_windows_amd64\opencode2api.exe'
+$exe = Join-Path $root 'opencode2api_v1.5.2_windows_amd64\opencode2api.exe'
 if (-not (Test-Path $exe)) {
   $found = Get-ChildItem $root -Recurse -Filter 'opencode2api.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($found) { $exe = $found.FullName }
@@ -50,6 +51,20 @@ if (-not (Test-Path $exe)) {
 $defaultExe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
 $wgcfExe  = Join-Path $root 'wgcf\wgcf.exe'
 $wgcfDir  = Join-Path $root 'wgcf-accounts'
+# Optional local endpoint overrides (same file the WARP panel reads).
+$script:RouterPort = 8083
+$endpointsFile = Join-Path $wgcfDir 'endpoints.json'
+if (Test-Path -LiteralPath $endpointsFile) {
+  try {
+    $ep = Get-Content -LiteralPath $endpointsFile -Raw | ConvertFrom-Json
+    if ($ep.gatewayPort -and ([string]$ep.gatewayPort -match '^\d+$')) {
+      $apiUrl = 'http://127.0.0.1:' + [int]$ep.gatewayPort
+    }
+    if ($ep.routerPort -and ([string]$ep.routerPort -match '^\d+$')) {
+      $script:RouterPort = [int]$ep.routerPort
+    }
+  } catch {}
+}
 
 function Write-Info($m) { Write-Host "[oc2api] $m" -ForegroundColor DarkGray }
 function Write-Ok  ($m) { Write-Host "[oc2api] $m" -ForegroundColor Green }
@@ -120,6 +135,7 @@ function Rotate-Log([string]$Path, [int64]$MaxBytes = 20971520) {
 }
 
 function Start-Gateway {
+  param([switch]$NoWait)
   [void](Repair-StaleUsqueLane)
   $existing = Get-GatewayPid
   if ($existing) {
@@ -130,6 +146,10 @@ function Start-Gateway {
     $ageSec = -1
     try { $ageSec = [int]((Get-Date) - (Get-Process -Id $existing -ErrorAction Stop).StartTime).TotalSeconds } catch {}
     if ($ageSec -ge 0 -and $ageSec -lt 300) {
+      if ($NoWait) {
+        Write-Ok ("gateway already starting (PID {0}); WARP continues registering in the background" -f $existing)
+        return $true
+      }
       Write-Info ("gateway is still starting (PID {0}, {1}s); leaving it up" -f $existing, $ageSec)
       return $false
     }
@@ -153,6 +173,18 @@ function Start-Gateway {
             -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
   $proc.Id | Set-Content $pidFile -Encoding ASCII
 
+  if ($NoWait) {
+    # Launch only: do not wait for WARP registration. Give the process a moment
+    # to fail on a bad config or a taken port, then return so "open" is instant.
+    Start-Sleep -Milliseconds 1500
+    if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
+      Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+      Write-Err "gateway exited immediately; see $logFile.err"
+      return $false
+    }
+    Write-Ok "gateway started (PID $($proc.Id)) on $apiUrl - WARP registers in the background"
+    return $true
+  }
   if (Wait-Health 90) {
     Write-Ok "gateway ready (PID $($proc.Id)) on $apiUrl"
     return $true
@@ -274,7 +306,7 @@ function Restart-GatewayForProxies {
     Start-Sleep -Milliseconds 500
   }
   $seen = Get-GatewayProxyTotal
-  Write-Warn ("  gateway serves {0} proxy line(s), expected {1}; a stale process may still hold port 8080" -f $seen, $Wanted)
+  Write-Warn ("  gateway serves {0} proxy line(s), expected {1}; a stale process may still hold port 8090" -f $seen, $Wanted)
   return $false
 }
 
@@ -309,38 +341,57 @@ function Show-Status {
 
 function Test-Chat([string]$model) {
   if (-not $model) { $model = 'deepseek-v4.1-flash-free' }
-  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return }
+  if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; return $false }
   Write-Info "sending test prompt to '$model'..."
   # generous budget: reasoning models (glm, beam) spend the first tokens thinking
-  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
+  # A tools array makes this a real client-shaped probe: OpenCode always sends one.
+  $tools = @(@{ type = 'function'; function = @{ name = 'bash'; description = 'run a shell command'; parameters = @{ type = 'object'; properties = @{ command = @{ type = 'string' } }; required = @('command') } } })
+  $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400; tools = $tools; tool_choice = 'auto' } | ConvertTo-Json -Depth 10 -Compress
   $tmp = [IO.Path]::GetTempFileName()
   Set-Content $tmp $body -NoNewline
-  $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
-  $curlExit = $LASTEXITCODE
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  try {
+    $out = & curl.exe -sS --noproxy '*' --connect-timeout 8 --max-time 35 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>&1
+    $curlExit = $LASTEXITCODE
+  } finally {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  }
   if ($curlExit -ne 0) {
     Write-Err ("test request failed (curl exit {0}); stopped after 35s. Check gateway WARP egress and upstream logs." -f $curlExit)
     if ($out) { Write-Host ($out | Out-String).Trim() }
-    return
+    return $false
   }
   try {
     $j = $out | ConvertFrom-Json
-    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return }
-    $txt = $j.choices[0].message.content
-    Write-Ok ("reply: " + ("$txt".Trim()))
+    if ($j.error) { Write-Err ("upstream: " + $j.error.message); return $false }
+    $msg = $j.choices[0].message
+    if ($msg.content) {
+      Write-Ok ("reply: " + ("$($msg.content)".Trim()))
+    } elseif ($msg.tool_calls) {
+      $names = (@($msg.tool_calls) | ForEach-Object { $_.function.name }) -join ', '
+      Write-Ok ("tool call: $names (tool path OK)")
+    } else {
+      Write-Ok 'empty content, no tool call'
+    }
     Write-Host ("  usage: prompt={0} completion={1}" -f $j.usage.prompt_tokens, $j.usage.completion_tokens) -ForegroundColor DarkGray
+    return $true
   } catch {
     Write-Err "unexpected response:"
     Write-Host $out
+    return $false
   }
 }
 
 function Test-ChatRaw([string]$model) {
   $body = @{ model = $model; messages = @(@{ role = 'user'; content = 'reply with exactly: PONG' }); max_tokens = 400 } | ConvertTo-Json -Depth 6 -Compress
   $tmp = [IO.Path]::GetTempFileName()
+  $cfgPath = $tmp + '.cfg'
   Set-Content $tmp $body -NoNewline
-  $out = & curl.exe -s --noproxy '*' --max-time 90 -H "Authorization: Bearer $apiKey" -H 'Content-Type: application/json' -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"' + "`n" + 'header = "Content-Type: application/json"') -NoNewline
+  try {
+    $out = & curl.exe -s --noproxy '*' --max-time 90 -K $cfgPath -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
+  } finally {
+    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
+  }
   if ("$out" -match 'Free usage limit') { return '429' }
   if ("$out" -match '"content"') { return '200' }
   return 'ERR'
@@ -365,13 +416,15 @@ function Get-LiveModels {
     return @($env:OC_UNLIMITED_SELFTEST_LIVE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   }
   $tmp = [IO.Path]::GetTempFileName()
+  $cfgPath = $tmp + '.cfg'
+  Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"') -NoNewline
   try {
-    & curl.exe -s --noproxy '*' --max-time 10 -H "Authorization: Bearer $apiKey" `
+    & curl.exe -s --noproxy '*' --max-time 10 -K $cfgPath `
       --output $tmp "$apiUrl/v1/models" 2>$null | Out-Null
     $j = Get-Content $tmp -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
     if ($j -and $j.data) { return @($j.data | ForEach-Object { [string]$_.id } | Where-Object { $_ }) }
   } catch {} finally {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
   }
   return @()
 }
@@ -487,7 +540,10 @@ function Test-SystemBlock([string]$model) {
   # probe from being routed through the user's long-running background service
   # (which would ignore our env and use the real DB anyway).
   $probeDir = Join-Path ([IO.Path]::GetTempPath()) 'oc-unlimited-probe'
-  $probeDb = Join-Path $probeDir 'probe.db'
+  # A synthetic app-only identity is carried in from the panel and isolates
+  # the throwaway CLI state. It is never written to the system or shared DB.
+  $hwid = [string]$env:OC_WARP_HWID
+  $probeDb = if ($hwid -match '^[\w-]{1,64}$') { Join-Path $probeDir ('probe-' + $hwid + '.db') } else { Join-Path $probeDir 'probe.db' }
   $oldDb = $env:OPENCODE_DB
   $o = ''
   $dropProbeDb = {
@@ -510,7 +566,44 @@ function Test-SystemBlock([string]$model) {
     }
     if (-not $reuse) { & $dropProbeDb }
     $env:OPENCODE_DB = $probeDb
-    $o = (& $exe run --standalone --archived -m ("opencode/" + $model) --format json 'a' 2>&1 | Out-String)
+    # Bound the probe. A hung `opencode run` used to wedge a whole rotation for
+    # minutes on cycle 1 with no further output and no way to advance.
+    $stem = Join-Path $env:TEMP ('oc-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+    $outF = $stem + '.out'
+    $errF = $stem + '.err'
+    # Direct egress: when WARP is in SOCKS proxy mode the plain CLI would go
+    # out on the host route and fail. Hand the child process the loopback proxy
+    # via env only - never set a system-wide proxy.
+    $oldHttp = $env:HTTP_PROXY
+    $oldHttps = $env:HTTPS_PROXY
+    $oldNo = $env:NO_PROXY
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 6
+    if ("$settings" -match '(?im)Mode:\s*\S*Proxy') {
+      # WARP's loopback port accepts HTTP CONNECT as well as SOCKS5; the opencode
+      # CLI (Bun/undici) only understands the HTTP form.
+      $env:HTTP_PROXY = 'http://127.0.0.1:40000'
+      $env:HTTPS_PROXY = 'http://127.0.0.1:40000'
+      $env:NO_PROXY = ''
+    }
+    try {
+      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--standalone', '--archived', '-m', ("opencode/" + $model), '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError $errF
+      if (-not $p.WaitForExit(120000)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+        Write-Warn 'probe timed out after 120s; rotating the block'
+        $o = ''
+      } else {
+        $o = ''
+        foreach ($f in @($outF, $errF)) {
+          try { $o += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {}
+        }
+      }
+    } finally {
+      try { Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue } catch {}
+      if ($null -eq $oldHttp) { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $oldHttp }
+      if ($null -eq $oldHttps) { Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $oldHttps }
+      if ($null -eq $oldNo) { Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue } else { $env:NO_PROXY = $oldNo }
+    }
   } catch {} finally {
     if ($null -eq $oldDb) { Remove-Item Env:\OPENCODE_DB -ErrorAction SilentlyContinue }
     else { $env:OPENCODE_DB = $oldDb }
@@ -533,6 +626,12 @@ function Test-SystemBlock([string]$model) {
 function Invoke-BlockProbe([string]$Model) {
   $m = Normalize-Model $Model
   $code = Test-SystemBlock $m
+  # Agent traffic rides the gateway/unlimited lane, not the direct CLI door.
+  # A direct-only 200 is not enough to call a block clean.
+  if ($code -eq '200' -and (Get-GatewayPid)) {
+    $gw = Test-ChatRaw $m
+    if ($gw -ne '200') { $code = $gw }
+  }
   $fallback = $null
   if ($code -eq 'MODEL' -and $m -ne 'deepseek-v4.1-flash-free') {
     Write-Warn ("model '{0}' is not available to the opencode client - checking the block with deepseek-v4.1-flash-free" -f $m)
@@ -555,18 +654,62 @@ function ConvertFrom-TraceIp {
   return ''
 }
 
+function Get-TunnelPosture {
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  $mode = 'unknown'
+  if ("$settings" -match '(?im)^\(.*?Mode:\s*([^\r\n]+)') { $mode = $Matches[1].Trim() }
+  $proxyMode = [bool]("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b')
+  $catchAll = @(Get-NetRoute -DestinationPrefix '0.0.0.0/5', '::/3' -ErrorAction SilentlyContinue |
+    Where-Object { $_.InterfaceAlias -eq 'CloudflareWARP' })
+  $wgcfSvc = Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction SilentlyContinue
+  $appProxy = $false
+  try {
+    $client = New-Object Net.Sockets.TcpClient
+    $client.Connect('127.0.0.1', 40000)
+    $client.Close()
+    $appProxy = $true
+  } catch {}
+  return [pscustomobject]@{
+    AppOnly = (Test-AppOnlyLane)
+    Mode = $mode
+    ProxyMode = $proxyMode
+    CatchAllRoutes = $catchAll.Count
+    WgcfSystemTunnel = [bool]($wgcfSvc -and $wgcfSvc.Status -eq 'Running')
+    AppProxyListening = $appProxy
+  }
+}
+
+function Ensure-AppOnlyWarpMode {
+  # App-only scope means WARP must stay in SOCKS proxy mode: a full-tunnel
+  # client installs catch-all 0.0.0.0/5 and ::/3 routes that capture other
+  # VPNs (Tailscale) and change the whole host, not just opencode.
+  if (-not (Test-AppOnlyLane)) { return $true }
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') { return $true }
+  Write-Info 'app-only scope: switching WARP from full tunnel to SOCKS proxy mode before rotation'
+  [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+  [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 15)
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+    Write-Err 'could not put WARP into app-only proxy mode; rotation refused'
+    return $false
+  }
+  return $true
+}
+
 function Reset-WarpBlock {
-  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10)
+  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10, [switch]$Force)
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (-not (Test-Path $warp)) { Write-Err 'warp-cli not found'; return $false }
+  if (-not (Ensure-AppOnlyWarpMode)) { return $false }
 
   $prev = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
 
   # pre-flight: don't rotate for a model the client cannot test, and don't
-  # rotate at all when the current block is already clean.
+  # rotate at all when the current block is already clean - unless forced.
   $probe = Invoke-BlockProbe $Model
-  if ($probe.Code -eq '200') {
+  if ($probe.Code -eq '200' -and -not $Force) {
     Write-Ok ("current block is already clean for opencode/{0} - no rotation needed" -f $probe.Model)
     $ErrorActionPreference = $prev
     return $true
@@ -577,22 +720,40 @@ function Reset-WarpBlock {
     return $false
   }
   $Model = $probe.Model
-
-  # A wgcf WireGuard tunnel owns the default route while it is up, so warp-cli
-  # cannot change the egress until it is removed.
-  $st = Read-WgcfState
-  if ($st.method -eq 'wireguard' -or $st.method -eq 'wg-quick') {
-    Write-Info 'removing active wgcf tunnel so warp-cli can rotate the route...'
-    Stop-WgcfWireGuardTunnel
-    if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
-      & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
-    }
-    # Keep the recorded account so a later wgcf attempt can still restore it;
-    # `method='warp-cli'` already tells the panel not to auto-resume it.
-    Write-WgcfState $st.active 'warp-cli'
+  if ($Force -and $probe.Code -eq '200') {
+    Write-Info ("forced rotation: current block answers for {0}; rotating anyway" -f $Model)
+  }
+  # A WARP key reset tears down the route. If the direct CLI is mid-turn it
+  # would get ECONNRESET; defer to the next scheduler tick instead.
+  if (Test-DirectCliBusy) {
+    Write-Warn 'rotation: direct CLI mid-turn - deferring WARP key reset'
+    $ErrorActionPreference = $prev
+    return $false
   }
 
-  for ($i = 1; $i -le $MaxCycles; $i++) {
+  # Serialize with the wgcf/usque supervisors: a forced warp-cli cycle tears
+  # down a WireGuard tunnel if one is up, so it must never race a rotation.
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-force')) {
+    Write-Err 'wgcf tunnel is busy; not rotating the WARP registration'
+    $ErrorActionPreference = $prev
+    return $false
+  }
+  try {
+    # A wgcf WireGuard tunnel owns the default route while it is up, so warp-cli
+    # cannot change the egress until it is removed.
+    $st = Read-WgcfState
+    if ($st.method -eq 'wireguard' -or $st.method -eq 'wg-quick') {
+      Write-Info 'removing active wgcf tunnel so warp-cli can rotate the route...'
+      Stop-WgcfWireGuardTunnel
+      if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
+        & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+      }
+      # Keep the recorded account so a later wgcf attempt can still restore it;
+      # `method='warp-cli'` already tells the panel not to auto-resume it.
+      Write-WgcfState $st.active 'warp-cli'
+    }
+
+    for ($i = 1; $i -le $MaxCycles; $i++) {
     Write-Info ("cycle {0}/{1}: rotating WARP registration..." -f $i, $MaxCycles)
     & $warp --accept-tos registration delete *>$null
     # Delete is synchronous; only wait when the client still reports Connected.
@@ -631,6 +792,9 @@ function Reset-WarpBlock {
     Write-Warn ("  {0} on {1} - burned, rotating again" -f $code, $ip)
   }
 
+  } finally {
+    Exit-WgcfTunnelLock
+  }
   $ErrorActionPreference = $prev
   Write-Err ("no clean block after {0} cycles. WARP's pool may be saturated; try again later." -f $MaxCycles)
   return $false
@@ -807,7 +971,9 @@ function Write-WgcfRegisterThrottle {
       strikes = $Strikes
       updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
-    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $wgcfThrottleFile -Encoding ASCII
+    $tmp = "$wgcfThrottleFile.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding ASCII
+    Move-Item -LiteralPath $tmp -Destination $wgcfThrottleFile -Force
   } catch {}
 }
 
@@ -1085,7 +1251,7 @@ function Wgcf-RegisterRotated {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') { $warpWasConnected = $true }
     }
     [void](Stop-WarpCliForTunnel $warp)
@@ -1339,7 +1505,8 @@ function Wgcf-List {
   $invColor = 'DarkGreen'
   if ($cleanInv.Count -le [int]$script:InventoryLowWater) { $invColor = 'Yellow' }
   elseif ($cleanInv.Count -lt [int]$script:InventoryTarget) { $invColor = 'DarkYellow' }
-  Write-Host ("clean inventory (fresh {0}m): {1}/{2} (low {3}){4}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $script:InventoryTarget, $script:InventoryLowWater, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' })) -ForegroundColor $invColor
+  $invPolicy = if ($script:ReactiveRotationOnly) { '  reactive: no spare' } else { '' }
+  Write-Host ("clean inventory (fresh {0}m): {1}/{2} (low {3}){4}{5}" -f [int]($script:AuditFreshnessSec / 60), $cleanInv.Count, $script:InventoryTarget, $script:InventoryLowWater, $(if ($cleanShown.Count) { '  ' + ($cleanShown -join ', ') + $cleanSuffix } else { '' }), $invPolicy) -ForegroundColor $invColor
   $refillDebt = Read-WgcfRefillDebt
   if ($refillDebt -gt 0) {
     Write-Host ("refill debt: {0} replacement(s) owed (pool ceiling {1})" -f $refillDebt, $script:InventoryMax) -ForegroundColor Yellow
@@ -1440,17 +1607,24 @@ $script:BurnRetentionSec = 86400   # burns.log keeps one day; a longer cooldown 
 $script:QuarantineSec   = 21600    # skip an account after 3 activation errors (6 h)
 $script:AutoGrowOnExhaust = $true  # all candidates burned -> register fresh accounts
 $script:GrowBatch = 5              # accounts registered per refill round (creation itself is unlimited)
-# Inventory policy: the pool that matters is the set of accounts with a fresh clean
-# 200, not the number of profile directories. Untested accounts are scanned and
-# classified, clean ones are kept, dead ones are deleted as soon as a sweep proves
-# them dead. Account *creation* has no ceiling - only the stored clean inventory is
-# capped, so a thin pool refills instead of refusing to grow.
-$script:InventoryTarget   = 5      # clean accounts to keep stored (the stored target)
-$script:InventoryMax      = 50     # operator ceiling for InventoryTarget (5..50)
-$script:InventoryLowWater = 4      # at or below this many clean, start registering replacements
+# Inventory policy (1:1): the pool that matters is the set of accounts with a
+# fresh clean 200, not the number of profile directories. The operator keeps
+# exactly one verified spare while one block is on the wire; when that block
+# approaches its budget the panel pre-warms (verify an existing candidate or
+# register one), and every sweep purges accounts untouched past
+# $script:StaleAccountSec, so unverified blocks never pile up. Account
+# *creation* has no ceiling - only the stored clean inventory is capped.
+$script:InventoryTarget   = 1      # one verified-clean spare kept stored (1:1 policy: the active block plus one)
+$script:InventoryMax      = 50     # operator ceiling for InventoryTarget (1..50)
+$script:InventoryLowWater = 0      # at or below this many clean, start registering replacements (0 = only when no spare waits)
+# Reactive-only policy: keep no spare ahead of need. Rotation still grows the
+# pool on demand (a rotation that runs out re-registers), but the background
+# inventory sweep, autoscale and 70% pre-warm are off, so the only trigger is a
+# free-usage error on the live lane.
+$script:ReactiveRotationOnly = $true
 $script:InventoryBatch    = 12     # accounts classified per probe round
 $script:InventoryRounds   = 6      # registration rounds per sweep: enough to lift a low-water pool to target in one pass (probes get 2x that budget)
-$script:PoolTarget = 5             # legacy alias (registration messages, dashboard)
+$script:PoolTarget = 1             # legacy alias (registration messages, dashboard)
 $script:FreshNetRetryCap = 2       # just-registered accounts: 2 port attempts (a live peer handshakes in ~1s)
 $script:DonorAttemptsPerSlot = 2   # distinct donors to try per registration slot before the direct path
 # Rotated (donor-bounced) registration is slow: it installs a tunnel per donor,
@@ -1717,9 +1891,10 @@ function Read-LaneState {
 # panel (CLI-only run).
 function Get-RoutedQuietSeconds {
   $last = [int64]0
+  $hasLog = Test-Path -LiteralPath $logFile
   try {
-    if (Test-Path -LiteralPath $logFile) {
-      foreach ($ln in (Get-Content -LiteralPath $logFile -Tail 400 -ErrorAction SilentlyContinue)) {
+    if ($hasLog) {
+      foreach ($ln in (Get-Content -LiteralPath $logFile -Tail 5000 -ErrorAction SilentlyContinue)) {
         if ($ln -notmatch '"event":"request_routed"') { continue }
         if ($ln -notmatch '"time":"([^"]+)"') { continue }
         $t = [int64]0
@@ -1728,7 +1903,16 @@ function Get-RoutedQuietSeconds {
       }
     }
   } catch {}
-  if ($last -le 0) { return [int64]86400 }
+  if ($last -le 0) {
+    # A present, non-empty log with no routed line in its tail is NOT evidence
+    # of quiet - the lines may simply have scrolled past. Report busy so a
+    # rotation cannot proceed into a live lane. Only a missing/empty log means
+    # "no traffic has ever been routed", which is safe to treat as idle.
+    $bytes = 0
+    if ($hasLog) { try { $bytes = (Get-Item -LiteralPath $logFile -ErrorAction SilentlyContinue).Length } catch {} }
+    if ($bytes -gt 0) { return [int64]0 }
+    return [int64]86400
+  }
   return ([int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() - $last))
 }
 
@@ -1737,25 +1921,80 @@ function Get-RoutedQuietSeconds {
 # rotation move while the one request that just hit a 429 is still counted.
 # Returns 'idle' or 'busy'. When the panel's lane-state is unavailable it falls
 # back to routed-log quiet so a CLI-only run still rotates.
+# A direct `opencode` client never crosses the gateway, so the gateway monitor
+# cannot see its in-flight turn. Read the session DB read-only and treat an
+# unfinished assistant row (or a queued user turn) on the direct provider as a
+# busy lane. A tunnel swap while that turn is streaming is what produces the
+# ECONNRESET the user sees.
+function Test-DirectSessionBusy {
+  param([object[]]$Activity, [int64]$NowMs = 0, [int]$MaxAgeSec = 900)
+  if ($NowMs -le 0) { $NowMs = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
+  $windowMs = [int64]([Math]::Max(1, $MaxAgeSec) * 1000)
+  $toI64 = { param($v) if ($null -eq $v -or $v -is [array]) { [int64]0 } else { [int64]$v } }
+  foreach ($r in @($Activity)) {
+    if (-not $r) { continue }
+    if ((& $toI64 $r.time_archived) -gt 0) { continue }
+    if ($null -ne $r.parent_id -and [string]$r.parent_id) { continue }
+    if ([string]$r.assistant_provider -ne 'opencode') { continue }
+    $age = [int64]$NowMs - (& $toI64 $r.newest_time)
+    if ($age -lt 0 -or $age -gt $windowMs) { continue }
+    if ([string]$r.newest_type -eq 'user') { return $true }
+    if ([string]$r.newest_type -eq 'assistant' -and -not [bool]$r.assistant_completed) { return $true }
+  }
+  return $false
+}
+
+function Test-DirectCliBusy {
+  param([string]$DbPath = '', [int]$MaxAgeSec = 900)
+  if (-not $DbPath) { $DbPath = Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db' }
+  if (-not (Test-Path -LiteralPath $DbPath)) { return $false }
+  $py = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $py) { return $false }
+  $helper = Join-Path $PSScriptRoot 'tools\direct-cli-busy.py'
+  if (-not (Test-Path -LiteralPath $helper)) { return $false }
+  $sinceMs = [int64]([DateTimeOffset]::Now.AddSeconds(-[Math]::Max(1, $MaxAgeSec)).ToUnixTimeMilliseconds())
+  $out = (& $py.Source $helper $DbPath $sinceMs 2>$null | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return $true }
+  try {
+    # PS 5.1 pipes a JSON array through ConvertFrom-Json as one nested array;
+    # -InputObject keeps the rows flat.
+    $rows = @(ConvertFrom-Json -InputObject $out)
+  } catch { return $true }
+  return (Test-DirectSessionBusy -Activity $rows -MaxAgeSec $MaxAgeSec)
+}
 function Wait-LaneIdle {
-  param([int]$TimeoutSec = 30, [switch]$AllowSingleRequest)
+  param([int]$TimeoutSec = 30, [switch]$AllowSingleRequest, [switch]$SkipDirectCheck)
   $deadline = (Get-Date).AddSeconds([Math]::Max(0, $TimeoutSec))
   $confirm = 0
   $waited = 0
+  $directBusy = $false
+  $directCheckedAt = [int64]0
   while ($true) {
+    $tickNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    if (-not $SkipDirectCheck -and ($tickNow - $directCheckedAt) -ge 3) {
+      $directCheckedAt = $tickNow
+      $directBusy = Test-DirectCliBusy
+    }
     $s = Read-LaneState
     if ($s.Known) {
       $reqOk = if ($AllowSingleRequest) { [int]$s.Requests -le 1 } else { [int]$s.Requests -eq 0 }
-      if ($reqOk -and [int]$s.Streams -eq 0) { $confirm++ } else { $confirm = 0 }
+      if ($reqOk -and [int]$s.Streams -eq 0 -and -not $directBusy) { $confirm++ } else { $confirm = 0 }
       if ($confirm -ge 2) { return 'idle' }
-    } elseif ((Get-RoutedQuietSeconds) -ge [int]$script:WgcfDrainQuietSec) {
+    } elseif ((Get-RoutedQuietSeconds) -ge [int]$script:WgcfDrainQuietSec -and -not $directBusy) {
       return 'idle'
     } else {
       $confirm = 0
     }
-    if ((Get-Date) -ge $deadline) { break }
+    if ((Get-Date) -ge $deadline) {
+      # A busy gateway can be drained best-effort, but a live direct CLI turn
+      # cannot be cut at all - report it distinctly so even a forced rotation
+      # defers instead of swapping the tunnel mid-stream.
+      if ($directBusy) { return 'direct-busy' }
+      break
+    }
     if ($waited -gt 0 -and ($waited % 5) -eq 0) {
       $d = if ($s.Known) { 'reqs={0} streams={1}' -f $s.Requests, $s.Streams } else { 'lane-state unknown' }
+      if ($directBusy) { $d += ', direct=busy' } else { $d += ', direct=idle' }
       Write-Info ('drain: waiting for lane idle ({0}) - {1}s' -f $d, $waited)
     }
     Start-Sleep -Milliseconds 1000
@@ -1929,7 +2168,7 @@ function Test-WgcfTunnelActive {
   # actually the live egress (verified: handshakes but carries no traffic).
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (Test-Path $warp) {
-    $st = (& $warp --accept-tos status 2>&1 | Out-String)
+    $st = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($st -match 'Status update:\s*Connected') { return $false }
   }
   return $true
@@ -2181,7 +2420,7 @@ function Get-WgcfTunnelRxBytes {
 function Stop-WarpCliForTunnel {
   param([string]$WarpExe)
   if (-not $WarpExe -or -not (Test-Path $WarpExe)) { return $false }
-  $st = (& $WarpExe --accept-tos status 2>&1 | Out-String)
+  $st = try { (& $WarpExe --accept-tos status 2>&1 | Out-String) } catch { '' }
   if ($st -notmatch 'Status update:\s*Connected') { return $false }
   & $WarpExe --accept-tos disconnect *>$null 2>&1
   [void](Wait-Until ({ -not ((& $WarpExe --accept-tos status 2>&1 | Out-String) -match 'Status update:\s*Connected') }.GetNewClosure()) 6 250)
@@ -2218,7 +2457,7 @@ function Write-WgcfAttemptSnapshot {
     $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warp = 'missing'
     if (Test-Path $warpExe) {
-      $st = (& $warpExe --accept-tos status 2>&1 | Out-String)
+      $st = try { (& $warpExe --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($st -match 'Status update:\s*Connected') { $warp = 'connected' }
       elseif ($st -match 'Status update:\s*Connecting') { $warp = 'connecting' }
       elseif ($st -match 'Status update:\s*Disconnected') { $warp = 'disconnected' }
@@ -2301,6 +2540,7 @@ function Record-AccountAttempt {
       catch [System.Threading.AbandonedMutexException] { $held = $true }
     } catch { $mutex = $null; $held = $false }
     try {
+      if (-not $held) { return }
       Add-Content $accountAttemptLog -Value $line -Encoding UTF8
       $cut = $ts - 604800
       $all = @(Get-Content $accountAttemptLog -ErrorAction SilentlyContinue)
@@ -2619,6 +2859,7 @@ function Add-WgcfRefillDebt {
     catch [System.Threading.AbandonedMutexException] { $held = $true }
   } catch { $mutex = $null; $held = $false }
   try {
+    if (-not $held) { return }
     $before = Read-WgcfRefillDebt
     $after = $before + [int64]$Count
     Write-WgcfRefillDebt $after
@@ -2647,6 +2888,9 @@ function Pay-WgcfRefillDebt {
     catch [System.Threading.AbandonedMutexException] { $held = $true }
   } catch { $mutex = $null; $held = $false }
   try {
+    # Do not subtract from a stale read when the lock timed out. Report the
+    # still-owed debt instead so the caller retries rather than double-paying.
+    if (-not $held) { return (Read-WgcfRefillDebt) }
     $before = Read-WgcfRefillDebt
     $left = [Math]::Max([int64]0, [int64]$before - [int64]$Count)
     Write-WgcfRefillDebt $left
@@ -2675,6 +2919,9 @@ function Get-WgcfRefillNeed {
   if ($Ceiling -le 0) { $Ceiling = [int]$script:InventoryMax }
   $room = [Math]::Max(0, [int]$Ceiling - [int]$Profiles)
   $need = [Math]::Max([Math]::Max(0, [int]$Target - [int]$Clean), [int]$Debt)
+  # 1:1 policy: owed debt accelerates a due refill but never registers past the
+  # stored target, so the pool cannot regrow into a pile.
+  if ($Target -gt 0) { $need = [Math]::Min($need, [Math]::Max(0, [int]$Target - [int]$Clean)) }
   $need = [Math]::Min($need, $room)
   if ($MaxBatch -gt 0) { $need = [Math]::Min($need, $MaxBatch) }
   return [Math]::Max(0, $need)
@@ -2701,10 +2948,16 @@ function Invoke-WgcfRefillDebt {
     return 0
   }
   $profiles = Get-WgcfProfileCount
-  $want = Get-WgcfRefillNeed -Clean 0 -Target 0 -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch $Max
+  # 1:1 policy: the settle path registers toward the stored target like every
+  # other refill - debt accelerates, never inflates.
+  $clean = [int]@(Get-WgcfCleanAccounts).Count
+  $want = Get-WgcfRefillNeed -Clean $clean -Target ([int]$script:InventoryTarget) -Debt $debt -Profiles $profiles -Ceiling $script:InventoryMax -MaxBatch $Max
   if ($want -le 0) {
     if ($profiles -ge [int]$script:InventoryMax) {
       Write-Warn ("refill: debt {0} held - pool is at the ceiling ({1})" -f $debt, $script:InventoryMax)
+    } elseif ($clean -ge [int]$script:InventoryTarget -and $debt -gt 0) {
+      Write-Info ("refill: {0} owed cancelled - the 1:1 pool is at its target ({1})" -f $debt, $script:InventoryTarget)
+      [void](Pay-WgcfRefillDebt -Count ([int64]$debt))
     }
     return 0
   }
@@ -2987,6 +3240,7 @@ function Record-AccountBurn {
       catch [System.Threading.AbandonedMutexException] { $held = $true }
     } catch { $mutex = $null; $held = $false }
     try {
+      if (-not $held) { return }
       Add-Content $accountBurnLog -Value ("$ts`t$Account`t$Model`t$Code") -Encoding UTF8
       # keep the file small: drop anything older than the retention window
       $cut = $ts - $script:BurnRetentionSec
@@ -3056,6 +3310,14 @@ function Wgcf-TestAccount {
   $totalAttempts = $maxAttempts + $rerollBudget
 
   for ($attempt = 0; $attempt -lt $totalAttempts; $attempt++) {
+    # A rotation can run for minutes across many accounts and port retries. The
+    # start-of-sweep drain cannot see a turn the user begins halfway through, so
+    # re-check right before every tunnel install. Returning BUSY (not ACT/NET)
+    # keeps the account's strike history intact and lets the caller defer.
+    if (Test-DirectCliBusy) {
+      Write-Warn ("  ${name}: direct CLI mid-turn - deferring tunnel install")
+      return [pscustomobject]@{ Code = 'BUSY'; Method = $mode }
+    }
     $endpoint = Get-WgcfRetryEndpoint -PeerHost $hostPart -Attempt $attempt -Ports $ports
     $activated = $false
     $actSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3261,6 +3523,7 @@ function Wgcf-TestAccount {
 function Reset-WarpBlockWgcf {
   param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 10, [int]$CooldownSec = -1, [switch]$Force, [switch]$Rotate)
   if (-not (Test-Wgcf)) { Write-Err 'wgcf.exe not found'; return $false }
+  if (-not (Ensure-AppOnlyWarpMode)) { return $false }
   if ($CooldownSec -lt 0) { $CooldownSec = $script:BurnCooldownSec }
   # burns.log is trimmed to one day, so a cooldown beyond that would silently
   # stop skipping anything. Clamp instead of pretending it works.
@@ -3324,6 +3587,10 @@ function Reset-WarpBlockWgcf {
   if ($wgcfActive) {
     $proactive = [bool]$Rotate
     $drain = Wait-LaneIdle -TimeoutSec ([int]$script:WgcfDrainSec) -AllowSingleRequest:(-not $proactive)
+    if ($drain -eq 'direct-busy') {
+      Write-Warn 'rotation: direct CLI mid-turn - deferring (no tunnel swap while the client is streaming)'
+      return $false
+    }
     if ($drain -ne 'idle') {
       if ($proactive) {
         Write-Warn 'rotation: gateway lane still busy - deferring (keeping the current clean account)'
@@ -3342,7 +3609,7 @@ function Reset-WarpBlockWgcf {
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   $warpWasConnected = $false
   if (Test-Path $warp) {
-    $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+    $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($ws -match 'Status update:\s*Connected') {
       Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
       $warpWasConnected = Stop-WarpCliForTunnel $warp
@@ -3488,6 +3755,7 @@ function Reset-WarpBlockWgcf {
       Record-AccountAttempt $preName $code $pfx
       if ($code -eq '200') { $success = $true; break }
       if ($code -eq 'MODEL') { $stop = $true; break }
+      if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
       if ($code -eq '429') {
         Record-AccountBurn $preName $Model $code
         $burned[$preName] = $true
@@ -3594,6 +3862,7 @@ function Reset-WarpBlockWgcf {
     if ($code -eq '200') { $success = $true; break }
     if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
     if ($code -eq 'MODEL') { $stop = $true; break }
+    if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
     if ($code -eq '429') {
       Record-AccountBurn $d.Name $Model $code
       $burned[$d.Name] = $true
@@ -3689,6 +3958,7 @@ function Reset-WarpBlockWgcf {
         if ($code -eq '200') { $success = $true; break }
         if ($code -eq 'SAME') { Write-Warn ("  {0} shares the current /64 - trying another" -f $d.Name); continue }
         if ($code -eq 'MODEL') { $stop = $true; break }
+        if ($code -eq 'BUSY') { Write-Warn 'rotation: direct CLI mid-turn - deferring'; $stop = $true; break }
         if ($code -eq '429') {
       Record-AccountBurn $d.Name $Model $code
       $burned[$d.Name] = $true
@@ -3803,6 +4073,12 @@ function Reset-WarpBlockWgcf {
 # missing, unreadable, or whose profile is gone is left alone (no guesswork).
 function Wgcf-Resume {
   $state = Read-WgcfState
+  # state.json is user-writable; never let its active field become a path or
+  # argument to an elevated WireGuard install.
+  if ($state.active -and [string]$state.active -notmatch '^account_[A-Za-z0-9_-]{1,64}$') {
+    Write-Err "invalid wgcf active account name: $($state.active)"
+    return $false
+  }
   if (-not $state.active) {
     Write-Info 'no last active wgcf account recorded; nothing to resume'
     return $true
@@ -3818,6 +4094,19 @@ function Wgcf-Resume {
     return $true
   }
   if (Test-WgcfTunnelActive $mode) {
+    # An installed tunnel is only "our" account if the config hash matches;
+    # a crash mid-rotation can leave a candidate profile on the wire.
+    $installed = Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')
+    if (Test-Path -LiteralPath $installed) {
+      try {
+        $want = (Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash
+        $have = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+        if ($want -ne $have) {
+          Write-Warn ("installed wgcf tunnel is a different config than account {0}; not claiming resume" -f $state.active)
+          return $false
+        }
+      } catch {}
+    }
     Write-Ok ("wgcf account {0} is already active" -f $state.active)
     return $true
   }
@@ -3834,7 +4123,7 @@ function Wgcf-Resume {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') {
         Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
         & $warp --accept-tos disconnect *>$null 2>&1
@@ -4650,7 +4939,7 @@ function Wgcf-Audit {
   $warpWasConnected = $false
   if (Test-Path $warp) {
     try {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') { $warpWasConnected = $true }
     } catch {}
   }
@@ -4718,6 +5007,7 @@ function Wgcf-Audit {
       elseif ($code -eq 'NET') { $dead++; $netAccounts += $d.Name }
       elseif ($code -eq 'ACT') { $dead++ }
       elseif ($code -eq 'MODEL') { Write-Warn 'audit: model unavailable - stopping'; break }
+      elseif ($code -eq 'BUSY') { Write-Warn 'audit: direct CLI mid-turn - stopping'; break }
     } finally { Exit-WgcfTunnelLock }
   }
 
@@ -4779,6 +5069,32 @@ function Get-WgcfUsePick {
     if ($pick) { return $pick }
   }
   return ($inv | Select-Object -First 1)
+}
+
+# One wgcf pass walks 1/12..12/12. If no clean /64 answers, reset the WARP
+# registration keys once and walk the accounts again. Bounded to three rounds:
+# 12/12 -> reset keys -> 1/12..12/12 -> reset keys -> 1/12..12/12. A clean
+# block in any round wins; a model error or forced pick stops the loop.
+function Invoke-WgcfWithWarpKeyFallback {
+  param([string]$Model = 'deepseek-v4.1-flash-free', [int]$MaxCycles = 12,
+        [int]$CooldownSec = -1, [int]$Rounds = 3, [switch]$Force, [switch]$Rotate)
+  if ($Rounds -lt 1) { $Rounds = 1 }
+  for ($round = 1; $round -le $Rounds; $round++) {
+    Write-Info ("wgcf round {0}/{1}: scanning up to {2} account(s)" -f $round, $Rounds, $MaxCycles)
+    if (Reset-WarpBlockWgcf -Model $Model -MaxCycles $MaxCycles -CooldownSec $CooldownSec -Force:$Force -Rotate:$Rotate) {
+      return $true
+    }
+    if ($round -ge $Rounds) { break }
+    if (Test-DirectCliBusy) {
+      Write-Warn 'rotation: direct CLI mid-turn - deferring the WARP key reset'
+      return $false
+    }
+    Write-Warn ("wgcf round {0}/{1} found no clean block - WARP key reset {0}/{2}" -f $round, $Rounds, ($Rounds - 1))
+    if (-not (Reset-WarpBlock -Model $Model -MaxCycles 1 -Force)) {
+      Write-Warn 'WARP key reset failed - giving the remaining wgcf rounds a chance anyway'
+    }
+  }
+  return $false
 }
 
 function Wgcf-Use {
@@ -4846,7 +5162,7 @@ function Wgcf-Use {
     $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
     $warpWasConnected = $false
     if (Test-Path $warp) {
-      $ws = (& $warp --accept-tos status 2>&1 | Out-String)
+      $ws = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
       if ($ws -match 'Status update:\s*Connected') {
         Write-Info 'disconnecting warp-cli so the WireGuard account can take the route...'
         & $warp --accept-tos disconnect *>$null 2>&1
@@ -5033,7 +5349,7 @@ function Wgcf-Cleanup {
   }
   $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
   if (Test-Path $warp) {
-    $st = (& $warp --accept-tos status 2>&1 | Out-String)
+    $st = try { (& $warp --accept-tos status 2>&1 | Out-String) } catch { '' }
     if ($st -notmatch 'Status update:\s*Connected') {
       Write-Info 'restoring warp-cli egress...'
       & $warp --accept-tos connect *>$null 2>&1
@@ -5230,11 +5546,15 @@ function Test-WgcfReadOnlyScan {
 function Test-WgcfInventoryRefillDue {
   param([int]$Clean = 0, [int]$Target = 0, [int]$LowWater = 0, [int64]$Debt = 0, [switch]$Force)
   if ($Force) { return $true }
-  # Owed replacements outrank the target check: an account was actually deleted
-  # and its replacement has not been registered yet, so the pool must grow even
-  # while the clean set still looks healthy.
-  if ($Debt -gt 0) { return $true }
+  # Reactive-only: refill belongs to a rotation that has actually run out, not to
+  # a schedule. An explicit -Force (manual wgcf-inventory / operator action) wins.
+  if ($script:ReactiveRotationOnly) { return $false }
+  # The target check outranks the debt: under the 1:1 policy the pool is never
+  # grown past its stored target, so owed replacements from the old wide-target
+  # era (or a deletion burst) accelerate a due refill but never inflate one -
+  # a refill at target cancels the remainder instead.
   if ($Clean -ge $Target) { return $false }
+  if ($Debt -gt 0) { return $true }
   return ($Clean -le $LowWater)
 }
 
@@ -5270,6 +5590,12 @@ function Repair-WgcfInventory {
 
   $mode = Get-WgcfActivationMode
   $canGrow = ($mode -eq 'wireguard' -or $mode -eq 'wg-quick')
+  # 1:1 policy: shed the pile first. Accounts untouched past StaleAccountSec
+  # are "not sure if working" by definition - purge them before classifying so
+  # the probe budget goes to real candidates and unverified blocks never
+  # accumulate. The active account, the pinned backups and the last-two floor
+  # are honoured by Remove-WgcfAccount. A -DryRun must not delete anything.
+  if (-not $DryRun) { [void](Invoke-WgcfStalePurge) }
   $clean = [int]@(Get-WgcfCleanAccounts).Count
   $debt = Read-WgcfRefillDebt
   $profiles = @(Get-ChildItem $wgcfDir -Directory -ErrorAction SilentlyContinue |
@@ -5705,8 +6031,9 @@ function Show-Doctor {
     if ($ocKey -eq $apiKey) { DocPass 'API key matches config.json server_keys[0]' }
     else { DocFail -m 'API key mismatch: opencode.jsonc != config.json server_keys[0]' -id 'key' }
   } else { DocWarn 'opencode.jsonc has no provider.opencode-unlimited.options.apiKey' }
-  if ($ocProv -and $ocProv.options -and $ocProv.options.baseURL -and ([string]$ocProv.options.baseURL -ne "$apiUrl/v1")) {
-    DocWarn ('baseURL ' + $ocProv.options.baseURL + ' != ' + $apiUrl + '/v1')
+  $knownBases = @("$apiUrl/v1", 'http://127.0.0.1:8083/v1')
+  if ($ocProv -and $ocProv.options -and $ocProv.options.baseURL -and ($knownBases -notcontains [string]$ocProv.options.baseURL)) {
+    DocWarn ('baseURL ' + $ocProv.options.baseURL + ' is not a known gateway/router lane')
   }
 
   # --- live model list
@@ -5905,7 +6232,9 @@ function Show-Doctor {
     if ($ocJsonc -and $ocKey -and ($ocKey -ne $apiKey)) {
       try {
         $txt = [IO.File]::ReadAllText($ocJsonc)
-        $m = [regex]::Match($txt, '("apiKey"\s*:\s*")[^"]*(")')
+        # Anchor to the opencode-unlimited provider block. A global first-match
+        # would overwrite another provider's credential if the file is reordered.
+        $m = [regex]::Match($txt, '("opencode-unlimited"\s*:\s*\{.*?"apiKey"\s*:\s*")[^"]*(")', 'Singleline')
         if ($m.Success) {
           $newVal = $m.Groups[1].Value + $apiKey + $m.Groups[2].Value
           $txt2 = $txt.Remove($m.Index, $m.Length).Insert($m.Index, $newVal)
@@ -5960,10 +6289,78 @@ function Show-Doctor {
   return ($remaining.Count -eq 0)
 }
 
+# ---- auto fix -------------------------------------------------------------
+# Non-destructive one-shot repair for the config-drift failures that surface as
+# "invalid local API key" in the TUI. Reuses the doctor's safe repairs (apiKey
+# sync from config.json server_keys[0], pid, models.txt, temp leftovers), then
+# verifies the gateway is healthy and a real chat probe answers. It never
+# deletes accounts, clears session state, or rewrites keys outside those files.
+function Invoke-AutoFix {
+  Write-Info 'auto fix: running safe config repairs (doctor --fix)...'
+  $docOk = $false
+  try { $docOk = [bool](Show-Doctor -Fix) } catch { Write-Warn ('auto fix: doctor failed: ' + $_.Exception.Message) }
+
+  # Confirm the gateway is up before probing; a down gateway is not a config
+  # problem and should not be reported as one.
+  $health = $null
+  try { $health = Get-Health | ConvertFrom-Json } catch {}
+  if (-not $health -or $health.ready -ne $true) {
+    Write-Err 'auto fix: gateway is not ready (start it or check /healthz)'
+    return $false
+  }
+  Write-Ok 'auto fix: gateway health ready=true'
+
+  # The config that broke this was opencode.jsonc drifting from config.json.
+  # Show-Doctor -Fix syncs the apiKey, so a live chat probe now exercises the
+  # gateway path. A 200 is a clean answer; a 429 still proves the key was
+  # accepted and the request reached upstream (only the free quota is spent),
+  # so config is healthy and rotation - not repair - is what is needed. An ERR
+  # means the request never reached upstream and is a real remaining failure.
+  $probe = Test-ChatRaw 'deepseek-v4.1-flash-free'
+  if ($probe -eq '429') {
+    Write-Warn 'auto fix: config healthy; upstream free limit reached - rotate the egress block to resume chat'
+  } elseif ($probe -ne '200') {
+    Write-Err ('auto fix: live chat probe failed (' + $probe + ') - gateway/egress did not answer')
+    return $false
+  } else {
+    Write-Ok 'auto fix: gateway healthy and chat probe answered PONG'
+  }
+  if (-not $docOk) { Write-Warn 'auto fix: some doctor checks still fail - run Doctor for detail' }
+  else { Write-Ok 'auto fix: config consistency checks pass' }
+  return $true
+}
+
 # ---- support bundle ------------------------------------------------------
 $queueUrl     = 'http://127.0.0.1:8082'
 $queuePidFile = Join-Path $root 'oc-queue.pid'
 $queueScript  = Join-Path $root 'queue-proxy.mjs'
+$routerUrl     = 'http://127.0.0.1:8083'
+# Share the router wrapper's state namespace so the watchdog and oc2api.ps1
+# cannot both think they own (or fail to own) the same 8083 instance.
+$routerStateDir = Join-Path $env:LOCALAPPDATA 'oc-unlimited\router'
+$routerPidFile = Join-Path $routerStateDir 'router.pid'
+# tools\router-watch.ps1 gates on the legacy root path. Publish to both so a
+# router started from here is still visible to the watchdog (and a missing
+# legacy file can never silently disable revive).
+$routerLegacyPidFile = Join-Path $root 'oc-router.pid'
+
+function Set-RouterPid([int]$Id) {
+  foreach ($p in @($routerPidFile, $routerLegacyPidFile)) {
+    if (-not $p) { continue }
+    try {
+      $dir = Split-Path -Parent $p
+      if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      [IO.File]::WriteAllText($p, ([string]$Id + "`n"))
+    } catch {}
+  }
+}
+
+function Remove-RouterPidFiles {
+  foreach ($p in @($routerPidFile, $routerLegacyPidFile)) {
+    if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+  }
+}
+$routerScript  = Join-Path $root 'tools\model-router.mjs'
 $scheduleName = 'OpenCode Unlimited Self-Test'
 
 function Protect-Text([string]$Text) {
@@ -5972,6 +6369,7 @@ function Protect-Text([string]$Text) {
   $t = [regex]::Replace($t, '(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', '<redacted-private-key>')
   $t = [regex]::Replace($t, '(?im)(PrivateKey\s*=\s*)[^\r\n]+', '$1<redacted>')
   $t = [regex]::Replace($t, '(?i)(Bearer\s+)[A-Za-z0-9._\-]{4,}', '$1<redacted>')
+  $t = [regex]::Replace($t, '(?i)("X-MCP-Auth"\s*:\s*)"[^"]+"', '$1"<redacted>"')
   $t = [regex]::Replace($t, '(?i)("(?:server_keys|zen_keys|go_keys|apiKey|api_key|password|password_hash|token|secret|private_key)"\s*:\s*)("(?:[^"\\]|\\.)*"|\[[^\]]*\]|[^,\r\n}]+)', '$1"<redacted>"')
   $t = [regex]::Replace($t, '(?i)((?:^|\s)(?:server_keys|apiKey|password|token|secret)\s*[=:]\s*)[^\s,;]+', '$1<redacted>')
   foreach ($lit in @($apiKey, 'local-test-key', 'change-this-local-key')) {
@@ -6163,13 +6561,21 @@ function Start-QueueProxy {
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($queueScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
   } catch { Write-Err ('queue proxy start failed: ' + $_.Exception.Message); return $false }
-  $proc.Id | Set-Content $queuePidFile -Encoding ASCII
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt 10) {
     $s = Get-QueueStats
-    if ($s) { Write-Ok ("queue proxy ready (PID {0}, concurrency {1}, maxDepth {2})" -f $proc.Id, $s.concurrency, $s.maxDepth); return $true }
+    if ($s) {
+      # Publish the PID only after the listener answers: a stale PID from a
+      # failed bind makes status lie and stop kill nothing.
+      if ($proc.HasExited) { Write-Err 'queue proxy exited before it answered'; return $false }
+      $proc.Id | Set-Content $queuePidFile -Encoding ASCII
+      Write-Ok ("queue proxy ready (PID {0}, concurrency {1}, maxDepth {2})" -f $proc.Id, $s.concurrency, $s.maxDepth)
+      return $true
+    }
+    if ($proc.HasExited) { Write-Err 'queue proxy exited before it answered'; return $false }
     Start-Sleep -Milliseconds 250
   }
+  try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
   Write-Err "queue proxy did not answer within 10s (see $queueLog)"
   return $false
 }
@@ -6204,7 +6610,7 @@ function Show-QueueStatus {
   if (Test-Path $ocJsonc) {
     $txt = Get-Content $ocJsonc -Raw
     if ($txt -match '127\.0\.0\.1:8082') { Write-Ok 'opencode.jsonc baseURL -> queue (8082)' }
-    else { Write-Info 'opencode.jsonc baseURL -> gateway (8080); run "queue on" to route through the queue' }
+    else { Write-Info 'opencode.jsonc baseURL -> gateway (8090); run "queue on" to route through the queue' }
   }
   return [bool]$s
 }
@@ -6213,7 +6619,114 @@ function Set-QueueBaseUrl([int]$Port) {
   $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
   if (-not (Test-Path $ocJsonc)) { Write-Err "opencode.jsonc not found at $ocJsonc"; return $false }
   $txt = [IO.File]::ReadAllText($ocJsonc)
-  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82)(/v1)(")')
+  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82|83)(/v1)(")')
+  if (-not $m.Success) { Write-Err 'no provider baseURL matching http://127.0.0.1:80xx/v1 in opencode.jsonc'; return $false }
+  if (('80' + $m.Groups[2].Value) -eq [string]$Port) { Write-Info ("baseURL already points at port {0}" -f $Port); return $true }
+  $newVal = $m.Groups[1].Value + 'http://127.0.0.1:' + $Port + '/v1' + $m.Groups[4].Value
+  $txt2 = $txt.Remove($m.Index, $m.Length).Insert($m.Index, $newVal)
+  [IO.File]::WriteAllText($ocJsonc, $txt2, (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("opencode.jsonc baseURL -> http://127.0.0.1:{0}/v1 (restart the TUI to apply)" -f $Port)
+  return $true
+}
+
+# ---- model router (external Node sidecar) --------------------------------
+function Get-RouterPid {
+  if (-not (Test-Path $routerPidFile)) { return $null }
+  [int]$q = 0
+  $raw = ((Get-Content $routerPidFile -Raw -ErrorAction SilentlyContinue) -as [string])
+  if ($raw -and [int]::TryParse($raw.Trim(), [ref]$q)) {
+    # A recycled PID must not be mistaken for the router and killed.
+    $ci = Get-CimInstance Win32_Process -Filter "ProcessId=$q" -ErrorAction SilentlyContinue
+    if ($ci -and $ci.Name -eq 'node.exe' -and $ci.CommandLine -match 'model-router\.mjs') { return $q }
+  }
+  return $null
+}
+
+function Get-RouterStats {
+  try {
+    return (Invoke-RestMethod -Uri "$routerUrl/_router" -TimeoutSec 3 -ErrorAction Stop)
+  } catch { return $null }
+}
+
+function Start-ModelRouter {
+  if (-not (Test-Path $routerScript)) { Write-Err "model-router.mjs missing at $routerScript"; return $false }
+  if (Get-RouterStats) { Write-Ok "model router already running on $routerUrl"; return $true }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) { Write-Err 'node is not on PATH (model router needs Node.js)'; return $false }
+  if (-not (Test-Path -LiteralPath $routerStateDir)) { New-Item -ItemType Directory -Path $routerStateDir -Force | Out-Null }
+  $routerLog = Join-Path $routerStateDir 'router.log'
+  $env:OC_ROUTER_LISTEN = '127.0.0.1:8083'
+  $env:OC_ROUTER_STATE = Join-Path $routerStateDir 'router-state.json'
+  $env:OC_ROUTER_LOG = $routerLog
+  # Never let the router's exhaustion path churn the system WARP identity from
+  # this wrapper - same policy as tools\model-router.ps1.
+  $env:OC_ROUTER_RESET = '0'
+  try {
+    $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
+  } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt 10) {
+    $s = Get-RouterStats
+    if ($s) {
+      # Publish the PID only once the listener answers - same rule as the queue
+      # proxy. An early write lets two overlapping starters both pass the
+      # "already running" check and leaves a dead PID when the loser fails bind.
+      if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
+      Set-RouterPid $proc.Id
+      Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count)
+      return $true
+    }
+    if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Err "model router did not answer within 10s (see $routerLog)"
+  return $false
+}
+
+function Stop-ModelRouter {
+  $q = Get-RouterPid
+  if ($q) {
+    Stop-Process -Id $q -Force -ErrorAction SilentlyContinue
+    Remove-RouterPidFiles
+    Write-Ok ("model router stopped (PID {0})" -f $q)
+    return $true
+  }
+  $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'model-router\.mjs' })
+  Remove-RouterPidFiles
+  if ($procs.Count -eq 0) { Write-Info 'model router is not running'; return $true }
+  foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+  Write-Ok ("model router stopped ({0} process(es))" -f $procs.Count)
+  return $true
+}
+
+function Show-RouterStatus {
+  $s = Get-RouterStats
+  $q = Get-RouterPid
+  $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+  if (-not $s) {
+    Write-Warn ("model router is not responding on {0}" -f $routerUrl)
+    if ($q) { Write-Info ("stale oc-router.pid (PID {0})" -f $q) }
+  } else {
+    $open = @($s.models | Where-Object { $_.state -eq 'open' }).Count
+    Write-Ok ("model router {0} (PID {1}, {2}/{3} open)" -f $routerUrl, $q, $open, @($s.models).Count)
+    if ($s.reset) {
+      $resetState = if ($s.reset.enabled) { 'on' } else { 'off' }
+      Write-Host ("reset={0} last={1} attempts={2} refused={3}" -f $resetState, $s.reset.lastResult, $s.reset.attempts, $s.reset.refused) -ForegroundColor DarkGray
+    }
+  }
+  if (Test-Path $ocJsonc) {
+    $txt = Get-Content $ocJsonc -Raw
+    if ($txt -match '127\.0\.0\.1:8083') { Write-Ok 'opencode.jsonc baseURL -> router (8083)' }
+    else { Write-Info 'opencode.jsonc baseURL -> gateway (8090); run "router on" to route through the router' }
+  }
+  return [bool]$s
+}
+
+function Set-RouterBaseUrl([int]$Port) {
+  $ocJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+  if (-not (Test-Path $ocJsonc)) { Write-Err "opencode.jsonc not found at $ocJsonc"; return $false }
+  $txt = [IO.File]::ReadAllText($ocJsonc)
+  $m = [regex]::Match($txt, '("baseURL"\s*:\s*")http://127\.0\.0\.1:80(80|82|83)(/v1)(")')
   if (-not $m.Success) { Write-Err 'no provider baseURL matching http://127.0.0.1:80xx/v1 in opencode.jsonc'; return $false }
   if (('80' + $m.Groups[2].Value) -eq [string]$Port) { Write-Info ("baseURL already points at port {0}" -f $Port); return $true }
   $newVal = $m.Groups[1].Value + 'http://127.0.0.1:' + $Port + '/v1' + $m.Groups[4].Value
@@ -6227,6 +6740,48 @@ function Set-QueueBaseUrl([int]$Port) {
 # supplies the directory and id straight from the session DB. --auto clears
 # permissions that were not explicitly denied; --standalone is deliberately
 # omitted so the real session is continued instead of a throwaway probe DB.
+# A resume runs headless, but opencode's default transport is the shared
+# background service - the same one every interactive client is attached to. A
+# run without --standalone therefore lands in the live session and is rendered
+# in the user's own terminal as if they had typed it. Keep the resume on a
+# private server so it can only ever touch the database.
+function New-SessionResumeArgs {
+  param([string]$SessionId, [string]$Message)
+  return @('run', '--standalone', '-s', $SessionId, '--auto', '--format', 'json', $Message)
+}
+
+# Every opencode.exe command line on the box, so the caller can tell a client
+# holding a session from a server or a headless run.
+function Get-InteractiveClientCommandLines {
+  $lines = New-Object System.Collections.Generic.List[string]
+  try {
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction Stop)) {
+      $cl = [string]$p.CommandLine
+      if ($cl) { [void]$lines.Add($cl) }
+    }
+  } catch {}
+  return @($lines.ToArray())
+}
+
+# A session an interactive client is holding belongs to the user: the resumed
+# prompt would surface the moment they look at it, and the client is already
+# able to finish the turn itself. Only an explicitly attached client names the
+# session on its command line, so that is the whole signal. `serve` and `run`
+# are the server and headless paths - never a client.
+function Test-SessionHeldByInteractiveClient {
+  param([string]$SessionId, [string[]]$CommandLines)
+  if (-not $SessionId) { return $false }
+  $needle = [regex]::Escape($SessionId)
+  foreach ($cl in @($CommandLines)) {
+    if (-not $cl) { continue }
+    if ($cl -notmatch '(?i)opencode') { continue }
+    if ($cl -match '(?i)(^|[\s"])serve([\s"]|$)') { continue }
+    if ($cl -match '(?i)(^|[\s"])run([\s"]|$)') { continue }
+    if ($cl -match $needle) { return $true }
+  }
+  return $false
+}
+
 function Invoke-SessionResume {
   param([string]$Directory, [string]$SessionID, [string]$Message)
   if (-not $SessionID -or $SessionID -notmatch '^ses_[A-Za-z0-9_-]+$') {
@@ -6240,6 +6795,15 @@ function Invoke-SessionResume {
   if (-not $Message) {
     $Message = 'Continue the task from where it stopped. If it is not finished, keep working without asking questions. When it is done, give the final results of the task, then finish with exactly this line: TASK DONE'
   }
+  # Leave a session the user has open alone. The check runs before the gateway
+  # probe so a skip never costs a start.
+  if (Test-SessionHeldByInteractiveClient -SessionId $SessionID -CommandLines @(Get-InteractiveClientCommandLines)) {
+    Write-Info ("session {0} is open in an interactive client - not resuming" -f $SessionID)
+    # Console.Out bypasses the PowerShell pipeline, so the redirected stdout
+    # still carries the marker without polluting the return value.
+    [Console]::Out.WriteLine('{"type":"skip","reason":"session open in an interactive client"}')
+    return 0
+  }
   if (-not (Start-Gateway)) {
     Write-Err 'gateway is not ready; not resuming'
     return 1
@@ -6250,12 +6814,48 @@ function Invoke-SessionResume {
   $code = 1
   Push-Location -LiteralPath $Directory
   try {
-    & $oc run -s $SessionID --auto --format json $Message 2>&1 | Out-Host
+    $resumeArgs = New-SessionResumeArgs -SessionId $SessionID -Message $Message
+    & $oc @resumeArgs 2>&1 | Out-Host
     $code = [int]$LASTEXITCODE
   } finally { Pop-Location }
   if ($code -eq 0) { Write-Ok 'session resume finished' }
   else { Write-Warn ("session resume exited {0}" -f $code) }
   return $code
+}
+
+# The panel's message ledger records per-minute success counts. Reading it is
+# free and tells an agent whether completions actually happened - no liveness
+# check can. Kept here so `state` does not need the panel to answer.
+function Get-LastCompletionStamp {
+  param([string]$Path = (Join-Path $wgcfDir 'message-ledger.jsonl'), [int64]$Now = 0)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $bestAt = ''
+  $bestUnix = [int64]0
+  foreach ($ln in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+    try {
+      $o = $ln | ConvertFrom-Json
+      if (-not $o -or -not $o.minute) { continue }
+      if ([int]$o.success -le 0) { continue }
+      $u = [DateTimeOffset]::Parse([string]$o.minute).ToUniversalTime().ToUnixTimeSeconds()
+      if ($u -gt $bestUnix) { $bestUnix = $u; $bestAt = [string]$o.minute }
+    } catch {}
+  }
+  if (-not $bestAt) { return $null }
+  $age = [int64]($Now - $bestUnix)
+  [pscustomobject]@{ at = $bestAt; ageSec = [int]$age; stale = [bool]($age -gt 3600) }
+}
+
+# Safe-patch backups are the rollback material; keep the newest N and drop the
+# rest. Never touches anything outside the backup directory.
+function Rotate-Backups {
+  param([string]$Path = (Join-Path $root 'backups'), [int]$Keep = 50, [switch]$DryRun)
+  if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+  $files = @(Get-ChildItem -LiteralPath $Path -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+  if ($files.Count -le $Keep) { return 0 }
+  $drop = @($files | Select-Object -Skip $Keep)
+  if (-not $DryRun) { foreach ($f in $drop) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } }
+  return [int]$drop.Count
 }
 
 # ---- explicit state model ----------------------------------------------
@@ -6267,8 +6867,9 @@ function Invoke-SessionResume {
 # here changes behaviour; it observes and names what the engines already do.
 $script:StateMachines = @(
   [pscustomobject]@{ Name = 'gateway';         Scope = 'engine';     States = @('stopped', 'starting', 'ready', 'draining', 'degraded');                 Summary = 'gateway process and /healthz readiness' }
+  [pscustomobject]@{ Name = 'lane';            Scope = 'engine';     States = @('usque', 'warp', 'wgcf', 'direct', 'degraded');                            Summary = 'which egress path currently carries model traffic' }
   [pscustomobject]@{ Name = 'wgcfTunnel';      Scope = 'engine';     States = @('active', 'stale', 'none');                                                Summary = 'WireGuard account tunnel vs warp-cli' }
-  [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'degraded', 'unknown');                                    Summary = 'warp-failover route ownership' }
+  [pscustomobject]@{ Name = 'route';           Scope = 'supervisor'; States = @('wgcf', 'warp', 'warp-proxy', 'warp-proxy-degraded', 'degraded', 'unknown'); Summary = 'warp-failover route ownership' }
   [pscustomobject]@{ Name = 'inventory';       Scope = 'engine';     States = @('healthy', 'refill-due', 'sweeping');                                      Summary = 'clean wgcf account pool' }
   [pscustomobject]@{ Name = 'queue';           Scope = 'engine';     States = @('off', 'listening', 'busy', 'overflow');                                   Summary = 'node queue proxy' }
   [pscustomobject]@{ Name = 'scheduler';       Scope = 'panel';      States = @('off', 'idle', 'due', 'rotating');                                         Summary = 'direct-lane wgcf rotation scheduler' }
@@ -6290,6 +6891,8 @@ function New-MachineState {
   $healthy = switch ($State) {
     'ready'              { $true }
     'active'             { $true }
+    'usque'              { $true }
+    'direct'             { $true }
     'none'               { $true }
     'healthy'            { $true }
     'listening'          { $true }
@@ -6320,12 +6923,68 @@ function New-MachineState {
     default              { $false }
   }
   [pscustomobject]@{
-    name    = $Name
-    scope   = $scope
-    state   = $State
-    healthy = [bool]$healthy
-    detail  = $Detail
-    next    = $Next
+    name          = $Name
+    scope         = $scope
+    state         = $State
+    healthy       = [bool]$healthy
+    informational = $false
+    detail        = $Detail
+    next          = $Next
+  }
+}
+
+# One read-only answer to "which egress path is carrying model traffic, and is it
+# actually carrying?". This decides nothing and writes nothing: callers render it.
+# Owner order matches the real precedence (usque lane first, then the gateway's
+# own WARP pool, then a wgcf wire tunnel, else the host's direct route).
+function Get-LaneState {
+  param([hashtable]$Signals = @{})
+  $sig = { param($k, $d) if ($Signals.ContainsKey($k) -and $null -ne $Signals[$k]) { $Signals[$k] } else { $d } }
+  $ready = [bool](& $sig 'Ready' $false)
+  $warpEnabled = [bool](& $sig 'WarpEnabled' $false)
+  $warpBlock = [bool](& $sig 'WarpBlock' $true)
+  $tunnel = [string](& $sig 'TunnelStatus' 'Missing')
+  $warpCli = [bool](& $sig 'WarpCliConnected' $false)
+  $usque = & $sig 'UsqueState' $null
+  $usqueEnabled = [bool]($usque -and $usque.PSObject.Properties['enabled'] -and [bool]$usque.enabled)
+  $usqueAlive = [bool](& $sig 'UsqueAlive' $false)
+  $exits = if ($usque) { @($usque.exits).Count } else { 0 }
+  $ph = [int](& $sig 'ProxyHealthy' -1)
+  $pt = [int](& $sig 'ProxyTotal' 0)
+  # With a proxy list, at least one healthy proxy must carry; without one the
+  # gateway routes directly, so readiness is the only proof available.
+  $carry = if ($pt -gt 0) { $ph -gt 0 } else { $ready }
+  $owner = 'direct'
+  $detail = ''
+  $next = ''
+  if ($usqueEnabled) {
+    $owner = 'usque'
+    $detail = ('usque {0} exit(s), proxies {1}/{2}' -f $exits, $ph, $pt)
+    if ($usqueAlive -and $carry) { $next = '' } elseif (-not $usqueAlive) { $next = 'oc2api.ps1 usque-maintain' }
+    else { $next = 'check the usque exits / gateway proxy health' }
+  } elseif ($warpEnabled -and $warpBlock) {
+    $owner = 'warp'
+    $detail = ('gateway WARP pool, proxies {0}/{1}' -f $ph, $pt)
+    if (-not $ready) { $next = 'oc2api.ps1 warp-diag' }
+  } elseif ($tunnel -eq 'Running' -and -not $warpCli) {
+    $owner = 'wgcf'
+    $detail = ('wgcf tunnel, proxies {0}/{1}' -f $ph, $pt)
+    if (-not $ready) { $next = 'oc2api.ps1 wgcf-resume' }
+  } else {
+    $owner = 'direct'
+    $detail = if ($pt -gt 0) { ('direct, proxies {0}/{1}' -f $ph, $pt) } else { 'direct (no proxy list)' }
+    if (-not $ready) { $next = 'oc2api.ps1 start' }
+  }
+  $healthy = $ready -and $carry -and ($owner -ne 'usque' -or $usqueAlive)
+  [pscustomobject]@{
+    owner          = $owner
+    healthy        = [bool]$healthy
+    detail         = $detail
+    next           = $next
+    alive          = $usqueAlive
+    exits          = [int]$exits
+    proxiesHealthy = [int]$ph
+    proxiesTotal   = [int]$pt
   }
 }
 
@@ -6372,13 +7031,20 @@ function Get-StateSnapshot {
   $routeMode = [string](& $sig 'RouteMode' 'unknown')
   $routeFail = [int](& $sig 'RouteFailures' 0)
   $routeState = switch ($routeMode) {
-    'wgcf'          { 'wgcf' }
-    'warp'          { 'warp' }
-    'degraded'      { 'degraded' }
-    'wgcf-degraded' { 'degraded' }
-    default         { 'unknown' }
+    'wgcf'                { 'wgcf' }
+    'warp'                { 'warp' }
+    'warp-proxy'          { 'warp-proxy' }
+    'warp-proxy-degraded' { 'warp-proxy-degraded' }
+    'degraded'            { 'degraded' }
+    'wgcf-degraded'       { 'degraded' }
+    default               { 'unknown' }
   }
-  $routeNext = if ($routeState -eq 'degraded') { 'oc2api.ps1 warp-diag' } elseif ($routeState -eq 'unknown') { 'run warp-failover.ps1 once' } else { '' }
+  $routeNext = switch ($routeState) {
+    'degraded'            { 'oc2api.ps1 warp-diag' }
+    'warp-proxy-degraded' { 'check warp-cli status; probe socks5h://127.0.0.1:40000' }
+    'unknown'             { 'run warp-failover.ps1 once' }
+    default               { '' }
+  }
   [void]$machines.Add((New-MachineState 'route' $routeState ("mode {0}, failures {1}" -f $routeMode, $routeFail) $routeNext))
 
   $clean = [int](& $sig 'Clean' 0)
@@ -6427,6 +7093,7 @@ function Get-StateSnapshot {
   } else {
     $schedRow = New-MachineState 'scheduler' 'unknown' 'panel not publishing (scheduler only runs in the panel)' ''
     $schedRow.healthy = $true
+    $schedRow.informational = $true
     [void]$machines.Add($schedRow)
   }
 
@@ -6446,18 +7113,28 @@ function Get-StateSnapshot {
     if ($panelMissing) {
       $row.state = 'unknown'
       $row.healthy = $true
+      $row.informational = $true
       $row.detail = 'panel not running - state not published'
       $row.next = ''
     }
     [void]$machines.Add($row)
   }
 
+  $lane = Get-LaneState -Signals $Signals
+  $laneRow = New-MachineState 'lane' $lane.owner $lane.detail $lane.next
+  $laneRow.healthy = [bool]$lane.healthy
+  [void]$machines.Add($laneRow)
+
   $unhealthy = @($machines | Where-Object { -not $_.healthy }).Count
+  $informational = @($machines | Where-Object { $_.informational }).Count
+  $completion = if ($Signals.ContainsKey('CompletionStamp')) { $Signals['CompletionStamp'] } else { try { Get-LastCompletionStamp } catch { $null } }
   [pscustomobject]@{
-    generated = (Get-Date).ToString('o')
-    healthy   = [int]($machines.Count - $unhealthy)
-    unhealthy = [int]$unhealthy
-    machines  = @($machines)
+    generated     = (Get-Date).ToString('o')
+    healthy       = [int]($machines.Count - $unhealthy)
+    unhealthy     = [int]$unhealthy
+    informational = [int]$informational
+    completion    = $completion
+    machines      = @($machines)
   }
 }
 
@@ -6474,11 +7151,19 @@ function Get-StateSignals {
     if ($h) {
       $j = $h | ConvertFrom-Json
       $s.WarpBlock = [bool]$j.warp
+      if ($j.proxies) {
+        try { $s.ProxyHealthy = [int]$j.proxies.healthy } catch { $s.ProxyHealthy = -1 }
+        try { $s.ProxyTotal = [int]$j.proxies.total } catch { $s.ProxyTotal = 0 }
+      }
     }
   } catch {}
   try { $s.WarpEnabled = [bool](Get-GatewayWarpEnabled) } catch { $s.WarpEnabled = $false }
   try { $s.TunnelStatus = [string](Get-WgcfTunnelServiceStatus) } catch { $s.TunnelStatus = 'Missing' }
   try { $s.WgcfState = Read-WgcfState } catch { $s.WgcfState = $null }
+  # Read-only lane signals: the state file and whether any usque exit is alive.
+  # These never start, stop or rotate the lane.
+  try { $s.UsqueState = Read-UsqueState } catch { $s.UsqueState = $null }
+  try { $s.UsqueAlive = [bool](Test-UsqueLaneActive) } catch { $s.UsqueAlive = $false }
   try {
     $rs = $null
     $rsp = Join-Path $root 'warp-failover-state.json'
@@ -6512,6 +7197,61 @@ function Get-StateSignals {
   return $s
 }
 
+# Append-only transition history. The snapshot itself is a per-tick photograph;
+# without this, an overnight failure cannot be reconstructed after the fact.
+# Only `state` writes it, so Get-StateSnapshot stays pure and its tests stay
+# deterministic. The mutex makes concurrent `state` calls safe.
+if (-not $script:StateHistoryPath) { $script:StateHistoryPath = Join-Path $wgcfDir 'state-transitions.jsonl' }
+
+function Get-StateTransitions {
+  param([int]$Limit = 50, [string]$Path = $script:StateHistoryPath)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+  $rows = @()
+  foreach ($ln in @(Get-Content -LiteralPath $Path -Tail $Limit -ErrorAction SilentlyContinue)) {
+    try { $o = $ln | ConvertFrom-Json; if ($o -and $o.name) { $rows += $o } } catch {}
+  }
+  return $rows
+}
+
+function Save-StateTransitions {
+  param($Snapshot, [int]$MaxLines = 5000, [string]$Path = $script:StateHistoryPath)
+  if (-not $Path -or -not $Snapshot) { return }
+  $mtx = $null; $held = $false
+  try {
+    $mtx = New-Object System.Threading.Mutex($false, 'Local\OCUnlimitedStateHistory')
+    $held = $mtx.WaitOne(2000)
+  } catch {}
+  try {
+    if (-not $held) { return }
+    $prev = @{}
+    foreach ($e in @(Get-StateTransitions -Limit $MaxLines -Path $Path)) { $prev[[string]$e.name] = [string]$e.to }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($m in @($Snapshot.machines)) {
+      $name = [string]$m.name
+      $to = [string]$m.state
+      if ($prev.ContainsKey($name) -and $prev[$name] -eq $to) { continue }
+      $from = if ($prev.ContainsKey($name)) { $prev[$name] } else { '' }
+      $entry = [pscustomobject]@{
+        ts            = (Get-Date).ToString('o')
+        name          = $name
+        from          = $from
+        to            = $to
+        healthy       = [bool]$m.healthy
+        informational = [bool]$m.informational
+      }
+      [void]$lines.Add(($entry | ConvertTo-Json -Compress))
+    }
+    if ($lines.Count -gt 0) { Add-Content -LiteralPath $Path -Value $lines -Encoding UTF8 }
+    $all = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    if ($all.Count -gt $MaxLines) {
+      [IO.File]::WriteAllLines($Path, ($all | Select-Object -Last $MaxLines), (New-Object Text.UTF8Encoding($false)))
+    }
+  } finally {
+    if ($held) { try { $mtx.ReleaseMutex() } catch {} }
+    if ($mtx) { try { $mtx.Dispose() } catch {} }
+  }
+}
+
 # `state` command: human summary by default, `state --json` for agents and
 # scripts. JSON is a single object with one row per machine, so an agent can poll
 # one command instead of grepping two 200k-line scripts.
@@ -6519,6 +7259,9 @@ function Show-State {
   param([switch]$Json)
   $signals = Get-StateSignals
   $snap = Get-StateSnapshot -Signals $signals
+  Save-StateTransitions -Snapshot $snap
+  $history = @(Get-StateTransitions -Limit 50)
+  $snap | Add-Member -NotePropertyName history -NotePropertyValue $history -Force
   if ($Json) {
     $active = ''
     if ($signals.WgcfState -and $signals.WgcfState.PSObject.Properties['active']) { $active = [string]$signals.WgcfState.active }
@@ -6532,6 +7275,7 @@ function Show-State {
       scheduler = [bool]$signals.SchedulerOn
     }
     $snap | Add-Member -NotePropertyName pool -NotePropertyValue $pool -Force
+    $snap | Add-Member -NotePropertyName lane -NotePropertyValue (Get-LaneState -Signals $signals) -Force
     $snap | ConvertTo-Json -Depth 8
     return
   }
@@ -6541,6 +7285,26 @@ function Show-State {
     $color = if ($m.healthy) { 'DarkGray' } else { 'Yellow' }
     Write-Host ("  [{0}] {1,-16} {2,-16} {3}" -f $flag, $m.name, $m.state, $m.detail) -ForegroundColor $color
     if (-not $m.healthy -and $m.next) { Write-Host ("       next: {0}" -f $m.next) -ForegroundColor DarkGray }
+  }
+  $recent = @()
+  foreach ($h in $history) {
+    try { if ([DateTimeOffset]::Parse([string]$h.ts) -gt [DateTimeOffset]::Now.AddHours(-24)) { $recent += $h } } catch {}
+  }
+  if ($recent.Count -gt 0) {
+    Write-Host '  recent transitions:'
+    foreach ($h in (@($recent | Select-Object -Last 5))) {
+      $from = if ($h.from) { [string]$h.from } else { 'first-seen' }
+      Write-Host ("    {0} {1}: {2} -> {3}" -f ([string]$h.ts).Substring(11, 8), $h.name, $from, $h.to) -ForegroundColor DarkGray
+    }
+  }
+  if ($snap.completion) {
+    $c = $snap.completion
+    Write-Host ("  last completion: {0} ({1}m ago)" -f $c.at, [int]($c.ageSec / 60)) -ForegroundColor DarkGray
+  } else {
+    Write-Host '  last completion: none recorded' -ForegroundColor DarkGray
+  }
+  if ($snap.informational -gt 0) {
+    Write-Host ("  ({0} row(s) informational - panel not publishing)" -f $snap.informational) -ForegroundColor DarkGray
   }
   if ($snap.unhealthy -gt 0) { Write-Warn ("{0} machine(s) need attention" -f $snap.unhealthy) }
   else { Write-Ok 'all machines healthy' }
@@ -6572,18 +7336,18 @@ $script:UsqueAutoCooldownSec = 600
 # already burned is refreshed before the whole fleet sits in its cooldown.
 # 0 disables timed rotation; usque-replace still works by hand.
 $script:UsqueRotateMinutes = 15
-# Transport for each exit. 'l4' opens one HTTP/3 CONNECT stream per client
+# Transport for each exit. 'http2' (TCP/443) works on networks that drop QUIC
+# and is the safe default here. 'l4' opens one HTTP/3 CONNECT stream per client
 # connection: no userspace TCP/IP stack and no idle tunnel for Cloudflare to
-# time out, and it starts ~3x faster than http2 in local measurements. 'http2'
-# (TCP/443) is kept as an automatic fallback for networks that drop QUIC.
-$script:UsqueExitMode = 'l4'
+# time out, and it starts ~3x faster, but it needs UDP/443 to stay open.
+$script:UsqueExitMode = 'http2'
 $script:UsqueDnsServers = @('1.1.1.1', '1.0.0.1')
 # Standby pool: pre-registered identities ready to swap in so a rotation never
 # pays an 8 s registration inside the swap window. Pressure rotation reacts to a
 # client-visible anonymous failure instead of a canary: the free tier answers
 # 429 to any request that is not the official shape, even from a brand-new /64,
 # so a probe cannot tell "burned block" from "not allowed to ask".
-$script:UsqueStandbyTarget = 2
+$script:UsqueStandbyTarget = 0
 $script:UsquePressureRotateSeconds = 60
 $script:UsquePressureWindowSeconds = 120
 # Registration is throttled per source IP, so a rotated fleet must not burst:
@@ -7120,7 +7884,7 @@ function Test-UsqueUpstreamPressure {
   if (-not $text) { return $false }
   $cutoff = [DateTimeOffset]::Now.AddSeconds(-1 * $WindowSeconds)
   foreach ($line in ($text -split "`n")) {
-    if ($line -notmatch 'FreeUsageLimitError|"status":429|"status":403') { continue }
+    if ($line -notmatch 'FreeUsageLimitError|"status":(429|403|503)|"outcome":"error"') { continue }
     $when = $null
     if ($line -match '"time":"([^"]+)"') { try { $when = [DateTimeOffset]::Parse($Matches[1]) } catch { $when = $null } }
     if ($when -and $when -lt $cutoff) { continue }
@@ -7425,6 +8189,58 @@ function Stop-UsqueProcesses {
 
 # Snapshot + replace the gateway proxy list. The caller stores the snapshot in
 # usque-pool.json so usque-stop can put the original list back.
+# Hot-reload the gateway's config so a proxy change applies to NEW requests
+# without stopping the process - in-flight streams keep their old connection.
+# The dashboard needs a session cookie and a CSRF token on writes.
+function Invoke-GatewayConfigReload {
+  param([string]$ConfigPath = $config)
+  try {
+    $cj = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $base = 'http://127.0.0.1:8081'
+    if ($cj.webui -and $cj.webui.listen) { $base = 'http://' + [string]$cj.webui.listen }
+    $user = if ($cj.webui -and $cj.webui.username) { [string]$cj.webui.username } else { 'admin' }
+    $pass = [string]$env:OC_UNLIMITED_WEBUI_PASSWORD
+    if (-not $pass) {
+      $pf = Join-Path $env:LOCALAPPDATA 'oc-unlimited\webui-password'
+      if (Test-Path -LiteralPath $pf) { $pass = [IO.File]::ReadAllText($pf).Trim() }
+    }
+    if (-not $pass) { $pass = 'changeme-changeme' }
+    $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $body = @{ username = $user; password = $pass } | ConvertTo-Json -Compress
+    $login = Invoke-RestMethod -Uri ($base + '/api/auth/login') -Method Post -ContentType 'application/json' -Body $body -WebSession $session -TimeoutSec 8
+    $csrf = [string]$login.csrf_token
+    if (-not $csrf) { return $false }
+    [void](Invoke-RestMethod -Uri ($base + '/api/config/reload') -Method Post -WebSession $session -Headers @{ 'X-CSRF-Token' = $csrf } -TimeoutSec 8)
+    return $true
+  } catch {
+    Write-Warn ("gateway hot-reload failed: " + $_.Exception.Message)
+    return $false
+  }
+}
+
+# Write the proxy list and adopt it with the least disruptive path available:
+# hot reload first, process restart only as a fallback.
+function Apply-GatewayProxies {
+  param([string[]]$ProxyLines, [string]$ConfigPath = $config, [string]$ProxyFile = '', [int]$TimeoutSec = 6)
+  $snap = Set-GatewayUsqueProxies -ConfigPath $ConfigPath -ProxyLines $ProxyLines -ProxyFile $ProxyFile
+  if (-not $snap) { return $null }
+  if (Invoke-GatewayConfigReload -ConfigPath $ConfigPath) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+      if ((Get-GatewayProxyTotal) -ge @($ProxyLines).Count) { return $snap }
+      Start-Sleep -Milliseconds 300
+    }
+    Write-Warn 'gateway reload did not report the new proxy list in time - restarting'
+  }
+  if (Restart-GatewayForProxies -Wanted @($ProxyLines).Count) { return $snap }
+  # The running gateway may still hold the new proxy list even though adoption
+  # failed. Restoring config.json alone leaves config and runtime disagreeing;
+  # push the restored list into the live gateway so they converge again.
+  [void](Restore-GatewayProxies -ConfigPath $ConfigPath -Snapshot $snap)
+  [void](Invoke-GatewayConfigReload -ConfigPath $ConfigPath)
+  return $null
+}
+
 function Set-GatewayUsqueProxies {
   param([string]$ConfigPath = $config, [string[]]$ProxyLines, [string]$ProxyFile = '')
   if (-not (Test-Path -LiteralPath $ConfigPath)) { Write-Err "config not found: $ConfigPath"; return $null }
@@ -7478,6 +8294,20 @@ function Start-UsquePool {
     Write-Err 'stopping the Cloudflare WARP service needs elevation; its WFP filter blocks every usque socket'
     Write-Err ('run from an elevated shell: powershell -NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" usque-pool ' + $Count)
     return $false
+  }
+
+  # The gateway's own userspace WARP pool outranks config.json.proxies. If it is
+  # enabled, the loopback lane never carries egress on a default config unless
+  # the pool is paused first. Abort rather than serve a lane that cannot route.
+  $warpPoolWasOn = Get-GatewayWarpEnabled
+  $poolSuspended = $false
+  if ($warpPoolWasOn) {
+    $sus = Suspend-GatewayWarpPoolForLane
+    if ($sus -eq 'n/a') {
+      Write-Err 'usque pool: could not pause the gateway WARP pool; the loopback lane cannot own egress'
+      return $false
+    }
+    $poolSuspended = $true
   }
 
   if (-not (Test-Path -LiteralPath $script:UsqueAccountsDir)) { New-Item -ItemType Directory -Force -Path $script:UsqueAccountsDir | Out-Null }
@@ -7653,10 +8483,11 @@ function Start-UsquePool {
     Stop-UsqueProcesses -Exits $old -Keep $keep
 
     $proxyLines = ConvertTo-UsqueProxyLines -Exits $healthy
-    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $proxyLines)) { throw 'could not write gateway proxies' }
-
-    Write-Info 'restarting gateway on the usque proxies...'
-    if (-not (Restart-GatewayForProxies -Wanted @($proxyLines).Count)) { throw 'gateway did not adopt the usque proxies' }
+    if (@($proxyLines).Count -eq 0) { throw 'no healthy usque proxies to publish' }
+    Write-Info 'adopting the usque proxies on the gateway...'
+    # Hot reload first: a lane start must not truncate an in-flight opencode
+    # stream. Restart-GatewayForProxies is only the fallback inside Apply.
+    if (-not (Apply-GatewayProxies -ProxyLines @($proxyLines))) { throw 'gateway did not adopt the usque proxies' }
     # Start-Gateway repairs a lane whose exits are gone. If that repair fired, the
     # marker is disabled and the gateway is serving the old proxies - never call
     # that a working lane.
@@ -7669,6 +8500,7 @@ function Start-UsquePool {
     try { Stop-UsqueProcesses -Exits (@($exits) + @($started | ForEach-Object { [pscustomobject]@{ pid = $_.Id } })) } catch {}
     try { Stop-Gateway | Out-Null } catch {}
     try { if ($prevSnapshot) { Restore-GatewayProxies -ConfigPath $config -Snapshot $prevSnapshot | Out-Null } } catch {}
+    if ($poolSuspended) { try { [void](Resume-GatewayWarpPoolAfterLane) } catch {} }
     try {
       Write-UsqueState -State ([pscustomobject]@{
         enabled = $false; auto = $true; count = 0; exits = @(); prev = $prevSnapshot
@@ -7942,14 +8774,14 @@ function Add-UsqueExit {
     Add-UsqueBlockChange -Port $port -OldIp '' -NewIp ([string]$best.Ip) -Source $best.Source -Reason $Reason | Out-Null
     Add-UsqueAttemptRecord -Op 'append' -Label ("append-{0}" -f $maxIndex) -Ok ([bool]$best.Unique) -Mode ([string]$best.Mode) -ErrorText $(if ($best.Unique) { '' } else { 'shared /64' }) | Out-Null
 
-    # The gateway reads its proxy list only at startup, so the new port becomes
-    # usable after a restart. One restart per appended exit, never per probe.
+    # Adopt the expanded list without a restart: a restart here truncates any
+    # in-flight client stream, and the new port is usable the moment the gateway
+    # reloads its proxy list. Apply-GatewayProxies verifies the reload.
     $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
-    if (-not (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines)) {
-      Write-Warn '  append: could not write the gateway proxy list; the exit stays idle until the next pass'
+    if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) {
+      Write-Ok '  append: gateway reloaded on the expanded proxy list'
     } else {
-      if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok '  append: gateway restarted on the expanded proxy list' }
-      else { Write-Warn '  append: gateway did not adopt the expanded proxy list; the new exit is not in rotation yet' }
+      Write-Warn '  append: gateway did not adopt the expanded proxy list; the new exit is not in rotation yet'
     }
 
     if ($best.Unique) {
@@ -8029,11 +8861,49 @@ function Remove-UsqueDuplicateExits {
   $st | Add-Member -NotePropertyName count -NotePropertyValue @($st.exits).Count -Force
   Write-UsqueState -State $st
   $lines = ConvertTo-UsqueProxyLines -Exits @($st.exits)
-  if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-    if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count) }
-    else { Write-Warn '  append: gateway did not adopt the proxy list after retiring duplicates' }
+  if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) {
+    Write-Ok ('  append: retired {0} duplicate-/64 exit(s); gateway reloaded' -f $drop.Count)
+  } else {
+    Write-Warn '  append: gateway did not adopt the proxy list after retiring duplicates'
   }
   return $drop.Count
+}
+
+# The lane owns config.json.proxies whenever the state says enabled, even if
+# every exit pid died. Rotation guards must key on that intent so a dead fleet
+# cannot be swapped out from under the gateway without an explicit usque-stop.
+function Test-UsqueLaneConfigured {
+  $st = Read-UsqueState
+  return [bool]($st -and [bool]$st.enabled)
+}
+
+# Replace/append writes a scratch config and its .out/.err per attempt, and
+# nothing else deletes them. Sweep the ones no live exit references and that are
+# older than the retention window so a real rotation cadence does not grow the
+# directory without bound.
+function Remove-UsqueScratch {
+  param([int]$KeepHours = 6)
+  try {
+    $st = Read-UsqueState
+    $keep = @()
+    if ($st) { $keep = @($st.exits | Where-Object { $_ -and $_.config } | ForEach-Object { [IO.Path]::GetFileName([string]$_.config) }) }
+    $cut = (Get-Date).AddHours(-1 * [Math]::Max(1, $KeepHours))
+    $dir = $script:UsqueAccountsDir
+    if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+    $removed = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object {
+      $_.Extension -eq '.json' -and $_.Name -match '^exit-(replace|append)-' -and ($keep -notcontains $_.Name) -and $_.LastWriteTime -lt $cut
+    })) {
+      $stem = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+      try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch {}
+      $logDir = Join-Path $dir 'logs'
+      foreach ($ext in @('.out', '.err')) {
+        $lp = Join-Path $logDir ($stem + $ext)
+        if (Test-Path -LiteralPath $lp) { try { Remove-Item -LiteralPath $lp -Force -ErrorAction Stop } catch {} }
+      }
+    }
+    return $removed
+  } catch { return 0 }
 }
 
 # Keep the running lane honest without rebuilding it: bring back dead exits on
@@ -8271,15 +9141,14 @@ function Invoke-UsqueMaintain {
       if ($missing.Count -gt 0) {
         Write-Info ('  gateway proxy list is missing {0} healthy exit(s); refreshing' -f $missing.Count)
         $lines = ConvertTo-UsqueProxyLines -Exits @($st2.exits | Where-Object { $wantPorts -contains [int]$_.port })
-        if (Set-GatewayUsqueProxies -ConfigPath $config -ProxyLines $lines) {
-          if (Restart-GatewayForProxies -Wanted @($lines).Count) { Write-Ok 'gateway ready on the refreshed proxy list' }
-          else { Write-Warn 'gateway did not adopt the refreshed proxy list' }
-        }
+        if (@($lines).Count -gt 0 -and (Apply-GatewayProxies -ProxyLines @($lines))) { Write-Ok 'gateway ready on the refreshed proxy list' }
+        else { Write-Warn 'gateway did not adopt the refreshed proxy list' }
       }
     }
     # Refill after the swap, never before it: the pool exists to make the next
     # rotation fast, and one enrollment per pass keeps upstream rate limits calm.
     if ($st2 -and [bool]$st2.enabled) { Invoke-UsqueStandbyRefill | Out-Null }
+    try { [void](Remove-UsqueScratch) } catch {}
     return $true
   } catch {
     Write-Warn ('usque maintenance failed: ' + $_.Exception.Message)
@@ -8360,6 +9229,859 @@ function Invoke-WarpCliBounded {
   finally { try { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue } catch {} }
 }
 
+function Invoke-CurlTraceBounded {
+  # Advisory trace probe. With -sS curl prints "curl: (28)" on stderr, and under the script's
+  # $ErrorActionPreference='Stop' that arrives as a TERMINATING NativeCommandError: a 5s
+  # listener hiccup aborted a whole warp-reset before it touched anything. A probe must never
+  # do that. Failure is an empty string and the caller decides what it means.
+  param([string[]]$CurlArgs, [string]$Url)
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $raw = & curl.exe @CurlArgs $Url 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return ("$raw")
+  } catch {
+    return ''
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
+# ---- lane scope ------------------------------------------------------------
+# Default: a lane is an opencode-only egress. WARP means its app proxy on
+# :40000, wgcf means a userspace wireproxy bound to loopback; in both cases
+# only config.json's proxy list changes and only the gateway restarts. The
+# system route, the WireGuard tunnel service and the CloudflareWARP service
+# are left alone. -SystemImpact (or OC_LANE_SCOPE=system) keeps the original
+# behaviour for diagnosis and when a real on-wire test is needed.
+$script:AppOnlyLanes = $true
+function Test-AppOnlyLane {
+  $scope = [string]$env:OC_LANE_SCOPE
+  if ($scope -ieq 'system') { return $false }
+  if ($scope -ieq 'app') { return $true }
+  $scopeFile = Join-Path $wgcfDir 'lane-scope.json'
+  if (Test-Path -LiteralPath $scopeFile) {
+    try {
+      $saved = [string](Get-Content -LiteralPath $scopeFile -Raw | ConvertFrom-Json).scope
+      if ($saved -ieq 'system') { return $false }
+      if ($saved -ieq 'app') { return $true }
+    } catch {}
+  }
+  return [bool]$script:AppOnlyLanes
+}
+
+function Get-AppLanePort {
+  for ($i = 0; $i -lt 40; $i++) {
+    try {
+      $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+      $l.Start(); $port = [int]$l.LocalEndpoint.Port; $l.Stop()
+      if ($port -gt 1024) { return $port }
+    } catch {}
+  }
+  return 0
+}
+
+function Get-AppLaneStatePath { return (Join-Path $wgcfDir 'app-lane.json') }
+
+function Read-AppLaneState {
+  $p = Get-AppLaneStatePath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Stop-WgcfAppLane {
+  # Restore the gateway's original proxies and kill the loopback wireproxy.
+  $st = Read-AppLaneState
+  if (-not $st) { Write-Info 'app lane: nothing recorded to stop'; return $true }
+  $ok = $true
+  if ($st.pid) {
+    try {
+      $proc = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
+      if ($proc) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
+    } catch {}
+  }
+  if ($st.snapshot) {
+    $snap = [pscustomobject]@{
+      proxies = @($st.snapshot.proxies)
+      proxyfile = [string]$st.snapshot.proxyfile
+    }
+    if (-not (Apply-GatewayProxies -ProxyLines @($snap.proxies) -ProxyFile ([string]$snap.proxyfile))) { $ok = $false }
+  }
+  [void](Resume-GatewayWarpPoolAfterLane)
+  Remove-Item -LiteralPath (Get-AppLaneStatePath) -Force -ErrorAction SilentlyContinue
+  if ($st.conf) { Remove-Item -LiteralPath $st.conf -Force -ErrorAction SilentlyContinue }
+  if ($ok) { Write-Ok 'app lane: wgcf proxy stopped and gateway proxies restored' }
+  return $ok
+}
+
+function Start-WgcfAppLane {
+  param([string]$Account, [string]$Model = 'deepseek-v4.1-flash-free')
+  $wireproxy = Get-WireproxyExe
+  if (-not $wireproxy) {
+    Write-Err 'app lane: wireproxy is missing (run wgcf-download); no userspace wgcf proxy without it'
+    return $null
+  }
+  if (-not $Account) { $Account = (Read-WgcfState).active }
+  $prof = Join-Path (Join-Path $wgcfDir $Account) 'wgcf-profile.conf'
+  if (-not (Test-Path -LiteralPath $prof)) { Write-Err ("app lane: no profile for {0}" -f $Account); return $null }
+  # A rotation replaces the current app lane. Kill its wireproxy but keep the
+  # ORIGINAL proxy snapshot, so lane-app-stop never restores a previous lane.
+  $old = Read-AppLaneState
+  $baseSnap = $null
+  if ($old) {
+    if ($old.snapshot) { $baseSnap = [pscustomobject]@{ proxies = @($old.snapshot.proxies); proxyfile = [string]$old.snapshot.proxyfile } }
+    if ($old.pid) { try { Stop-Process -Id ([int]$old.pid) -Force -ErrorAction SilentlyContinue } catch {} }
+  }
+  $port = Get-AppLanePort
+  if ($port -le 0) { Write-Err 'app lane: no loopback port available'; return $null }
+  $dir = Join-Path $env:TEMP ('oc-applane-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $proc = $null; $conf = ''
+  foreach ($ep in @(Get-WgcfProbePortOrder)) {
+    $conf = New-WgcfWireproxyConf -Profile $prof -Port $port -EndpointPort $ep -Dir $dir
+    try {
+      $proc = Start-Process -FilePath $wireproxy -ArgumentList @('-s', '-c', ('"' + $conf + '"')) -WindowStyle Hidden -PassThru
+    } catch { $proc = $null; continue }
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline) {
+      if ($proc.HasExited) { break }
+      try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $port); $c.Close(); break } catch {}
+      Start-Sleep -Milliseconds 200
+    }
+    if (-not $proc.HasExited) {
+      $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', ('http://127.0.0.1:' + $port), '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      if ("$trace" -match 'warp=on') { break }
+    }
+    try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force } } catch {}
+    $proc = $null
+  }
+  if (-not $proc -or $proc.HasExited) {
+    Write-Err ("app lane: account {0} could not be carried by a userspace wireproxy" -f $Account)
+    return $null
+  }
+  $proxy = 'http://127.0.0.1:' + $port
+  $snap = Apply-GatewayProxies -ProxyLines @($proxy)
+  if (-not $snap) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; return $null }
+  # Same rule as the WARP lane: the pool would swallow the probe and every real
+  # request, leaving the wireproxy idle. Pause it for the lifetime of the lane.
+  $warpMark = Suspend-GatewayWarpPoolForLane
+  $probe = Test-ChatRaw $Model
+  if ($probe -ne '200') {
+    $restore = if ($baseSnap) { $baseSnap } else { $snap }
+    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
+    if ($warpMark -eq 'new') { [void](Resume-GatewayWarpPoolAfterLane) }
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Write-Err ("app lane: account {0} carries traffic but the free lane answered {1}" -f $Account, $probe)
+    return $null
+  }
+  $keepSnap = if ($baseSnap) { $baseSnap } else { $snap }
+  $state = [pscustomobject]@{
+    account = $Account; port = $port; pid = $proc.Id; conf = $conf
+    proxy = $proxy
+    snapshot = @{ proxies = @($keepSnap.proxies); proxyfile = [string]$keepSnap.proxyfile }
+    started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("app lane: wgcf {0} on loopback {1}, gateway only, model probe 200" -f $Account, $proxy)
+  return $state
+}
+
+# The gateway's own WARP pool outranks a configured proxy list: with
+# warp.enabled=true every request still leaves on a pool exit, so a loopback
+# wgcf/WARP lane is cosmetic. A lane that is about to be proved must pause the
+# pool first, and lane-app-stop puts it back. The marker records the operator's
+# original setting so a restart of the panel does not lose it.
+function Get-AppLaneWarpMarkerPath { return (Join-Path $wgcfDir 'lane-warp.json') }
+
+# The WARP pool is built at process start. Disabling it in config takes effect
+# at runtime (healthz stops reporting a warp block), but enabling it again does
+# not: the process has to come back for the pool to exist. So both directions
+# verify the live state and restart only when it disagrees with config.
+function Get-LiveWarpPoolPresent {
+  $h = Get-Health
+  if (-not $h) { return $false }
+  try { return [bool](($h | ConvertFrom-Json).warp) } catch { return $false }
+}
+
+function Sync-GatewayWarpPoolRuntime {
+  param([bool]$Present)
+  if ((Get-LiveWarpPoolPresent) -eq $Present) { return $true }
+  Write-Info ("app lane: gateway restart needed to {0} the WARP pool" -f $(if ($Present) { 'restore' } else { 'pause' }))
+  return (Restart-GatewayForProxies -Wanted 1)
+}
+
+function Suspend-GatewayWarpPoolForLane {
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not ($cfg.PSObject.Properties.Name -contains 'warp') -or -not $cfg.warp) { return 'n/a' }
+    if ($cfg.warp.enabled -ne $true) { return 'n/a' }
+    $marker = Get-AppLaneWarpMarkerPath
+    $result = 'existing'
+    if (-not (Test-Path -LiteralPath $marker)) {
+      try {
+        if (-not (Test-Path -LiteralPath $wgcfDir)) { New-Item -ItemType Directory -Path $wgcfDir -Force | Out-Null }
+        [IO.File]::WriteAllText($marker, '{"enabled":true}', (New-Object System.Text.UTF8Encoding($false)))
+        $result = 'new'
+      } catch { $result = 'n/a' }
+    }
+    $cfg.warp.enabled = $false
+    Write-GatewayConfig -ConfigPath $config -ConfigObject $cfg
+    [void](Invoke-GatewayConfigReload -ConfigPath $config)
+    if (-not (Sync-GatewayWarpPoolRuntime -Present $false)) {
+      Write-Warn 'app lane: the WARP pool is still live - the loopback lane cannot own egress'
+      return 'n/a'
+    }
+    Write-Info 'app lane: gateway WARP pool paused so the loopback lane owns egress'
+    return $result
+  } catch {
+    Write-Warn ("app lane: could not pause the gateway WARP pool: " + $_.Exception.Message)
+    return 'n/a'
+  }
+}
+
+function Resume-GatewayWarpPoolAfterLane {
+  $marker = Get-AppLaneWarpMarkerPath
+  if (-not (Test-Path -LiteralPath $marker)) { return $true }
+  try {
+    $want = $false
+    try { $want = [bool](Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json).enabled } catch {}
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($cfg.PSObject.Properties.Name -contains 'warp' -and $cfg.warp) {
+      $cfg.warp.enabled = $want
+      Write-GatewayConfig -ConfigPath $config -ConfigObject $cfg
+      [void](Invoke-GatewayConfigReload -ConfigPath $config)
+    }
+    Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    if ($want) {
+      [void](Sync-GatewayWarpPoolRuntime -Present $true)
+      Write-Info 'app lane: gateway WARP pool restored'
+    }
+    return $true
+  } catch {
+    Write-Warn ("app lane: could not restore the gateway WARP pool: " + $_.Exception.Message)
+    return $false
+  }
+}
+
+function Connect-WarpAppLane {
+  param([string]$Model = 'deepseek-v4.1-flash-free')
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'app lane: warp-cli.exe not found'; return $null }
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+    # The panel's Connect WARP button must be one click: put the client into
+    # SOCKS proxy mode here instead of asking the user to run warp-cli by hand.
+    Write-Info 'app lane: WARP is not in proxy mode; switching to SOCKS proxy mode'
+    [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    if ("$settings" -notmatch '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+      Write-Err 'app lane: WARP did not enter proxy mode'
+      return $null
+    }
+  }
+  $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  if ("$st" -notmatch 'Status update:\s*Connected') {
+    [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+    Start-Sleep -Seconds 2
+    $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  }
+  if ("$st" -notmatch 'Status update:\s*Connected') { Write-Err 'app lane: WARP proxy client is not Connected'; return $null }
+  $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+  if ("$trace" -notmatch 'warp=on') { Write-Err 'app lane: WARP proxy listener did not answer'; return $null }
+  $proxy = 'socks5h://127.0.0.1:40000'
+  # Keep the ORIGINAL proxy snapshot across lane switches (same rule as the
+  # wgcf app lane), so lane-app-stop never restores a previous lane.
+  $old = Read-AppLaneState
+  $baseSnap = $null
+  if ($old -and $old.snapshot) { $baseSnap = [pscustomobject]@{ proxies = @($old.snapshot.proxies); proxyfile = [string]$old.snapshot.proxyfile } }
+  $snap = Apply-GatewayProxies -ProxyLines @($proxy)
+  if (-not $snap) { return $null }
+  # The pool outranks the proxy list, so the probe below would ride a pool exit
+  # and prove nothing. Pause it first, and put it back if the lane fails.
+  $warpMark = Suspend-GatewayWarpPoolForLane
+  $probe = Test-ChatRaw $Model
+  if ($probe -ne '200') {
+    $restore = if ($baseSnap) { $baseSnap } else { $snap }
+    [void](Apply-GatewayProxies -ProxyLines @($restore.proxies) -ProxyFile ([string]$restore.proxyfile))
+    if ($warpMark -eq 'new') { [void](Resume-GatewayWarpPoolAfterLane) }
+    Write-Err ("app lane: WARP proxy carries traffic but the free lane answered {0}" -f $probe)
+    return $null
+  }
+  $keepSnap = if ($baseSnap) { $baseSnap } else { $snap }
+  $state = [pscustomobject]@{
+    account = 'warp-proxy'; port = 40000; pid = 0; conf = ''
+    proxy = $proxy
+    snapshot = @{ proxies = @($keepSnap.proxies); proxyfile = [string]$keepSnap.proxyfile }
+    started = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  [IO.File]::WriteAllText((Get-AppLaneStatePath), ($state | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ("app lane: WARP proxy {0}, gateway only, model probe 200" -f $proxy)
+  return $state
+}
+
+# App-only replacement for the system-tunnel rotation. Every candidate is
+# checked through a userspace wireproxy (no route change, no warp-cli
+# disconnect) and activation is a loopback proxy swap with a gateway hot
+# reload, so an in-flight opencode stream is never cut. The existing
+# inventory/registration machinery is reused unchanged - direct Wgcf-Register
+# only talks HTTPS and writes key files.
+function Invoke-AppOnlyWgcfRotation {
+  param([string]$Model = 'deepseek-v4.1-flash-free')
+  $Model = Normalize-Model $Model
+  $curState = Read-AppLaneState
+  $current = [string]$curState.account
+  # A lane record whose wireproxy is gone is not a live block. Excluding it from
+  # the hunt would skip the only account that can still answer.
+  if ($current -and $curState.pid -and -not (Get-Process -Id ([int]$curState.pid) -ErrorAction SilentlyContinue)) { $current = '' }
+  # A stored "clean 200" can be up to 15 minutes old. Probe the shortlist
+  # through wireproxy FIRST - a dead block never reaches the slow 5-port
+  # activation path, and no system tunnel is installed for any candidate.
+  $names = @{}
+  foreach ($c in @(Get-WgcfCleanInventory | Select-Object -First 5)) {
+    $n = [string]$c.Name
+    if ($n -and $n -ne $current) { $names[$n] = (Join-Path $wgcfDir $n) }
+  }
+  if ($names.Count -lt 12) {
+    foreach ($d in @(Get-ChildItem (Join-Path $wgcfDir 'account_*') -Directory -ErrorAction SilentlyContinue |
+        Select-Object -First 12)) {
+      if ($d.Name -ne $current -and (Test-Path (Join-Path $d.FullName 'wgcf-profile.conf'))) {
+        $names[$d.Name] = $d.FullName
+      }
+    }
+  }
+  $pool = @($names.Keys | ForEach-Object { [pscustomobject]@{ Name = $_; Dir = $names[$_] } })
+  $tried = @{}
+  for ($pass = 0; $pass -lt 2; $pass++) {
+    if ($pool.Count -gt 0) {
+      $wave = @(Invoke-WgcfParallelWave -Accounts $pool -Model $Model)
+      foreach ($w in @($wave | Where-Object { $_.Code -eq '200' })) {
+        $acct = [string]$w.Name
+        if ($tried.ContainsKey($acct)) { continue }
+        $tried[$acct] = $true
+        $st = Start-WgcfAppLane -Account $acct -Model $Model
+        if ($st) {
+          Write-WgcfState $acct 'wireguard'
+          Write-Ok ("app rotation: {0} proved 200 in the userspace probe and is serving on loopback" -f $acct)
+          return $true
+        }
+      }
+    }
+    if ($pass -eq 0) {
+      # Nothing in the stash works: register toward the target (direct HTTPS, no
+      # tunnel) and re-probe the fresh identities once.
+      Write-Info 'app rotation: no live block in the stash - growing the pool'
+      Auto-ScaleWarpPool -Model $Model -Force
+      $pool = @(Get-WgcfCleanInventory | Where-Object { [string]$_.Name -ne $current } |
+        Select-Object -First 5 | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Dir = (Join-Path $wgcfDir ([string]$_.Name)) } })
+      if ($pool.Count -eq 0) {
+        # The stored target counts every clean probe, including the block that
+        # just answered 429 on the live lane - so "clean 1/1" can leave nothing
+        # to move to. This is the reactive path (a real wall), the one place
+        # growth is wanted: ask for one block beyond the current clean set.
+        $cleanNow = [int]@(Get-WgcfCleanInventory).Count
+        $growTarget = [Math]::Min([int]$script:InventoryMax, [Math]::Max([int]$script:InventoryTarget, $cleanNow + 1))
+        Write-Info ("app rotation: clean inventory {0} is all walled - registering toward {1}" -f $cleanNow, $growTarget)
+        [void](Repair-WgcfInventory -Model $Model -Target $growTarget -Force)
+        $pool = @(Get-WgcfCleanInventory | Where-Object { [string]$_.Name -ne $current } |
+          Select-Object -First 5 | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Dir = (Join-Path $wgcfDir ([string]$_.Name)) } })
+      }
+    }
+  }
+  Write-Err 'app rotation: no working account found (no system tunnel was installed)'
+  return $false
+}
+
+# ---- WARP <-> wgcf lane handoff ---------------------------------------------
+# The CloudflareWARP service installs a WFP filter that blocks the WireGuard
+# UDP peers wgcf needs, even while warp-cli reports Disconnected. Always On
+# then reconnects the client and the route supervisor restores 'warp'. These
+# two files make the handoff explicit: a marker holds the supervisor off while
+# wgcf owns the wire, and the previous WARP config is replayed on reconnect.
+function Get-WgcfLaneMarkerPath { return (Join-Path $wgcfDir 'wgcf-lane.json') }
+function Get-WarpDesiredPath { return (Join-Path $wgcfDir 'warp-desired.json') }
+
+function Read-WgcfLaneMarker {
+  $p = Get-WgcfLaneMarkerPath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Set-WgcfLaneMarker {
+  param([switch]$Enabled, [hashtable]$WarpConfig, [int64]$ExpiresAt = 0)
+  $obj = [ordered]@{
+    enabled = [bool]$Enabled
+    updated = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    # A hold without a deadline can pin WARP stopped forever after a crash.
+    expiresAt = [int64]$ExpiresAt
+    warp = if ($WarpConfig) { $WarpConfig } else { @{} }
+  }
+  $p = Get-WgcfLaneMarkerPath
+  $tmp = "$p.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $p -Force
+}
+
+function Read-WarpDesired {
+  $p = Get-WarpDesiredPath
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Save-WarpDesired {
+  # Capture the config we are leaving so Connect WARP can replay it later.
+  $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+  $mode = 'warp'
+  $m = [regex]::Match([string]$settings, '(?im)^\(user set\)\s*Mode:\s*([^\r\n]+)')
+  if ($m.Success) { $mode = $m.Groups[1].Value.Trim() }
+  $obj = [ordered]@{
+    mode = $mode
+    savedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  }
+  $p = Get-WarpDesiredPath
+  $tmp = "$p.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $p -Force
+  return $obj
+}
+
+function Stop-CloudflareWarpService {
+  $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return $true }
+  try { Stop-Service -Name 'CloudflareWARP' -Force -ErrorAction Stop } catch {
+    Write-Err ("lane handoff: could not stop CloudflareWARP: " + $_.Exception.Message)
+    return $false
+  }
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline) {
+    $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -eq 'Stopped') { return $true }
+    Start-Sleep -Milliseconds 400
+  }
+  Write-Err 'lane handoff: CloudflareWARP did not stop in time'
+  return $false
+}
+
+function Start-CloudflareWarpService {
+  $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -eq 'Running') { return $true }
+  try { Start-Service -Name 'CloudflareWARP' -ErrorAction Stop } catch {
+    Write-Err ("lane handoff: could not start CloudflareWARP: " + $_.Exception.Message)
+    return $false
+  }
+  $deadline = (Get-Date).AddSeconds(25)
+  while ((Get-Date) -lt $deadline) {
+    $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') { return $true }
+    Start-Sleep -Milliseconds 400
+  }
+  return $false
+}
+
+function Connect-WarpSystemLane {
+  # Return the host to WARP and replay the saved config when one exists.
+  $marker = Read-WgcfLaneMarker
+  $desired = if ($marker -and $marker.warp -and $marker.warp.mode) { $marker.warp.mode } else { $null }
+  if (-not $desired) { $desired = (Read-WarpDesired).mode }
+  if (-not (Start-CloudflareWarpService)) { return $false }
+  # The daemon needs a beat after the service starts: warp-cli answers with an
+  # os error until its IPC socket exists. Waiting here avoids a 45s loop of
+  # doomed connect calls.
+  $ready = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $ready) {
+    $st0 = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+    if ("$st0" -match 'Status update:') { break }
+    Start-Sleep -Milliseconds 500
+  }
+  if ($desired) {
+    # Map a reported mode to the CLI argument (e.g. "Warp" -> "warp"). Only
+    # switch when it differs: `mode` itself drops an existing connection.
+    $arg = ([string]$desired).ToLowerInvariant() -replace '\s+.*$', ''
+    if ($arg -eq 'warpproxy') { $arg = 'proxy' }
+    if ($arg -in @('warp', 'proxy', 'doh', 'dot', 'warp+doh', 'warp+dot', 'tunnel_only')) {
+      $current = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+      $cm = [regex]::Match([string]$current, '(?im)^\(user set\)\s*Mode:\s*([^\r\n]+)')
+      if (-not $cm.Success -or ([string]$cm.Groups[1].Value).Trim() -ne ([string]$desired).Trim()) {
+        [void](Invoke-WarpCliBounded -CliArgs @('mode', $arg) -TimeoutSec 10)
+        Write-Info ("lane handoff: replayed WARP mode {0}" -f $arg)
+      }
+    }
+  }
+  $deadline = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $deadline) {
+    [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+    Start-Sleep -Seconds 3
+    $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+    if ("$st" -match 'Status update:\s*Connected') {
+      $trace = Invoke-CurlTraceBounded -CurlArgs @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10') -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      # A healthy Connected client is the real proof; the trace can still be
+      # riding a residual tunnel for a beat after the handoff.
+      if ("$st" -match 'Network:\s*healthy' -or "$trace" -match 'warp=on') {
+        Set-WgcfLaneMarker -Enabled:$false
+        Write-Ok 'lane handoff: WARP reconnected and egress verified'
+        return $true
+      }
+    }
+  }
+  # Fail open: release the hold so the route supervisor can restore WARP on
+  # its next tick instead of leaving the host with no egress.
+  Write-Warn 'lane handoff: WARP reconnect failed - releasing the wgcf hold for the supervisor'
+  Set-WgcfLaneMarker -Enabled:$false
+  Write-Err 'lane handoff: WARP did not come back with verified egress'
+  return $false
+}
+
+function Connect-WgcfSystemLane {
+  # Stop the WARP service (WFP filter), hold the supervisor off with the marker,
+  # then use the normal rotation to prove and activate a wgcf account on the
+  # wire. If anything fails, put WARP back exactly as we found it.
+  # A system takeover supersedes any app-only lane: stop its loopback proxy
+  # and restore the original gateway proxies before touching the wire.
+  if (Read-AppLaneState) { [void](Stop-WgcfAppLane) }
+  $warpCfg = Save-WarpDesired
+  if (-not (Stop-CloudflareWarpService)) { return $false }
+  # One hour hold ceiling: a crash must not pin WARP stopped indefinitely.
+  Set-WgcfLaneMarker -Enabled:$true -WarpConfig @{ mode = [string]$warpCfg.mode } `
+    -ExpiresAt (([DateTimeOffset]::Now.ToUnixTimeSeconds()) + 3600)
+  $ok = $false
+  try {
+    $model = Resolve-Model 'deepseek-v4.1-flash-free'
+    $ok = Reset-WarpBlockWgcf -Model $model -MaxCycles 10 -Force
+  } finally {
+    if (-not $ok) {
+      Write-Warn 'lane handoff: wgcf failed - restoring WARP'
+      [void](Connect-WarpSystemLane)
+    }
+  }
+  if ($ok) { Write-Ok 'lane handoff: wgcf owns the wire; WARP held stopped by the marker' }
+  return $ok
+}
+
+# An app-only rotation only makes sense when the app lane actually owns the
+# gateway's egress. The panel can be in app-only scope while the host is on a
+# system wgcf tunnel (or on no lane at all): rotating the loopback proxy then
+# cannot repair the active lane and only produces a misleading failure line.
+function Test-AppLaneOwnsEgress {
+  $st = Read-AppLaneState
+  if (-not $st -or -not $st.proxy) { return $false }
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    foreach ($p in @($cfg.proxies)) {
+      if ([string]$p -match '127\.0\.0\.1') { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Test-SystemWgcfOwnsEgress {
+  $st = Read-WgcfState
+  if (-not $st -or -not $st.active) { return $false }
+  try { return (Test-WgcfTunnelActive (Get-WgcfActivationMode)) } catch { return $false }
+}
+
+# App-only mode still rides the system WARP client's global filter whenever the
+# gateway proxy list is "direct" (no loopback lane, no wgcf tunnel). The client
+# then owns the wire, so a system rotation is the only lever that clears a wall;
+# reporting 'none' here would make every automatic rotation a silent no-op.
+function Test-SystemWarpOwnsEgress {
+  $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 5
+  if (-not $st -or $st -notmatch 'Status update:\s*Connected') { return $false }
+  try {
+    $cfg = Get-Content -LiteralPath $config -Raw -ErrorAction Stop | ConvertFrom-Json
+    foreach ($p in @($cfg.proxies)) {
+      # A loopback proxy is an app lane (checked before this); any other explicit
+      # proxy routes traffic around the WARP filter, so neither is this wire.
+      if ([string]$p -match '127\.0\.0\.1' -or -not ([string]$p -match '^\s*direct\s*$')) { return $false }
+    }
+  } catch { return $false }
+  return $true
+}
+
+# 'app' | 'system' | 'none' - none means nobody owns the wire, so a rotation
+# would be pure churn and must not run at all.
+function Get-RotationScope {
+  if (-not (Test-AppOnlyLane)) { return 'system' }
+  if (Test-AppLaneOwnsEgress) { return 'app' }
+  if (Test-SystemWgcfOwnsEgress) { return 'system' }
+  if (Test-SystemWarpOwnsEgress) { return 'system' }
+  return 'none'
+}
+
+function Connect-DirectLane {
+  # Bring the direct-client egress lane up on demand (panel: Connect WARP / Connect wgcf).
+  # The lane is chosen explicitly, never silently: putting a wgcf account on the wire
+  # disconnects warp-cli, and openhop's App-Only lane needs the client Connected to have
+  # a proxy at :40000 at all. Both paths verify real egress instead of trusting
+  # "Connected"/"Running", because a connected client with a dead proxy carries nothing.
+  param([ValidateSet('warp', 'wgcf')][string]$Lane = 'warp', [switch]$SystemImpact)
+  if ((Test-AppOnlyLane) -and -not $SystemImpact) {
+    # App-only lanes change config.json's proxy list and restart the gateway;
+    # the system route, WireGuard tunnel service and CloudflareWARP service are
+    # never touched. Both paths prove the lane with a real model probe before
+    # claiming success, and restore the old proxies if it does not answer.
+    $connectModel = Resolve-Model 'deepseek-v4.1-flash-free'
+    if ($Lane -eq 'warp') { return [bool](Connect-WarpAppLane -Model $connectModel) }
+    # Same find-until-valid hunt as an automatic rotation: live userspace probe
+    # of the stash first, register only when nothing answers.
+    return [bool](Invoke-AppOnlyWgcfRotation -Model $connectModel)
+  }
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  $mode = Get-WgcfActivationMode
+  $state = Read-WgcfState
+
+  if ($Lane -eq 'wgcf') {
+    if ($mode -ne 'wireguard' -and $mode -ne 'wg-quick') {
+      Write-Err ("lane-connect: wgcf needs WireGuard activation (current mode: {0})" -f $mode)
+      return $false
+    }
+    # Fast path: whatever rotation last proved clean goes back on the wire and
+    # is verified with a real egress trace. No record, or a record that cannot
+    # carry traffic, falls through to the hunt below.
+    $connectModel = Resolve-Model 'deepseek-v4.1-flash-free'
+    if ($state.active) {
+      Write-Info ("lane-connect: putting wgcf account {0} on the wire (warp-cli is disconnected first)" -f $state.active)
+      if (Wgcf-Resume) {
+        # A Cloudflare trace only proves the tunnel carries traffic. A WARP
+        # identity can carry traffic and still be out of free messages today,
+        # so the lane is not "working" until the free model actually answers.
+        $probe = Test-ChatRaw $connectModel
+        if ($probe -eq '200') { return $true }
+        Write-Warn ("lane-connect: wgcf account {0} carries traffic but the free lane answered {1} - hunting for a working account" -f $state.active, $probe)
+      } else {
+        Write-Warn 'lane-connect: wgcf resume failed - hunting for a working account'
+      }
+    } else {
+      Write-Info 'lane-connect: no wgcf account recorded yet - hunting for a working one'
+    }
+    # Find-until-valid: the rotation tests the stash on the wire (known-clean
+    # inventory pre-pass, userspace pre-scan, then serial activation), reaps
+    # proven-dead accounts as it goes, and when the stash runs out it GROWS -
+    # Auto-ScaleWarpPool registers toward the 1:1 target and the next pass
+    # tests the fresh identity. Bounded by MaxCycles and the registration
+    # backoff, so "until it works" never means unbounded churn. -Force because
+    # a resume that just failed proved the recorded block is spent.
+    if (Reset-WarpBlockWgcf -Model $connectModel -MaxCycles 10 -Force) {
+      return $true
+    }
+    Write-Warn 'lane-connect: the wgcf hunt landed nothing valid; falling back to the system WARP client'
+  }
+
+  if (-not (Test-Path -LiteralPath $warpCli)) {
+    Write-Err 'lane-connect: warp-cli.exe not found, so the WARP lane cannot be brought up'
+    return $false
+  }
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'lane-connect')) {
+    Write-Err 'lane-connect: another tunnel transition is in progress; try again'
+    return $false
+  }
+  try {
+    # Switching lanes means the wgcf tunnel must let go of the route first; a
+    # wireguard tunnel and a connected warp-cli cannot both carry traffic.
+    if (Test-WgcfTunnelActive $mode) {
+      Write-Info 'lane-connect: removing the wgcf tunnel so the WARP client can take the route'
+      if ($mode -eq 'wg-quick') {
+        if (Get-Command wg-quick.exe -ErrorAction SilentlyContinue) {
+          & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+        }
+      } else {
+        Stop-WgcfWireGuardTunnel
+      }
+      Write-WgcfState '' $mode
+    }
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
+    if ("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b') {
+      $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
+    }
+    $deadline = (Get-Date).AddSeconds(45)
+    $connected = $false
+    $attempt = 0
+    while ((Get-Date) -lt $deadline) {
+      $attempt++
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 10)
+      Start-Sleep -Seconds 2
+      $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+      if ("$st" -notmatch 'Status update:\s*Connected') { continue }
+      $connected = $true
+      $trace = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+      if ("$trace" -match 'warp=on') {
+        Write-Ok 'lane-connect: system WARP client is up and egress reports warp=on'
+        return $true
+      }
+      # Connected but carrying nothing is the failure this lane actually has: the
+      # local SOCKS5 listener goes dead while the client still says Connected.
+      # Rebind it once instead of spinning on connect.
+      if ($attempt -eq 2) {
+        Write-Warn 'lane-connect: WARP is Connected but its proxy is not answering; rebinding it'
+        [void](Invoke-WarpCliBounded -CliArgs @('disconnect') -TimeoutSec 10)
+        Start-Sleep -Seconds 1
+      }
+    }
+    if ($connected) {
+      Write-Err 'lane-connect: WARP reports Connected but egress never reported warp=on'
+    } else {
+      Write-Err 'lane-connect: WARP did not come back Connected'
+    }
+    return $false
+  } finally { Exit-WgcfTunnelLock }
+}
+
+function Reset-WarpRegistrationIdentity {
+  # A registration reset (delete + new) mints a brand-new WARP device identity.
+  # When the gateway rides the system WARP client (warp.enabled=false), the
+  # upstream free-usage wall keys on that identity, so a reset clears the wall
+  # without waiting out the Retry-After. Bounded waits, the wgcf tunnel lock so
+  # the route supervisor and the wgcf machinery never fight us mid-cycle, and
+  # a two-tier cap: failed resets (reset did not clear the wall) 4/hour,
+  # all resets 12/hour — registration churn is what Cloudflare flags.
+  param([string]$Model = '')
+  $warpCli = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path -LiteralPath $warpCli)) { Write-Err 'warp-cli.exe not found'; return $null }
+
+  # Pre-flight: the daemon is the only thing that talks to Cloudflare's
+  # registration API. If warp-cli cannot reach it, no churn is possible -
+  # refuse instantly and record nothing, so doomed attempts never consume
+  # the failure cap (a daemon-down streak once saturated it and blocked the
+  # productive reset for the rest of the hour). The tunnel lock is taken
+  # after this check; a dead daemon cannot hold it.
+  $preFlight = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+  if ("$preFlight" -notmatch 'Status update:') {
+    Write-Warn 'warp-reset: WARP daemon unreachable; nothing to reset (no attempt recorded)'
+    return $null
+  }
+
+  $statePath = Join-Path $root 'warp-reset-state.json'
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  $hist = @()
+  try {
+    if (Test-Path -LiteralPath $statePath) { $hist = @((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)) }
+  } catch { $hist = @() }
+  # Entries are {ts, ok}; legacy bare timestamps predate outcome tracking and
+  # count as ok so history never trips the failure cap by accident.
+  $hist = @($hist | ForEach-Object {
+    if ($_ -is [pscustomobject]) { $_ } else { [pscustomobject]@{ ts = [int64]$_; ok = $true } }
+  } | Where-Object { $_.ts -gt ($now - 3600) })
+  $failures = @($hist | Where-Object { -not $_.ok })
+  if ($failures.Count -ge 4) {
+    Write-Warn 'warp-reset: 4 failed resets in the last hour; refusing further registration churn'
+    return $null
+  }
+  if ($hist.Count -ge 12) {
+    Write-Warn ('warp-reset: hourly ceiling reached ({0} resets/h); refusing further churn' -f $hist.Count)
+    return $null
+  }
+
+  if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'warp-reset')) {
+    Write-Err 'wgcf tunnel is busy; not resetting the WARP registration'
+    return $null
+  }
+  try {
+    # Proxy posture (v1.13.16): with the client parked in SOCKS5 proxy mode a
+    # direct trace leaves from the HOME ip with warp=off - by design. Verify
+    # through the local listener instead so the outcome is judged on the
+    # tunnel itself, not on the system route the tunnel no longer owns.
+    $traceArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '10')
+    $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 8
+    # "Mode: Proxy" (older clients) or "Mode: WarpProxy on port 40000" (current)
+    $proxyPosture = [bool]("$settings" -match '(?im)^\(.*?Mode:\s*\S*Proxy\b')
+    if ($proxyPosture) {
+      $traceArgs = @('-sS', '-x', 'socks5h://127.0.0.1:40000', '--connect-timeout', '5', '--max-time', '10')
+    }
+    $pre = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+    $preIp = if ("$pre" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
+
+    # Proxy posture only: an empty pre-trace there means the local WARP SOCKS5 listener is not
+    # answering - it is unbound for a beat around every hop, and it also dies for minutes on its
+    # own. Rebind the client once. If it still refuses, stop: a blind reset would mint an identity
+    # it cannot verify and then charge the failure cap for a listener problem.
+    if ($proxyPosture -and -not $preIp) {
+      Write-Warn 'warp-reset: WARP proxy listener is not answering; rebinding it first'
+      [void](Invoke-WarpCliBounded -CliArgs @('disconnect') -TimeoutSec 10)
+      Start-Sleep -Seconds 1
+      $rebound = $false
+      $rebindDeadline = (Get-Date).AddSeconds(20)
+      while ((Get-Date) -lt $rebindDeadline) {
+        [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 8)
+        Start-Sleep -Seconds 2
+        $pre = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+        if ("$pre" -match 'ip=([^\r\n]+)') { $preIp = $Matches[1]; $rebound = $true; break }
+      }
+      if (-not $rebound) {
+        Write-Err 'warp-reset: WARP proxy listener stayed dead; not resetting the registration (no attempt recorded)'
+        return $null
+      }
+      Write-Info ('warp-reset: proxy listener rebound (egress {0})' -f $preIp)
+    }
+
+    Write-Info 'warp-reset: deleting the WARP registration...'
+    [void](Invoke-WarpCliBounded -CliArgs @('registration', 'delete') -TimeoutSec 15)
+    Start-Sleep -Seconds 1
+    Write-Info 'warp-reset: registering a new WARP identity...'
+    [void](Invoke-WarpCliBounded -CliArgs @('registration', 'new') -TimeoutSec 30)
+    Start-Sleep -Seconds 1
+
+    $connected = $false
+    $deadline = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $deadline) {
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 8)
+      Start-Sleep -Seconds 2
+      $st = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 8
+      if ($st -match 'Status update:\s*Connected') { $connected = $true; break }
+    }
+    if (-not $connected) {
+      Write-Err 'warp-reset: WARP did not come back Connected; the route supervisor will retry'
+      # The registration delete+new already happened, so this attempt must
+      # still count as a failure — otherwise a warp-cli that cannot
+      # reconnect churns registrations with no cap accounting.
+      try {
+        $hist = @()
+        if (Test-Path -LiteralPath $statePath) {
+          $raw = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop
+          if ($raw) {
+            # PS 5.1 ConvertFrom-Json can hand back a single nested array
+            # through the pipeline; unroll it before normalizing.
+            $parsed = $raw | ConvertFrom-Json
+            $hist = @($parsed)
+            if ($hist.Count -eq 1 -and $hist[0] -is [System.Array]) { $hist = @($hist[0]) }
+          }
+        }
+        $hist = @($hist | ForEach-Object {
+          if ($_ -is [pscustomobject] -and $_.psobject.Properties.Name -contains 'ok') { $_ }
+          elseif ($_ -is [ValueType]) { [pscustomobject]@{ ts = [int64]$_; ok = $true } }
+        })
+        $hist += [pscustomobject]@{ ts = $now; ok = $false }
+        if ($hist.Count -gt 16) { $hist = @($hist | Select-Object -Last 16) }
+        [IO.File]::WriteAllText($statePath, ($hist | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+      } catch { Write-Err ('warp-reset: could not record the failed reset: ' + $_.Exception.Message) }
+      return $null
+    }
+
+    $post = Invoke-CurlTraceBounded -CurlArgs $traceArgs -Url 'https://www.cloudflare.com/cdn-cgi/trace'
+    $postIp = if ("$post" -match 'ip=([^\r\n]+)') { $Matches[1] } else { '' }
+    $warpOn = ("$post" -match 'warp=on')
+
+    Write-Ok ('warp-reset: new WARP identity live (egress {0} -> {1}, warp=on: {2})' -f $preIp, $postIp, $warpOn)
+
+    $probe = ''
+    if ($Model) {
+      Write-Info ('warp-reset: probing {0}...' -f $Model)
+      $probe = Test-ChatRaw $Model
+      Write-Info ('warp-reset: probe {0} -> {1}' -f $Model, $probe)
+    }
+    # Outcome tracking: only FAILED resets (still walled after the new
+    # identity, probe error, or no tunnel egress) count toward the 4/hour
+    # failure cap; productive resets answer demand and are limited by the
+    # absolute 12/hour ceiling alone.
+    $ok = if ($Model) { $probe -eq '200' } else { [bool]$warpOn }
+    $hist += [pscustomobject]@{ ts = $now; ok = $ok }
+    try {
+      [IO.File]::WriteAllText($statePath, (@($hist | Select-Object -Last 16) | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+
+    return [pscustomobject]@{ Reset = $true; PreIp = $preIp; PostIp = $postIp; WarpOn = $warpOn; Probe = $probe }
+  } finally { Exit-WgcfTunnelLock }
+}
+
 function Stop-UsquePool {
   $state = Read-UsqueState
   if (-not $state) { Write-Info 'usque lane is not configured'; return $true }
@@ -8393,14 +10115,17 @@ function Stop-UsquePool {
   $restored = $false
   if ($state.prev -and $null -ne $state.prev.proxies) {
     try {
-      [void](Restore-GatewayProxies -ConfigPath $config -Snapshot $state.prev)
-      $restored = $true
+      $applied = Apply-GatewayProxies -ProxyLines @($state.prev.proxies) -ProxyFile ([string]$state.prev.proxyfile)
+      if ($applied) { $restored = $true }
+      else { Write-Warn 'usque stop: gateway did not adopt the restored proxy list' }
     } catch { Write-Warn ('could not restore gateway proxies: ' + $_.Exception.Message) }
   }
 
-  if ($gatewayWasRunning -or (Get-GatewayPid)) {
-    # The gateway reads its proxy list only at startup, so a restored config
-    # needs a real restart; poll until it serves the restored count.
+  # The lane may have paused the gateway's userspace WARP pool. Restore it only
+  # after the proxy list is back; this can itself restart the gateway.
+  try { [void](Resume-GatewayWarpPoolAfterLane) } catch {}
+
+  if (-not $restored -and ($gatewayWasRunning -or (Get-GatewayPid))) {
     $wanted = 0
     if ($state.prev -and $null -ne $state.prev.proxies) { $wanted = @($state.prev.proxies).Count }
     if (-not (Restart-GatewayForProxies -Wanted $wanted)) {
@@ -8445,6 +10170,12 @@ function Invoke-UsqueAuto {
   $st = Read-UsqueState
   if (-not $st) { return $true }                 # never configured
   if (-not [bool]$st.auto) { return $true }      # operator stopped it
+  # Auto must obey the same containment rule as the manual command: rebuilding
+  # the lane stops CloudflareWARP system-wide, which is not app-only.
+  if (Test-AppOnlyLane) {
+    Write-Info 'usque auto: app-only scope; system-wide lane rebuild skipped (use usque-pool -SystemImpact)'
+    return $true
+  }
   if (Test-UsqueLaneActive) { return $true }     # already carrying egress
   if (Test-WgcfTunnelLockHeld) {
     Write-Info 'usque auto: a rotation owns the wire; deferring'
@@ -8822,17 +10553,22 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'secrets') {
 # Exception: wgcf-register -NoScan is pure HTTPS registration plus `generate` -
 # no tunnel, no probe - so it is safe while the lane is up. -Rotate installs
 # donor tunnels, so that combination stays refused.
-$usqueOwnedCmds = @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup')
+$usqueOwnedCmds = @('fresh', 'warp-fresh', 'warp-force', 'disconnect', 'wgcf-fresh', 'wgcf-next', 'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory', 'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup', 'wgcf-setup', 'lane-connect')
 $usqueLaneOk = (($cmd -eq 'wgcf-register' -and (Test-WgcfRegisterNoScan $rest) -and `
   -not (@($rest | Where-Object { $_ -match '(?i)^--?rotate$' }).Count -gt 0)) -or `
   (Test-WgcfReadOnlyScan $cmd $rest))
-if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and (Test-UsqueLaneActive)) {
+if (($usqueOwnedCmds -contains $cmd) -and -not $usqueLaneOk -and ((Test-UsqueLaneActive) -or (Test-UsqueLaneConfigured))) {
   Write-Err 'usque lane is active; run "oc2api.ps1 usque-stop" before rotating WARP/wgcf'
   exit 3
 }
 
 switch ($cmd) {
-  'start'   { if (Start-Gateway) { exit 0 } else { exit 1 } }
+  'start'   {
+    $wait = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?(wait|ready)$' }).Count -gt 0
+    if ($wait) { if (Start-Gateway) { exit 0 } else { exit 1 } }
+    elseif (Start-Gateway -NoWait) { exit 0 } else { exit 1 }
+  }
+  'open'    { if (Start-Gateway -NoWait) { exit 0 } else { exit 1 } }
   'stop'    { if (Stop-Gateway) { exit 0 } else { exit 1 } }
   'restart' {
     # Abort when the old process is still alive: spawning a second gateway on
@@ -8843,13 +10579,192 @@ switch ($cmd) {
     if ($left) { Write-Err ("gateway PID {0} still running; restart aborted" -f $left); exit 1 }
     if (Start-Gateway) { exit 0 } else { exit 1 }
   }
+  'preflight' {
+    # Ordered, bounded checks for the WARP panel's one-shot Repair flow.
+    $failed = @()
+    $warp = Invoke-WarpCliBounded -CliArgs @('status') -TimeoutSec 6
+    if ("$warp" -match 'Status update:\s*Connected') { Write-Ok 'warp-cli: Connected' }
+    else { Write-Warn 'warp-cli: not Connected'; $failed += 'warp-cli (Connect WARP)' }
+
+    $h = Get-Health
+    if ($h -match '"ready"\s*:\s*true') { Write-Ok ("gateway: ready on {0}" -f $apiUrl) }
+    else { Write-Err 'gateway: not ready'; $failed += 'gateway (Connect WARP starts it)' }
+
+    $routerUrl = 'http://127.0.0.1:' + [int]$script:RouterPort + '/v1/models'
+    try {
+      $req = [Net.HttpWebRequest]::Create($routerUrl)
+      $req.Timeout = 2500
+      $req.Proxy = $null
+      $req.Headers.Add('Authorization', ('Bearer ' + $apiKey))
+      $resp = $req.GetResponse()
+      $resp.Close()
+      Write-Ok ("router: responding on {0}" -f $script:RouterPort)
+    } catch { Write-Warn ("router: not responding on {0} (optional)" -f $script:RouterPort) }
+
+    $live = @(Get-LiveModels | Where-Object { $_ })
+    if ($live.Count -gt 0) { Write-Ok ("models: {0} exposed" -f $live.Count) }
+    else { Write-Err 'models: gateway model list empty'; $failed += 'models (models-sync)' }
+
+    $posture = Get-TunnelPosture
+    if ($posture.AppOnly) {
+      if ($posture.ProxyMode -and $posture.CatchAllRoutes -eq 0 -and -not $posture.WgcfSystemTunnel) {
+        Write-Ok 'tunnel: app-only posture'
+      } else {
+        $failed += 'tunnel (lane-scope app / tunnel-audit --fix: full-tunnel route present)'
+      }
+    } else {
+      Write-Warn 'tunnel: system scope (explicit)'
+    }
+
+    if ($failed.Count -eq 0) { Write-Ok 'preflight: all required nodes healthy'; exit 0 }
+    Write-Err ("preflight unsatisfied: " + ($failed -join '; '))
+    exit 1
+  }
+  'lane-scope' {
+    $wanted = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
+    if ($wanted -and $wanted -notin @('app', 'system')) { Write-Err 'lane-scope: use app or system'; exit 2 }
+    $file = Join-Path $wgcfDir 'lane-scope.json'
+    if ($wanted) {
+      [IO.File]::WriteAllText($file, ('{"scope":"' + $wanted + '"}'), (New-Object Text.UTF8Encoding($false)))
+      Write-Ok ("lane scope set to " + $wanted)
+    }
+    $scope = if (Test-AppOnlyLane) { 'app' } else { 'system' }
+    Write-Host ("lane scope: " + $scope)
+    exit 0
+  }
+  'tunnel-audit' {
+    $fix = @($rest | Where-Object { $_ -match '(?i)^-?-?fix$' }).Count -gt 0
+    $posture = Get-TunnelPosture
+    Write-Host ("scope       : " + $(if ($posture.AppOnly) { 'app-only' } else { 'system' }))
+    Write-Host ("WARP mode   : " + $posture.Mode)
+    Write-Host ("catch-all   : " + $posture.CatchAllRoutes + ' route(s) via CloudflareWARP')
+    Write-Host ("wgcf system : " + $(if ($posture.WgcfSystemTunnel) { 'RUNNING' } else { 'stopped' }))
+    Write-Host ("app proxy   : " + $(if ($posture.AppProxyListening) { 'listening on 40000' } else { 'not listening' }))
+    if ($fix -and $posture.AppOnly -and (-not $posture.ProxyMode -or $posture.CatchAllRoutes -gt 0)) {
+      Write-Info 'tunnel-audit --fix: restoring app-only proxy mode'
+      [void](Invoke-WarpCliBounded -CliArgs @('mode', 'proxy') -TimeoutSec 10)
+      [void](Invoke-WarpCliBounded -CliArgs @('connect') -TimeoutSec 15)
+      $posture = Get-TunnelPosture
+    }
+    $violations = @()
+    if ($posture.AppOnly -and -not $posture.ProxyMode) { $violations += 'WARP is not in proxy mode' }
+    if ($posture.AppOnly -and $posture.CatchAllRoutes -gt 0) { $violations += 'catch-all system routes present' }
+    if ($posture.AppOnly -and $posture.WgcfSystemTunnel) { $violations += 'system WireGuard wgcf tunnel running' }
+    if ($violations.Count -eq 0) { Write-Ok 'tunnel posture OK'; exit 0 }
+    Write-Err ('tunnel posture: ' + ($violations -join '; '))
+    exit 1
+  }
   'status'  { Show-Status; exit 0 }
   'state'   {
     $json = @($rest | Where-Object { $_ -match '(?i)^--?json$' }).Count -gt 0
     Show-State -Json:$json
     exit 0
   }
-  'test'    { Test-Chat ($rest | Select-Object -First 1); exit 0 }
+  'backups' {
+    # Explicit operator control over rollback material. Never auto-pruned by doctor.
+    $dry = @($rest | Where-Object { $_ -match '(?i)^-?(dry|dryrun|dry-run)$' }).Count -gt 0
+    $keepArg = @($rest | Where-Object { $_ -match '^\d+$' }) | Select-Object -First 1
+    $keepN = if ($keepArg) { [int]$keepArg } else { 50 }
+    $dir = Join-Path $root 'backups'
+    $count = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue).Count
+    $pruned = Rotate-Backups -Path $dir -Keep $keepN -DryRun:$dry
+    if ($dry) { Write-Info ("backups dry-run: {0} file(s), would prune {1}, keep {2}" -f $count, $pruned, $keepN) }
+    else { Write-Ok ("backups: pruned {0}, kept {1} (had {2})" -f $pruned, $keepN, $count) }
+    exit 0
+  }
+  'test'    { if (Test-Chat (Resolve-Model ($rest | Select-Object -First 1))) { exit 0 } else { exit 3 } }
+  'warp-test-session' {
+    # Test against a REAL opencode CLI session (not the throwaway probe DB).
+    # The user selected this session explicitly; it may be open in the TUI.
+    $sid = if ($rest.Count -ge 1) { [string]$rest[0] } else { '' }
+    if ($sid -notmatch '^ses_[A-Za-z0-9_-]+$') { Write-Err 'invalid session id'; exit 2 }
+    $m = Resolve-Model $(if ($rest.Count -ge 2 -and $rest[1]) { $rest[1] } else { 'deepseek-v4.1-flash-free' })
+    $laneFile = Join-Path $env:LOCALAPPDATA 'oc-unlimited\high-service.json'
+    $lane = $null
+    try { if (Test-Path -LiteralPath $laneFile) { $lane = Get-Content -LiteralPath $laneFile -Raw | ConvertFrom-Json } } catch {}
+    $port = if ($lane -and $lane.port) { [int]$lane.port } else { 28895 }
+    $exe = if (Test-Path $defaultExe) { $defaultExe } else { 'opencode' }
+    $oldPw = $env:OPENCODE_PASSWORD
+    $env:OPENCODE_PASSWORD = [string]$lane.password
+    $stem = Join-Path $env:TEMP ('oc-sesprobe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
+    $outF = $stem + '.out'
+    $errF = $stem + '.err'
+    try {
+      # Do not pass -m here: overriding a resumed session's model repins it to
+      # the direct provider. Let the session use its own (WARP) model binding.
+      $p = Start-Process -FilePath $exe -ArgumentList @('run', '--server', ("http://127.0.0.1:$port"), '-s', $sid, '--format', 'json', 'a') -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError $errF
+      if (-not $p.WaitForExit(120000)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+        Write-Err 'session probe timed out'; exit 3
+      }
+      $o = ''
+      foreach ($f in @($outF, $errF)) { try { $o += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) } catch {} }
+      if ($o -match 'Free usage limit|"status"\s*:\s*429|"status":429') { Write-Err "probe for opencode/$m in $sid : 429 (session quota exhausted)"; exit 3 }
+      if ($o -match '"text"') { Write-Ok "probe for opencode/$m in $sid : 200"; exit 0 }
+      Write-Err "probe for opencode/$m in $sid : ERR"; exit 3
+    } finally {
+      try { Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue } catch {}
+      if ($null -eq $oldPw) { Remove-Item Env:OPENCODE_PASSWORD -ErrorAction SilentlyContinue } else { $env:OPENCODE_PASSWORD = $oldPw }
+    }
+  }
+  'warp-test' {
+    # Direct-provider probe: no gateway, no router. Used by the WARP
+    # Connection edition so its Test Model button exercises opencode/<model>.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $p = Invoke-BlockProbe $m
+    if ($p.Code -eq '200') { Write-Ok ("clean block for opencode/{0}" -f $p.Model); exit 0 }
+    Write-Err ("probe for opencode/{0}: {1}" -f $p.Model, $p.Code)
+    exit 3
+  }
+  'desktop-unlock' {
+    # Clear the OpenCode Desktop LOCAL free-limit lock (drafts.sqlite state
+    # rows). That lock outlives the real upstream wall; this is UI state
+    # repair, never quota bypass. Exit 0 = cleared / nothing to do, 2 = error.
+    $unlock = Join-Path $root 'tools\desktop-unlock.mjs'
+    if (-not (Test-Path -LiteralPath $unlock)) { Write-Err "desktop-unlock: tools\desktop-unlock.mjs missing"; exit 2 }
+    $unlockArgs = @($unlock)
+    if ($rest -contains '--dry-run') { $unlockArgs += '--dry-run' }
+    & node @unlockArgs
+    exit $LASTEXITCODE
+  }
+  'warp-reset' {
+    # App-only scope never restarts registration on the system WARP client;
+    # the free-usage wall is cleared by registering a fresh wgcf identity and
+    # moving the loopback proxy to it instead.
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
+    # Registration reset: a brand-new WARP device identity clears the upstream
+    # free-usage wall when the gateway rides the system WARP client. Capped
+    # 4/hour, tunnel-locked, never leaves the tunnel down. Optional model
+    # argument reports open/walled after the reset. Exit 3 = nothing done
+    # (cap reached, lock busy, or WARP did not come back).
+    $m = $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { '' })
+    $res = Reset-WarpRegistrationIdentity -Model $m
+    if ($res) { exit 0 } else { exit 3 }
+  }
+  'direct' {
+    # Lane #2 probe: the real opencode CLI straight at opencode.ai, bypassing
+    # the engine. Divergence with the engine lane is real (separate doors at
+    # opencode.ai, independent breaker states), so this answers "is the other
+    # door open?" when the engine lane walls. Exit codes pass through from
+    # tools\direct-lane.ps1: 0 answered, 1 error, 2 model unknown,
+    # 3 reset refused (cap), 4 walled.
+    $lane = Join-Path $root 'tools\direct-lane.ps1'
+    if (-not (Test-Path $lane)) { Write-Err 'tools\direct-lane.ps1 not found'; exit 1 }
+    $fwd = @()
+    if ($rest.Count -ge 1 -and $rest[0]) { $fwd += @('-Model', $rest[0]) }
+    if ($rest.Count -ge 2 -and $rest[1]) { $fwd += @('-Tries', $rest[1]) }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $lane @fwd
+    exit $LASTEXITCODE
+  }
   'testall' {
     if (-not (Get-GatewayPid)) { Write-Err 'gateway is not running (start it first)'; exit 1 }
     $list = Get-ModelList
@@ -8867,6 +10782,38 @@ switch ($cmd) {
     if ($okCount -gt 0) { exit 0 } else { exit 2 }
   }
   'warp-diag' { Show-WarpDiag; exit 0 }
+  'lane-connect' {
+    # A disconnect hold means "stay down until I reconnect". Any explicit
+    # connect clears it so the route supervisor can work again.
+    $hold = Join-Path $wgcfDir 'disconnect-hold.json'
+    if (Test-Path -LiteralPath $hold) { Remove-Item -LiteralPath $hold -Force -ErrorAction SilentlyContinue }
+    # Optional first arg picks the lane; default is the system WARP client.
+    # -SystemImpact is the explicit opt-in for touching the whole system
+    # (WireGuard route, warp-cli mode, CloudflareWARP service).
+    $lane = if ($rest.Count -ge 1 -and ([string]$rest[0]) -match '(?i)^(warp|wgcf)$') { $Matches[1].ToLower() } else { 'warp' }
+    $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
+    $appOnly = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?app(-?only)?$' }).Count -gt 0
+    # The panel's Connect buttons are one click: bring the gateway up when it
+    # is down so the proxy-list reload is not blocked by a stale status guard.
+    if (-not (Get-GatewayPid)) {
+      Write-Info 'gateway is not running; starting it for the app lane'
+      if (-not (Start-Gateway)) { Write-Err 'gateway did not start; lane connect aborted'; exit 1 }
+    }
+    if ($lane -eq 'warp' -and -not $appOnly) {
+      # Connecting WARP is a system-client action: release the wgcf hold and
+      # replay the saved WARP config if one exists. -AppOnly forces the
+      # gateway-only proxy path instead.
+      if (Connect-WarpSystemLane) { exit 0 } else { exit 1 }
+    }
+    if ($sys) {
+      if (Connect-WgcfSystemLane) { exit 0 } else { exit 1 }
+    }
+    if (Connect-DirectLane -Lane $lane -SystemImpact:$sys) { exit 0 } else { exit 1 }
+  }
+  'lane-app-stop' {
+    # Stop the opencode-only lane and put the gateway's original proxy list back.
+    if (Stop-WgcfAppLane) { exit 0 } else { exit 1 }
+  }
   'doctor'  {
     $dj = @($rest | Where-Object { $_ -eq '--json' }).Count -gt 0
     $df = @($rest | Where-Object { $_ -eq '--fix' }).Count -gt 0
@@ -8879,6 +10826,7 @@ switch ($cmd) {
     } elseif (Show-Doctor -Fix:$df) { exit 0 } else { exit 1 }
   }
   'support' { if (New-SupportBundle) { exit 0 } else { exit 1 } }
+  'autofix' { if (Invoke-AutoFix) { exit 0 } else { exit 1 } }
   'doctor-schedule' {
     $a = if ($rest.Count -ge 1) { ([string]$rest[0]).ToLower() } else { 'status' }
     switch ($a) {
@@ -8893,25 +10841,78 @@ switch ($cmd) {
       'start' { if (Start-QueueProxy) { exit 0 } else { exit 1 } }
       'stop'  { if (Stop-QueueProxy) { exit 0 } else { exit 1 } }
       'on'    { if (-not (Get-QueueStats)) { if (-not (Start-QueueProxy)) { exit 1 } }; if (Set-QueueBaseUrl -Port 8082) { exit 0 } else { exit 1 } }
-      'off'   { if (Set-QueueBaseUrl -Port 8080) { exit 0 } else { exit 1 } }
+      'off'   { if (Set-QueueBaseUrl -Port 8090) { exit 0 } else { exit 1 } }
       default { if (Show-QueueStatus) { exit 0 } else { exit 1 } }
+    }
+  }
+  'router' {
+    $a = if ($rest.Count -ge 1) { ([string]$rest[0]).ToLower() } else { 'status' }
+    switch ($a) {
+      'start' { if (Start-ModelRouter) { exit 0 } else { exit 1 } }
+      'stop'  { if (Stop-ModelRouter) { exit 0 } else { exit 1 } }
+      'on'    { if (-not (Get-RouterStats)) { if (-not (Start-ModelRouter)) { exit 1 } }; if (Set-RouterBaseUrl -Port 8083) { exit 0 } else { exit 1 } }
+      'off'   { if (Set-RouterBaseUrl -Port 8090) { exit 0 } else { exit 1 } }
+      default { if (Show-RouterStatus) { exit 0 } else { exit 1 } }
     }
   }
   'logs'    { Show-Logs; exit 0 }
   'fresh'   {
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     # wgcf accounts need WireGuard; otherwise warp-cli is the only rotation path
     $mode = Get-WgcfActivationMode
     if ((Test-Wgcf) -and ($mode -eq 'wireguard' -or $mode -eq 'wg-quick')) {
       Write-Info "trying wgcf multi-account rotation for $m (mode: $mode)..."
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool) { exit 0 }
-      Write-Warn 'wgcf rotation exhausted, falling back to warp-cli'
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool) { exit 0 }
+      Write-Warn 'wgcf rotation exhausted after three WARP key resets'
     } elseif ($mode -eq 'warp-cli') {
       Write-Warn 'WireGuard not installed - wgcf profiles cannot be activated; rotating warp-cli instead'
     }
     if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+  }
+  'disconnect' {
+    # Tear down every connection the panel can make, regardless of which lane
+    # owns egress: app-lane proxy, wgcf tunnel, and the WARP client. Unlike
+    # wgcf-cleanup this deliberately does NOT reconnect warp-cli afterwards.
+    if (-not (Enter-WgcfTunnelLock -TimeoutMs 20000 -Label 'disconnect')) {
+      Write-Err 'another wgcf rotation or tunnel transition is in progress; disconnect skipped'
+      exit 3
+    }
+    try {
+      [void](Stop-WgcfAppLane)
+      $state = Read-WgcfState
+      $method = [string]$state.method
+      if ($method -eq 'wg-quick' -and (Get-Command wg-quick.exe -ErrorAction SilentlyContinue)) {
+        & wg-quick.exe down (Join-Path $wgcfDir ($script:WgcfTunnelName + '.conf')) *>$null 2>&1
+      }
+      Stop-WgcfWireGuardTunnel
+      Write-WgcfState '' $method
+      # Hold the route supervisor off until the user explicitly reconnects;
+      # otherwise it sees the lost egress and reconnects WARP behind our back.
+      $hold = Join-Path $wgcfDir 'disconnect-hold.json'
+      $holdObj = [pscustomobject]@{ enabled = $true; expiresAt = ([DateTimeOffset]::Now.ToUnixTimeSeconds() + 1800) }
+      [IO.File]::WriteAllText($hold, ($holdObj | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+      $warp = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+      if (Test-Path $warp) { & $warp --accept-tos disconnect *>$null 2>&1 }
+      Write-Ok 'disconnected: app lane stopped, wgcf tunnel removed, WARP client disconnected'
+      exit 0
+    } finally { Exit-WgcfTunnelLock }
+  }
+  'warp-fresh' {
+    # WARP-client-only rotation. 'fresh' tries the wgcf pool first when
+    # WireGuard is installed; this command keeps that lane separate.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
+    if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+  }
+  'warp-force' {
+    # Manual escape hatch for the system WARP lane: rotate regardless of the
+    # current block's probe result and keep going until a clean one answers.
+    # Bounded by MaxCycles (default 12) and refused while usque owns egress.
+    $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
+    if (Reset-WarpBlock -Model $m -MaxCycles $n -Force) { exit 0 } else { exit 3 }
   }
   'wgcf-download' { if (Wgcf-Download) { exit 0 } else { exit 1 } }
   'wgcf-register' {
@@ -8990,14 +10991,23 @@ switch ($cmd) {
   'wgcf-list'   { Wgcf-List; exit 0 }
   'wgcf-setup'  { if (Wgcf-Setup) { exit 0 } else { exit 1 } }
   'wgcf-fresh'  {
+    # App-only: rotate the loopback proxy, never install a system tunnel.
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool -Force) { exit 0 }
-      Write-Warn 'wgcf rotation did not produce a clean account; falling back to warp-cli'
-      if (Reset-WarpBlock -Model $m -MaxCycles $n) { exit 0 } else { exit 3 }
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool -Force) { exit 0 }
+      Write-Warn 'wgcf rotation exhausted after three WARP key resets'
     }
     if ($mode -eq 'warp-cli') {
       Write-Warn 'WireGuard is not installed, so wgcf profiles cannot be activated.'
@@ -9008,21 +11018,49 @@ switch ($cmd) {
     exit 3
   }
   'wgcf-next' {
+    # App-only: same decision, different mechanism - loopback proxy swap with
+    # a gateway hot reload, so the TUI never loses its connection.
+    $scope = Get-RotationScope
+    if ($scope -eq 'none') {
+      Write-Info 'rotation skipped: app-only scope but no lane owns the gateway egress'
+      exit 0
+    }
+    if ($scope -eq 'app') {
+      $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+      if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 3 }
+    }
     # Proactive rotation: move to a different account even when the current
     # block is clean, so usage never reaches the upstream 429.
     $m = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
-    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 10 }
+    $n = if ($rest.Count -ge 2 -and $rest[1] -match '^\d+$') { [int]$rest[1] } else { 12 }
     $cool = if ($rest.Count -ge 3 -and $rest[2] -match '^\d+$') { [int]$rest[2] * 60 } else { $script:BurnCooldownSec }
     $mode = Get-WgcfActivationMode
     if ($mode -eq 'wireguard' -or $mode -eq 'wg-quick') {
-      if (Reset-WarpBlockWgcf -Model $m -MaxCycles $n -CooldownSec $cool -Rotate) { exit 0 }
-      Write-Warn 'wgcf proactive rotation found no distinct clean account'
+      if (Invoke-WgcfWithWarpKeyFallback -Model $m -MaxCycles $n -CooldownSec $cool -Rotate) { exit 0 }
+      Write-Warn 'wgcf proactive rotation exhausted after three WARP key resets'
       exit 3
     }
     Write-Err ("wgcf-next needs WireGuard activation (current mode: {0})" -f $mode)
     exit 3
   }
   'wgcf-resume' {
+    # App-only scope: a recorded loopback lane is already serving; if none is
+    # live, use the userspace hunt instead of installing a system tunnel.
+    if (Test-AppOnlyLane) {
+      $st = Read-AppLaneState
+      if ($st -and [bool]$st.port) {
+        try {
+          $c = New-Object Net.Sockets.TcpClient
+          try { $c.Connect('127.0.0.1', [int]$st.port); exit 0 } catch {} finally { $c.Close() }
+        } catch {}
+      }
+      if ((Get-RotationScope) -eq 'app') {
+        $am = Resolve-Model $(if ($rest.Count -ge 1 -and $rest[0]) { $rest[0] } else { 'deepseek-v4.1-flash-free' })
+        if (Invoke-AppOnlyWgcfRotation -Model $am) { exit 0 } else { exit 1 }
+      }
+      Write-Info 'resume skipped: app-only scope but no app lane owns the gateway egress'
+      exit 1
+    }
     # Startup recovery: put the last account rotation proved clean back on the
     # wire; no probe, no new account, no burn bookkeeping.
     if (Wgcf-Resume) { exit 0 } else { exit 1 }
@@ -9135,8 +11173,7 @@ switch ($cmd) {
     if ($p) { Write-Ok "fallback proxy: $p"; exit 0 } else { Write-Err 'no fallback proxy available'; exit 1 }
   }
   'wgcf-cleanup' {
-    Wgcf-Cleanup
-    exit 0
+    if (Wgcf-Cleanup) { exit 0 } else { exit 1 }
   }
   'models-sync' {
     if (Sync-Models) { exit 0 } else { exit 1 }
@@ -9166,8 +11203,15 @@ switch ($cmd) {
     exit 0
   }
   'usque-pool' {
-    # MASQUE/TCP-443 lane for networks that drop WireGuard UDP. Needs the WARP
-    # service stopped, so it self-documents the elevation requirement.
+    # MASQUE/TCP-443 lane for networks that drop WireGuard UDP. Its WFP filter
+    # blocks the usque sockets while CloudflareWARP is running, so taking the
+    # lane down changes a *system* service. App-only scope refuses it unless
+    # the operator explicitly opts in with -SystemImpact.
+    $sys = @($rest | Where-Object { ([string]$_) -match '(?i)^-?-?system(-?impact)?$' }).Count -gt 0
+    if ((Test-AppOnlyLane) -and -not $sys) {
+      Write-Err 'usque-pool needs the CloudflareWARP service stopped - a system-wide change. Use -SystemImpact to allow it, or use the wgcf app lane.'
+      exit 3
+    }
     $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { $script:UsqueDefaultExits }
     $fresh = @($rest | Where-Object { $_ -match '(?i)^-?-?fresh$' }).Count -gt 0
     $mode = ''
@@ -9196,21 +11240,6 @@ switch ($cmd) {
     # differs from its siblings. No gateway restart, no fleet drop.
     $p = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 0 }
     if (Invoke-UsqueExitReplace -Port $p) { exit 0 } else { exit 1 }
-  }
-  'usque-append' {
-    # Add a new exit at the tail of the fleet on a free port with a fresh /64,
-    # then reload the gateway. This is how the pool grows back after a block is
-    # burned instead of only recycling an existing slot.
-    $n = if ($rest.Count -ge 1 -and $rest[0] -match '^\d+$') { [int]$rest[0] } else { 1 }
-    if ($n -lt 1) { $n = 1 }
-    $added = 0
-    for ($i = 0; $i -lt $n; $i++) {
-      if (-not (Add-UsqueExit)) { break }
-      $added++
-    }
-    if ($added -gt 0) { Write-Ok ("usque append: added {0} exit(s)" -f $added); exit 0 }
-    Write-Err 'usque append: no exit was added'
-    exit 1
   }
   'usque-append' {
     # Add a working exit at the tail of the fleet on a free port, keeping the
@@ -9264,7 +11293,7 @@ switch ($cmd) {
     exit 0
   }
   default {
-    Write-Host 'Usage: oc2api.cmd {start|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|autoscale|usque-pool [count] [l4|http2] [-Fresh]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
+    Write-Host 'Usage: oc2api.cmd {start [wait]|open|stop|restart|status|state [--json]|test [model]|testall|logs|models-sync|fresh [model] [cycles] [cooldown-min]|wgcf-download|wgcf-register [n] [-Rotate]|wgcf-inventory [target] [low-water] [-DryRun] [-Force]|wgcf-list|wgcf-fresh [model] [cycles] [cooldown-min]|wgcf-next [model] [cycles] [cooldown-min]|wgcf-resume|wgcf-use [account] [-Probe]|wgcf-delete <account> [account ...]|wgcf-audit [batch]|wgcf-parallel [batch] [-NoDelete]|wgcf-rescan [batch] [-NoDelete]|wgcf-cleanup|secrets-move [target]|webui-password [password]|warp-diag|warp-reset [model]|desktop-unlock [--dry-run]|doctor [--json] [--fix]|support|doctor-schedule [install|remove|status]|queue [start|stop|status|on|off]|router [start|stop|status|on|off]|autoscale|lane-connect [warp|wgcf] [-SystemImpact]|lane-app-stop|usque-pool [count] [l4|http2] [-Fresh] [-SystemImpact]|usque-stop|usque-standby [refill]|usque-blocks [-Watch]|usque-maintain [rotate-min] [-NoRotate]|usque-append [target] [adds]|usque-refresh [count]|usque-mode <l4|http2>|usque-auto|usque-status|ofm-start|ofm-stop|ofm-status|proxies-test|proxies-fallback|session-resume <dir> <session> <message...>|run [folder] [opencode args]}'
     exit 1
   }
 }

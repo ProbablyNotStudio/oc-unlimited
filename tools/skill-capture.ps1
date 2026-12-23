@@ -18,12 +18,23 @@ param(
   [int]$MaxChars = 12000,
   [string]$Model = 'baidu/ernie-5.5-flash-preview:free',
   [string]$BaseUrl = 'http://127.0.0.1:18900/v1/chat/completions',
-  [string]$ApiKey = 'ofm-P2SqPRoaBD-SN0MFs-8agCnGtL0kcR_q',
+  [string]$ApiKey = '',
   [switch]$Write,
   [switch]$Json
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $ApiKey) {
+  $ApiKey = [string]$env:OC_OFM_KEY
+  if (-not $ApiKey) {
+    $cfg = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
+    if (Test-Path -LiteralPath $cfg) {
+      $m = [regex]::Match((Get-Content -LiteralPath $cfg -Raw), '(?s)"our-free-model".*?"apiKey"\s*:\s*"([^"]+)"')
+      if ($m.Success) { $ApiKey = $m.Groups[1].Value }
+    }
+  }
+}
+if (-not $ApiKey) { throw 'OFM key missing: set OC_OFM_KEY or configure our-free-model in opencode.jsonc' }
 $root = Split-Path -Parent $PSScriptRoot
 $tail = Join-Path $root 'tools\session-tail.mjs'
 if (-not (Test-Path -LiteralPath $tail)) { Write-Error "missing $tail"; exit 1 }
@@ -55,7 +66,7 @@ $compactNote = "`n`nIMPORTANT: return the complete JSON object in one piece. Kee
 $retryNote = ''
 $routes = @(
   @{ Model = $Model; Url = $BaseUrl; Key = $ApiKey },
-  @{ Model = 'deepseek-v4.1-flash-free'; Url = 'http://127.0.0.1:8080/v1/chat/completions'; Key = 'local-test-key' }
+  @{ Model = 'deepseek-v4.1-flash-free'; Url = 'http://127.0.0.1:8090/v1/chat/completions'; Key = 'local-test-key' }
 )
 $content = ''
 foreach ($route in $routes) {
@@ -73,10 +84,15 @@ foreach ($route in $routes) {
   } | ConvertTo-Json -Depth 6
   $bodyFile = Join-Path $env:TEMP ("skill-capture-" + [guid]::NewGuid().ToString('N') + '.json')
   [IO.File]::WriteAllText($bodyFile, $payload, (New-Object Text.UTF8Encoding($false)))
+  # Pass headers through a curl config file so the API key never appears in
+  # the process list (same pattern as tools\council.ps1).
+  $cfgFile = Join-Path $env:TEMP ("skill-capture-" + [guid]::NewGuid().ToString('N') + '.curl')
+  [IO.File]::WriteAllText($cfgFile, (@('header = "Authorization: Bearer ' + $route.Key + '"', 'header = "Content-Type: application/json"') -join "`n"), (New-Object Text.UTF8Encoding($false)))
   try {
-    $raw = & curl.exe -s --max-time 180 -H "Authorization: Bearer $($route.Key)" -H 'Content-Type: application/json' --data-binary "@$bodyFile" $route.Url 2>$null
+    $raw = & curl.exe -s --max-time 180 -K $cfgFile --data-binary "@$bodyFile" $route.Url 2>$null
   } finally {
     Remove-Item -LiteralPath $bodyFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue
   }
   if (-not $raw) { Write-Host ("{0}: empty response" -f $route.Model) -ForegroundColor DarkYellow; $retryNote = $compactNote; continue }
   try { $resp = $raw | ConvertFrom-Json } catch { Write-Host ("{0}: unparseable: {1}" -f $route.Model, $raw.Substring(0, [Math]::Min(160, $raw.Length))) -ForegroundColor DarkYellow; $retryNote = $compactNote; continue }

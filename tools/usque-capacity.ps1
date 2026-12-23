@@ -18,7 +18,7 @@ param(
   [int]$Sessions = 6,
   [int]$Requests = 12,
   [string]$Model = 'deepseek-v4.1-flash-free',
-  [string]$BaseUrl = 'http://127.0.0.1:8080',
+  [string]$BaseUrl = 'http://127.0.0.1:8090',
   [string]$OutFile = '',
   [switch]$Run
 )

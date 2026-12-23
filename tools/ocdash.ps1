@@ -16,14 +16,14 @@
 
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\ocdash.ps1 start
     powershell ... -File tools\ocdash.ps1 status
-    powershell ... -File tools\ocdash.ps1 start -Port 8083
+    powershell ... -File tools\ocdash.ps1 start -Port 8084
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
     [ValidateSet('start', 'stop', 'restart', 'status', 'log', 'url', 'install', 'uninstall')]
     [string]$Action = 'status',
-    [int]$Port = 8083
+    [int]$Port = 8084
 )
 
 $ErrorActionPreference = 'Stop'
@@ -165,7 +165,7 @@ function Install-DashTask {
     try {
         $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $action = New-ScheduledTaskAction -Execute $ps `
-            -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" start') `
+            -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" start -Port ' + $Port) `
             -WorkingDirectory $Root
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
         try { $trigger.Delay = 'PT30S' } catch {}

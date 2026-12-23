@@ -84,6 +84,20 @@ $script:StateFile= Join-Path $script:Root 'gui-state.json'
 $script:ConfigPath = Join-Path $script:Root 'config.json'
 $script:ModelsFile = Join-Path $script:Root 'models.txt'
 $script:GuiLog     = Join-Path $script:Root 'oc-unlimited-gui.log'
+# Durable per-minute request counts survive a gateway restart (oc2api.log does
+# not). The free wall is per message per day, so this is the meter that matters.
+$script:MessageLedgerFile = Join-Path $script:Root 'wgcf-accounts\message-ledger.jsonl'
+$script:MessageLedgerToday = $null
+$script:MessageLedgerLastAt = [int64]0
+# Learned quota per identity: the message count observed at the first wall and
+# the upstream reset time from retryAfterMs. Feeds the pre-warm threshold.
+$script:QuotaLearnFile = Join-Path $script:Root 'wgcf-accounts\quota-learn.json'
+$script:QuotaLearnWindowSec = 86400
+function Get-QuotaIdentity {
+  try { $a = [string](Read-WgcfState).active } catch { $a = '' }
+  if ($a) { return $a }
+  return 'warp'
+}
 $script:ShowRequest = Join-Path $env:LOCALAPPDATA 'oc-unlimited\gui-show.request'
 # Prefer the official local install (~/.opencode/bin, the layout the updater
 # recognizes) and fall back to the older hand-placed copy.
@@ -93,7 +107,7 @@ $script:Exe = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $script:Exe) { $script:Exe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe' }
 $script:SessionDb= Join-Path $env:USERPROFILE '.local\share\opencode\opencode.db'
-$script:ApiUrl    = 'http://127.0.0.1:8080'
+$script:ApiUrl    = 'http://127.0.0.1:8090'
 # Windows PowerShell 5.1 on .NET Framework exposes only Environment.TickCount
 # (int32, wraps every 49.7 days). TickCount64 silently binds to $null there, which
 # turned every throttle check into "0 -lt N" and froze the health probe forever.
@@ -298,16 +312,19 @@ $script:AutoScaleOn = $true
 # Auto-Rotate: the single toggle over automatic wgcf scheduler rotation.
 # Auto-Scale/refill stays independent.
 $script:WgcfSchedOn = $false
+# Reactive-only rotation: rotate when the lane actually hits a free-usage wall,
+# not on a learned budget percentage or tunnel age. No spare is kept ahead of
+# need; a rotation that runs out of accounts still registers on demand.
+$script:WgcfReactiveOnly = $true
 $script:WgcfSchedLastEval = [int64]0
 $script:WgcfSchedLastRotate = [int64]0
 $script:WgcfHttpClient = $null
 $script:WgcfHttpBase = $null
 $script:WgcfMonitorDownUntil = [int64]0
-# Proactive rotation budget: rotate when UNCACHED prompt tokens reach the cap,
+# Proactive rotation budget: rotate at the learned message-budget threshold,
 # when the account has been live for the max age, or as a reactive 429 backstop.
-# A request count is deliberately NOT a trigger: a still-clean account should
-# never be rotated just because it has served a lot of small requests.
-$script:WgcfTokThreshold = [int64]170000
+# A fixed token count is deliberately NOT a trigger: context windows differ per
+# model (hy4 1m, deepseek 250k), so tokens cannot stand in for the quota meter.
 $script:WgcfMaxAgeSec = 1500
 $script:WgcfEvalSec = 10
 $script:WgcfMinRotateGapSec = 120
@@ -323,8 +340,13 @@ $script:AutoScaleLastRun = 0
 $script:AutoScaleRefillGapSec = 120
 # Audit inventory: keep this many fresh-clean accounts ready for rotation. A 200
 # older than the freshness window is stale, not dead, so it does not count.
-$script:WgcfCleanTarget = 5
-$script:WgcfCleanLowWater = 4
+$script:WgcfCleanTarget = 1
+$script:WgcfCleanLowWater = 0
+# Pre-warm: at 70% of the live block's age verify one clean spare so the
+# rotation at 100% swaps instantly instead of hunting. Gapped so a busy block
+# does not re-run the sweep every evaluation.
+$script:WgcfPreWarmLastAt = [int64]0
+$script:WgcfPreWarmGapSec = 120
 $script:WgcfCleanFreshSec = 900
 $script:WgcfKeepAccounts = @('account_175', 'account_168')
 $script:WgcfAuditLastRun = [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -351,7 +373,21 @@ $script:FreeUsageCooldownSec = 60
 $script:FreeUsageGraceSec = 20
 $script:FreeUsageChainResetSec = 300
 $script:FreeUsageRotateGapSec = 30
+# How many egress rotations one walled message may buy. A fresh WARP identity
+# or wgcf /64 clears the daily allocation, so a few tries are worth it; past
+# that the wall is a time window, not a block, and hammering registration churn
+# only burns Cloudflare's hourly cap. The signal carries retryAfterMs, so the
+# loop then waits for that reset and resumes by itself.
+$script:FreeUsageRotateAttemptCap = 3
+# Resume this long after the upstream reset time so a clock skew does not land
+# the retry a second before the window opens.
+$script:FreeUsageResetSlackSec = 60
+# A resume child that never exits must not wedge detection forever.
+$script:FreeUsageResumeStartCapSec = 1800
 $script:FreeUsageScanSec = 10
+# One clock for the free-usage machine: every decision reads this seam, so a
+# harness can freeze or step time without the real wall clock leaking in.
+function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
 $script:FreeUsageLastScan = [int64]0
 $script:FreeUsageLedgerMaxAgeSec = 86400
 $script:FreeUsageResumePrompt = 'Continue the task from where it stopped. If it is not finished, keep working without asking questions. When it is done, give the final results of the task, then finish with exactly this line: TASK DONE'
@@ -378,6 +414,7 @@ $script:EgressRecoveryMaxSec = 300
 $script:EgressRecoveryProbeGapSec = 15
 $script:EgressRecoveryLogGapSec = 60
 $script:EgressRecovery = $null
+$script:FreeUsageResumeStartedAt = [int64]0
 $script:FreeUsageResumeProc = $null
 $script:FreeUsageResumeTask = $null
 $script:FreeUsageResumeWrapper = $null
@@ -788,7 +825,7 @@ $form.Controls.Add($lblState)
 
 $lblInfo = New-Object Windows.Forms.Label
 $lblInfo.Text = ''; $lblInfo.Font = $fontMono
-$lblInfo.Location = New-Object Drawing.Point(74, 42); $lblInfo.Size = New-Object Drawing.Size(600, 34)
+$lblInfo.Location = New-Object Drawing.Point(74, 40); $lblInfo.Size = New-Object Drawing.Size(600, 47)
 $lblInfo.ForeColor = $C.Dim; $lblInfo.BackColor = $C.Card
 $form.Controls.Add($lblInfo)
 
@@ -840,16 +877,21 @@ $combo.FlatStyle = 'Flat'; $combo.Font = $fontMono
 $models | ForEach-Object { [void]$combo.Items.Add($_) }
 $combo.SelectedIndex = 0
 $form.Controls.Add($combo)
-$bTest = New-Btn 'Test Model' 444 204 140 32
+$bTest = New-Btn 'Test Model' 444 204 110 32
 $bTest.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('test', $m) "test $m"
 })
-$bTestAll = New-Btn 'Test All' 592 204 140 32
+$bDirect = New-Btn 'Direct lane' 562 204 110 32
+$bDirect.Add_Click({
+  $m = Get-SelectedModel
+  Run-Mgr @('direct', $m) "direct lane $m"
+})
+$bTestAll = New-Btn 'Test All' 680 204 110 32
 $bTestAll.Add_Click({
   Run-Mgr @('testall') 'test all models'
 })
-$bSyncModels = New-Btn 'Sync Models' 740 204 160 32
+$bSyncModels = New-Btn 'Sync Models' 798 204 110 32
 $bSyncModels.Add_Click({ Run-Mgr @('models-sync') 'sync models' })
 
 # --- session card
@@ -940,23 +982,27 @@ $bClearSess.Add_Click({
   $script:ActiveSession = $null
   Log 'picker cleared (opencode.db untouched)'
 })
-$lblOpenHint = New-Lbl 'opens in the folder picked below' 40 452 400 16 $C.Dim
+$lblOpenHint = New-Lbl 'opens in the folder picked below' 40 446 400 14 $C.Dim
 
 # --- direct-client WARP card. The agent (opencode-unlimited/*) leaves through
 # the gateway's internal WARP pool shown in the status card. These controls
 # rotate only the direct opencode/<model> lane on the system route.
 New-Card 'Direct-client WARP (opencode lane)' 20 472 900 160 $C.Green | Out-Null
-$bFresh = New-Btn 'Fresh WARP Block' 40 510 170 32 $C.Green
+$bFresh = New-Btn 'Fresh WARP Block' 40 510 130 32 $C.Green
 $bFresh.Add_Click({
   $m = Get-SelectedModel
   Run-Mgr @('fresh', $m) "fresh WARP block (verify with $m)"
 })
-$lblHint = New-Lbl 'direct lane only' 402 518 220 16 $C.Dim
+$bForceWarp = New-Btn 'Force WARP' 176 510 136 32 $C.Green
+$bForceWarp.Add_Click({
+  $m = Get-SelectedModel
+  Run-Mgr @('warp-force', $m, '12') "force WARP rotation until clean (verify with $m)"
+})
+$lblHint = New-Lbl 'direct lane only' 748 518 150 16 $C.Dim
 $x = 40
 foreach ($pair in @(
   @{Text='wgcf Download';  Cmd='wgcf-download'; Color=$C.Yellow; W=130},
   @{Text='wgcf Register';  Cmd='wgcf-register'; Color=$C.Yellow; W=130},
-  @{Text='wgcf List';      Cmd='wgcf-list';     Color=$null;    W=120},
   @{Text='wgcf Fresh';     Cmd='wgcf-fresh';    Color=$C.Green; W=130}
 )) {
   $b = New-Btn $pair.Text $x 554 $pair.W 32 $pair.Color
@@ -965,8 +1011,6 @@ foreach ($pair in @(
       Log 'registering wgcf WARP accounts (10)...'
       Run-Mgr @('wgcf-register', '10') 'register wgcf accounts'
     })
-  } elseif ($pair.Cmd -eq 'wgcf-list') {
-    $b.Add_Click({ Run-Mgr @('wgcf-list') 'list wgcf accounts' })
   } elseif ($pair.Cmd -eq 'wgcf-fresh') {
     $b.Add_Click({
       $m = Get-SelectedModel
@@ -981,6 +1025,24 @@ foreach ($pair in @(
   }
   $x += ($pair.W + 8)
 }
+
+# Desktop unlock: clears the OpenCode Desktop LOCAL free-limit lock from
+# drafts.sqlite (state rows). That lock outlives the real upstream wall and
+# keeps the app blocked even when the upstream serves again - UI state
+# repair, never quota bypass.
+$bUnlock = New-Btn 'Unlock Desktop' 454 554 130 32
+$bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
+
+# Lane connect: the direct-client egress lane in one click, the counterpart of
+# the Usque toggle next to it. Explicit, never silent: Connect WARP restores the
+# system WARP client (and takes the route back from a wgcf tunnel), Connect wgcf
+# puts the recorded WireGuard account on the wire - which disconnects warp-cli,
+# so openhop's App-Only proxy goes away until WARP is connected again. Both
+# verify warp=on instead of trusting "Connected".
+$bLaneWarp = New-Btn 'Connect WARP' 40 592 150 32 $C.Green
+$bLaneWarp.Add_Click({ Run-Mgr @('lane-connect', 'warp') 'connect WARP lane' })
+$bLaneWgcf = New-Btn 'Connect wgcf' 198 592 150 32
+$bLaneWgcf.Add_Click({ Run-Mgr @('lane-connect', 'wgcf') 'connect wgcf lane' })
 
 # Usque lane toggle: swaps the gateway between its internal WARP pool and the
 # usque MASQUE/TCP-443 exits, the only egress that works on networks dropping
@@ -1008,7 +1070,7 @@ function Update-UsqueToggle {
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
 $script:UsqueOn = Get-UsqueLaneOn
-$script:UsqueBtn = New-Btn 'Usque Lane' 590 554 160 32
+$script:UsqueBtn = New-Btn 'Usque Lane' 750 554 150 32
 Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $script:UsqueOn
 $script:UsqueBtn.Add_Click({
   # The lane stops/starts the CloudflareWARP service, so a filtered panel
@@ -1045,7 +1107,7 @@ function Update-OfmToggle {
   Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
 }
 $script:OfmOn = Get-OfmOn
-$script:OfmBtn = New-Btn 'Our Free Model' 224 510 170 32
+$script:OfmBtn = New-Btn 'Our Free Model' 314 510 170 32
 Set-ToggleStyle $script:OfmBtn 'Our Free Model' $script:OfmOn
 $script:OfmBtn.Add_Click({
   if ($script:OfmOn) {
@@ -1065,7 +1127,7 @@ $script:OfmBtn.Add_Click({
 # Rotation controls: Auto-Rotate is the single master switch over the wgcf
 # scheduler (Auto-Scale/refill stays separate); Force Rotate preempts any
 # in-flight command and rotates the direct lane now.
-$bAutoRotate = New-Btn 'Auto-Rotate' 630 510 140 32
+$bAutoRotate = New-Btn 'Auto-Rotate' 484 510 110 32
 Set-ToggleStyle $bAutoRotate 'Auto-Rotate' ([bool]$script:WgcfSchedOn)
 $bAutoRotate.Add_Click({
   $script:WgcfSchedOn = -not $script:WgcfSchedOn
@@ -1074,10 +1136,10 @@ $bAutoRotate.Add_Click({
   if ($script:WgcfSchedOn) {
     $script:WgcfSchedLastEval = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     $script:WgcfSchedLastRotate = $script:WgcfSchedLastEval
-    Log 'auto-rotate started (rotate at 170k tokens / 25 min, idle-only)'
+    Log 'auto-rotate started (rotate at learned budget / 25 min, idle-only)'
   } else { Log 'auto-rotate stopped' }
 })
-$bForceRotate = New-Btn 'Force Rotate' 778 510 140 32 $C.Green
+$bForceRotate = New-Btn 'Force Rotate' 600 510 140 32 $C.Green
 $bForceRotate.Add_Click({ Invoke-ForceRotate })
 # Build the account picker rows: name + last known status. Mirrors the scoring
 # in oc2api.ps1 Wgcf-List (burn cool-down 10m, quarantine 3 consecutive ACT/ERR
@@ -1222,7 +1284,7 @@ function Get-WgcfNonCleanTargets {
   [pscustomobject]@{ Targets = @($targets); KeptClean = $kept }
 }
 
-$bWgcfUse = New-Btn 'wgcf Use' 740 554 160 32
+$bWgcfUse = New-Btn 'wgcf Use' 592 554 150 32
 $bWgcfUse.Add_Click({
   $rows = @(Get-WgcfAccountRows)
   if ($rows.Count -eq 0) { Log 'no wgcf accounts with profiles'; return }
@@ -1603,16 +1665,15 @@ $bWgcfUse.Add_Click({
   [void]$dlg.ShowDialog()
   $dlg.Dispose()
 })
-# second row: diagnostics + toggles
-$bProxyTest = New-Btn 'Test Proxies' 40 592 120 32
+# second row: diagnostics + toggles. The Rotation / Blocks / WARP Diag
+# shortcuts were removed: `wgcf-list` (the row above) and `oc2api.ps1
+# usque-blocks` / `warp-diag` still exist in the CLI, and the dashboard carries
+# the rotation view. They crowded this row into the lane buttons.
+$bProxyTest = New-Btn 'Test Proxies' 356 592 120 32
 $bProxyTest.Add_Click({ Run-Mgr @('proxies-test') 'test proxies' })
-$bProxyFallback = New-Btn 'Proxy Fallback' 168 592 140 32
+$bProxyFallback = New-Btn 'Proxy Fallback' 484 592 140 32
 $bProxyFallback.Add_Click({ Run-Mgr @('proxies-fallback') 'proxy fallback' })
-$bRotateDash = New-Btn 'Rotation' 316 592 76 32
-$bRotateDash.Add_Click({ Start-Process 'http://127.0.0.1:8081/#rotation'; Log 'opened rotation dashboard' })
-$bBlocks = New-Btn 'Blocks' 400 592 76 32
-$bBlocks.Add_Click({ Run-Mgr @('usque-blocks') 'egress blocks' })
-$bAutoScale = New-Btn 'Auto-Scale' 484 592 122 32
+$bAutoScale = New-Btn 'Auto-Scale' 632 592 122 32
 Set-ToggleStyle $bAutoScale 'Auto-Scale' ([bool]$script:AutoScaleOn)
 $bAutoScale.Add_Click({
   $script:AutoScaleOn = -not $script:AutoScaleOn
@@ -1620,7 +1681,7 @@ $bAutoScale.Add_Click({
   Save-FolderState
   Log ('auto-scale ' + $(if ($script:AutoScaleOn) { 'enabled' } else { 'disabled' }))
 })
-$bWatchdog = New-Btn 'Watchdog' 614 592 128 32
+$bWatchdog = New-Btn 'Watchdog' 762 592 128 32
 Set-ToggleStyle $bWatchdog 'Watchdog' ([bool]$script:WatchdogOn)
 $bWatchdog.Add_Click({
   $script:WatchdogOn = -not $script:WatchdogOn
@@ -1628,12 +1689,160 @@ $bWatchdog.Add_Click({
   Save-FolderState
   Log ('watchdog ' + $(if ($script:WatchdogOn) { 'enabled' } else { 'disabled' }))
 })
-$bWarpDiag = New-Btn 'WARP Diag' 750 592 150 32
-$bWarpDiag.Add_Click({ Run-Mgr @('warp-diag') 'WARP exit diagnostics' })
+
+# --- gemini-web bridge card (cookie-backed Gemini, no API key)
+New-Card 'gemini-web bridge (cookie-backed Gemini)' 20 640 900 80 $C.Blue | Out-Null
+$bBridgeRefresh = New-Btn 'Refresh Cookies' 40 670 160 32 $C.Green
+$bBridgeRefresh.Add_Click({
+  Log 'extracting Chrome cookies for gemini-web bridge...'
+  $pyExe = Get-PythonExe
+  if (-not $pyExe) { Log 'python not found - cannot refresh cookies'; return }
+  $extract = Join-Path $script:Root '..\gweb-bridge\extract_cookies.py'
+  if (-not (Test-Path -LiteralPath $extract)) { Log 'extract_cookies.py not found'; return }
+  $cookieDb = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Network\Cookies'
+  if (-not (Test-Path -LiteralPath $cookieDb)) { Log "Chrome cookie DB not found: $cookieDb"; return }
+  $out = [IO.Path]::GetTempFileName()
+  $err = [IO.Path]::GetTempFileName()
+  try {
+    $r = & $pyExe $extract $cookieDb 2>$err
+    if ($LASTEXITCODE -ne 0) {
+      $e = Get-Content $err -Raw -ErrorAction SilentlyContinue
+      Log "cookie extraction failed: $($e.Trim())"
+      return
+    }
+    $j = $r | ConvertFrom-Json -ErrorAction Stop
+    $psid = [string]$j.psid
+    $psidts = [string]$j.psidts
+    if (-not $psid -or -not $psidts) { Log 'cookie extraction returned no PSID/PSIDTS'; return }
+    $bridge = Join-Path $script:Root '..\gweb-bridge\bridge.py'
+    if (-not (Test-Path -LiteralPath $bridge)) { Log 'bridge.py not found'; return }
+    $content = Get-Content -LiteralPath $bridge -Raw
+    $content = $content -replace '(?s)PSID\s*=\s*\(.*?\)', ('PSID = ("' + $psid + '")')
+    $content = $content -replace '(?m)^PSIDTS\s*=.*$', ('PSIDTS = "' + $psidts + '"')
+    $email = [string]$j.email
+    $content = $content -replace '(?m)^ACCOUNT_EMAIL\s*=.*$', ('ACCOUNT_EMAIL = "' + $email.Replace('\', '\\').Replace('"', '\"') + '"')
+    [IO.File]::WriteAllText($bridge, $content, (New-Object System.Text.UTF8Encoding($false)))
+    $login = if ($email) { $email } else { '(unknown)' }
+    Log "cookies refreshed (psid_len=$($j.psid_len), psidts_len=$($j.psidts_len), account=$login)"
+  } catch {
+    Log "cookie refresh failed: $($_.Exception.Message)"
+  } finally {
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    Remove-Item $err -Force -ErrorAction SilentlyContinue
+  }
+})
+$script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
+Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+$script:BridgeAcctLbl = New-Lbl '' 392 678 290 18 $C.Dim
+$script:BridgeOn = $false
+$script:BridgePid = $null
+$script:BridgeBtn.Add_Click({
+  if ($script:BridgeOn) {
+    if ($script:BridgePid) {
+      try { Stop-Process -Id $script:BridgePid -Force -ErrorAction SilentlyContinue } catch {}
+      $script:BridgePid = $null
+    } else {
+      Get-NetTCPConnection -LocalPort 18901 -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $script:BridgeOn = $false
+    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
+    $script:BridgeAcctLbl.Text = ''
+    Log 'gemini-web bridge stopped'
+    return
+  }
+  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
+  if (-not $pyExe) { Log 'python not found - cannot start bridge'; return }
+  $bridgeDir = Join-Path $script:Root '..\gweb-bridge'
+  if (-not (Test-Path -LiteralPath $bridgeDir)) { Log 'gweb-bridge dir not found'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $pyExe
+  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18901'
+  $psi.WorkingDirectory = $bridgeDir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:BridgePid = $p.Id
+    $script:BridgeOn = $true
+    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $true
+    Log 'gemini-web bridge started on 127.0.0.1:18901'
+    try {
+      Start-Sleep -Milliseconds 600
+      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18901/account' -TimeoutSec 2 -ErrorAction Stop
+      $who = if ($acct.email) { $acct.email } else { "PSID ...$($acct.psid_suffix)" }
+      $script:BridgeAcctLbl.Text = "account: $who ($($acct.psid_len) chars)"
+    } catch {
+      $script:BridgeAcctLbl.Text = 'account: (pending)'
+    }
+  } catch {
+    Log "bridge start failed: $($_.Exception.Message)"
+  }
+})
+$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32 $C.Blue
+function Set-AgyStyle([bool]$On) {
+  $dot = [char]0x25CF
+  $b = $script:AgyBtn
+  $b.Text = 'antigravity  ' + $dot + ' ' + $(if ($On) { 'On' } else { 'Off' })
+  $b.Font = $fontBtnS
+  $b.UseVisualStyleBackColor = $false
+}
+Set-AgyStyle $false
+$script:AgyOn = $false
+$script:AgyPid = $null
+$script:AgyBtn.Add_Click({
+  if ($script:AgyOn) {
+    if ($script:AgyPid) {
+      try { Stop-Process -Id $script:AgyPid -Force -ErrorAction SilentlyContinue } catch {}
+      $script:AgyPid = $null
+    } else {
+      Get-NetTCPConnection -LocalPort 18902 -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $script:AgyOn = $false
+    Set-AgyStyle $false
+    Log 'antigravity bridge stopped'
+    return
+  }
+  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
+  if (-not $pyExe) { Log 'python not found - cannot start antigravity bridge'; return }
+  $agyDir = Join-Path $script:Root '..\antigravity-bridge'
+  if (-not (Test-Path -LiteralPath $agyDir)) { Log 'antigravity-bridge dir not found'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $pyExe
+  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18902'
+  $psi.WorkingDirectory = $agyDir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:AgyPid = $p.Id
+    $script:AgyOn = $true
+    Set-AgyStyle $true
+    Log 'antigravity bridge started on 127.0.0.1:18902'
+    try {
+      Start-Sleep -Milliseconds 900
+      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18902/account' -TimeoutSec 3 -ErrorAction Stop
+      Log "antigravity account: $($acct.email) [$($acct.project)]"
+    } catch {
+      Log 'antigravity account: (pending)'
+    }
+  } catch {
+    Log "antigravity bridge start failed: $($_.Exception.Message)"
+  }
+})
 
 # --- config card
-New-Card 'Config && Sessions' 20 642 900 80 $C.Yellow | Out-Null
-$bConfig = New-Btn 'Config Editor' 40 674 150 32
+New-Card 'Config && Sessions' 20 728 900 80 $C.Yellow | Out-Null
+$bConfig = New-Btn 'Config Editor' 40 760 150 32
 $bConfig.Add_Click({
   $configPath = $script:ConfigPath
   if (-not (Test-Path $configPath)) { Log 'config.json not found'; return }
@@ -1747,7 +1956,7 @@ $bConfig.Add_Click({
   $btnClose.Add_Click({ $dlg.Close() })
   [void]$dlg.ShowDialog($form)
 })
-$bExportSess = New-Btn 'Export Sessions' 198 674 150 32
+$bExportSess = New-Btn 'Export Sessions' 198 760 150 32
 $bExportSess.Add_Click({
   $outFile = Join-Path $env:TEMP ('opencode_sessions_' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
   try {
@@ -1758,7 +1967,7 @@ $bExportSess.Add_Click({
     Log "export failed: $($_.Exception.Message)"
   }
 })
-$bImportSess = New-Btn 'Import Sessions' 356 674 150 32
+$bImportSess = New-Btn 'Import Sessions' 356 760 150 32
 $bImportSess.Add_Click({
   $dlg = New-Object Windows.Forms.OpenFileDialog
   $dlg.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
@@ -1770,33 +1979,35 @@ $bImportSess.Add_Click({
     Log "imported $added sessions"
   }
 })
-$bRepair = New-Btn 'Repair Autostart' 514 674 180 32 $C.Yellow
+$bRepair = New-Btn 'Repair Autostart' 514 760 180 32 $C.Yellow
 $bRepair.Add_Click({
   if (-not (Test-Elevated)) { Log 'autostart repair needs the elevated panel'; return }
   if (Repair-BootTask) { Log 'autostart task re-registered (RunLevel Highest)' }
   else { Log 'autostart repair failed (see oc-unlimited-gui.log)' }
 })
-$bSecrets = New-Btn 'Secrets Off OneDrive' 702 674 198 32 $C.Yellow
+$bSecrets = New-Btn 'Secrets Off OneDrive' 702 760 198 32 $C.Yellow
 $bSecrets.Add_Click({ Run-Mgr @('secrets-move') 'move wgcf secrets off OneDrive' })
 
 # --- output card
-New-Card 'Output' 20 732 900 220 $C.Blue | Out-Null
-$bDoctor = New-Btn 'Doctor' 40 740 110 32 $C.Green
+New-Card 'Output' 20 808 900 140 $C.Blue | Out-Null
+$bDoctor = New-Btn 'Doctor' 40 820 110 32 $C.Green
 $bDoctor.Add_Click({ Run-Mgr @('doctor') 'doctor (read-only checks)' })
-$bSupport = New-Btn 'Support Bundle' 158 740 150 32
+$bAutoFix = New-Btn 'Auto Fix' 158 820 110 32 $C.Green
+$bAutoFix.Add_Click({ Run-Mgr @('autofix') 'auto fix (non-destructive config repair)' })
+$bSupport = New-Btn 'Support Bundle' 276 820 140 32
 $bSupport.Add_Click({ Run-Mgr @('support') 'support bundle' })
-$bRelaunchApp = New-Btn 'Relaunch App' 316 740 150 32 $C.Yellow
+$bRelaunchApp = New-Btn 'Relaunch App' 424 820 130 32 $C.Yellow
 $bRelaunchApp.Add_Click({ Restart-App })
-$bClear = New-Btn 'Clear Output' 720 740 180 32
-$bClear.Add_Click({ $box.Clear() })
-$bCopyDiag = New-Btn 'Copy Diag' 592 740 120 32
-$bCopyDiag.Add_Click({ Copy-Diagnostics })
-$bCancel = New-Btn 'Cancel' 474 740 110 32
+$bCancel = New-Btn 'Cancel' 562 820 90 32
 $script:CancelBtn = $bCancel
 $bCancel.Add_Click({ Cancel-Pending })
+$bCopyDiag = New-Btn 'Copy Diag' 660 820 100 32
+$bCopyDiag.Add_Click({ Copy-Diagnostics })
+$bClear = New-Btn 'Clear Output' 768 820 132 32
+$bClear.Add_Click({ $box.Clear(); if ($script:OutBuf) { $script:OutBuf.Clear() } })
 $lblBusy = New-Object Windows.Forms.Label
 $lblBusy.Text = ''
-$lblBusy.Location = New-Object Drawing.Point(40, 770)
+$lblBusy.Location = New-Object Drawing.Point(40, 850)
 $lblBusy.Size = New-Object Drawing.Size(700, 18)
 $lblBusy.ForeColor = $C.Yellow
 $lblBusy.BackColor = $C.Card
@@ -1805,8 +2016,8 @@ $form.Controls.Add($lblBusy)
 
 $box = New-Object Windows.Forms.TextBox
 $box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.ReadOnly = $true
-$box.Location = New-Object Drawing.Point(40, 792)
-$box.Size = New-Object Drawing.Size(860, 152)
+$box.Location = New-Object Drawing.Point(40, 872)
+$box.Size = New-Object Drawing.Size(860, 72)
 $box.BackColor = $C.Field; $box.ForeColor = $C.Text
 $box.Font = $fontMono; $box.BorderStyle = 'FixedSingle'
 $form.Controls.Add($box)
@@ -1816,12 +2027,42 @@ $form.Controls.Add($box)
 foreach ($card in $script:Cards) { $card.SendToBack() }
 
 # ---------------------------------------------------------------- helpers
+# The output box is a plain multiline TextBox: every AppendText reallocates the
+# whole buffer and ScrollToCaret repaints it, so a rotation that streams a few
+# hundred lines cost a few hundred full repaints. Lines are buffered and flushed
+# on a 120ms timer (one append per burst), and the box is capped so a long
+# session cannot grow it without bound.
+$script:OutBuf = New-Object System.Collections.ArrayList
+$script:OutCap = 800
+$script:OutKeep = 400
+
+function Flush-Out {
+  if (-not $script:OutBuf -or $script:OutBuf.Count -eq 0) { return }
+  $batch = ($script:OutBuf -join "`r`n")
+  $script:OutBuf.Clear()
+  try {
+    $box.AppendText($batch + "`r`n")
+    if ($box.GetLineFromCharIndex($box.TextLength) -gt $script:OutCap) {
+      $idx = $box.GetFirstCharIndexFromLine($script:OutKeep)
+      if ($idx -gt 0) { $box.Select(0, $idx); $box.SelectedText = '' }
+    }
+    $box.SelectionStart = $box.TextLength
+    $box.ScrollToCaret()
+  } catch { Write-GuiLog ("output flush: " + $_.Exception.Message) }
+}
+
 function Log([string]$m) {
   $ts = (Get-Date).ToString('HH:mm:ss')
-  $box.AppendText("[$ts] $m`r`n")
-  $box.SelectionStart = $box.TextLength
-  $box.ScrollToCaret()
+  [void]$script:OutBuf.Add("[$ts] $m")
+  # A burst larger than the cap is flushed immediately so the buffer cannot grow
+  # while the timer is starved by a long synchronous call.
+  if ($script:OutBuf.Count -ge 200) { Flush-Out }
 }
+
+$outTimer = New-Object Windows.Forms.Timer
+$outTimer.Interval = 120
+$outTimer.Add_Tick({ Flush-Out })
+$outTimer.Start()
 
 # Restart only the panel. A detached helper waits for this process to exit,
 # then starts a fresh instance. The gateway and queue proxy are untouched, and
@@ -2390,7 +2631,7 @@ $script:RunnerPrefix = 'OpenCode Unlimited Run '
 
 function Test-AdminCommand([string[]]$CmdArgs) {
   if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
-  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart'))
+  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart', 'lane-connect'))
 }
 
 # A task that runs cmd.exe directly flashes a console/Windows Terminal window in
@@ -2497,11 +2738,14 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
     $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
     $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+    $highPw = [string]((Get-Content -LiteralPath $highCfg -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password)
     $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
     $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
-    $body = "@echo off`r`n$line`r`nexit /b 0`r`n"
+    # The scheduled task does not inherit the panel's environment. Set the
+    # High-service password in the wrapper as well as in the encoded command.
+    $body = "@echo off`r`nset OPENCODE_PASSWORD=$highPw`r`n$line`r`nexit /b 0`r`n"
     [IO.File]::WriteAllText($wrapper, (ConvertTo-CmdSafe $body), (Get-AnsiEncoding))
     $name = New-LimitedTask $wrapper $WorkDir $RunLevel
     $script:TaskCleanup += [pscustomobject]@{ Task = $name; Wrapper = $wrapper }
@@ -2861,7 +3105,7 @@ function Run-Mgr {
       # An account pick is the interactive path: it must not sit behind a long
       # rotation/refill in FIFO order. The engine now makes the running sweep
       # yield as soon as it sees the pick, so run these first once it exits.
-      $prio = ($CmdArgs.Count -gt 0 -and (@('wgcf-use', 'wgcf-next', 'wgcf-resume') -contains ([string]$CmdArgs[0]).ToLower()))
+      $prio = ($CmdArgs.Count -gt 0 -and (@('wgcf-use', 'wgcf-next', 'wgcf-resume', 'warp-reset') -contains ([string]$CmdArgs[0]).ToLower()))
       $entry = [pscustomobject]@{ Args = @($CmdArgs); Label = $Label; Sig = $sig; Priority = $prio; Background = [bool]$Background; Owner = $Owner }
       if ($prio) {
         $at = 0
@@ -2933,23 +3177,96 @@ function Start-NextQueuedMgr {
   }
 }
 
+# Encoding is detected once per stream from its BOM, matching what Get-Content
+# would have used. A cmd `1> file` redirect writes raw 8-bit bytes with no BOM,
+# which is what [Text.Encoding]::Default decodes. Returns $null for UTF-16 so the
+# caller can fall back to the full-read path (a 2-byte scan is not worth it).
+function Get-StreamEncoding([string]$path) {
+  try {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $b = New-Object byte[] 3
+      $n = $fs.Read($b, 0, 3)
+    } finally { $fs.Dispose() }
+    if ($n -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { return $null }
+    if ($n -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { return $null }
+    if ($n -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (New-Object System.Text.UTF8Encoding($false)) }
+  } catch {}
+  return [Text.Encoding]::Default
+}
+
+# Read only the bytes appended since the last tick. Re-reading the whole file
+# every 500ms was O(file) per tick - a long rotation's output file reaches a few
+# hundred KB and the panel paid for it twice a second on the UI thread. The
+# offset only advances past complete lines, so a byte split across ticks can
+# never be mis-decoded.
+function Emit-StreamTail([string]$path, [string]$field) {
+  $posKey = 'Pos' + $field
+  $encKey = 'Enc' + $field
+  if (-not $script:Pending.ContainsKey($posKey)) { $script:Pending[$posKey] = [int64]0 }
+  if (-not $script:Pending.ContainsKey($encKey)) { $script:Pending[$encKey] = $null }
+  $pos = [int64]$script:Pending[$posKey]
+  $len = [int64]0
+  try { $len = (Get-Item -LiteralPath $path -ErrorAction Stop).Length } catch { return }
+  if ($len -lt $pos) { $pos = [int64]0; $script:Pending[$posKey] = $pos }
+  if ($len -eq $pos) { return }
+  if ($null -eq $script:Pending[$encKey]) { $script:Pending[$encKey] = Get-StreamEncoding $path }
+  $enc = $script:Pending[$encKey]
+  if ($null -eq $enc) {
+    # UTF-16: keep the original full read so the line split stays correct.
+    $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
+    $shownKey = 'Shown' + $field
+    $shown = [int]$script:Pending[$shownKey]
+    for ($i = $shown; $i -lt $lines.Count; $i++) {
+      if ($lines[$i] -ne '') {
+        Log $lines[$i]
+        if ($lines[$i] -match 'clean block') { $script:Pending['SawClean'] = $true }
+      }
+    }
+    $script:Pending[$shownKey] = $lines.Count
+    $script:Pending[$posKey] = $len
+    return
+  }
+  $buf = $null; $read = 0
+  try {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      [void]$fs.Seek($pos, [IO.SeekOrigin]::Begin)
+      $n = [int]($len - $pos)
+      $buf = New-Object byte[] $n
+      while ($read -lt $n) {
+        $r = $fs.Read($buf, $read, $n - $read)
+        if ($r -le 0) { break }
+        $read += $r
+      }
+    } finally { $fs.Dispose() }
+  } catch { return }
+  if (-not $buf -or $read -le 0) { return }
+  $start = 0
+  if ($pos -eq 0) {
+    if ($read -ge 3 -and $buf[0] -eq 0xEF -and $buf[1] -eq 0xBB -and $buf[2] -eq 0xBF) { $start = 3 }
+  }
+  for ($i = $start; $i -lt $read; $i++) {
+    if ($buf[$i] -ne 10) { continue }
+    $lineLen = $i - $start
+    if ($lineLen -gt 0 -and $buf[$i - 1] -eq 13) { $lineLen-- }
+    if ($lineLen -gt 0) {
+      $line = $enc.GetString($buf, $start, $lineLen).TrimEnd("`r")
+      Log $line
+      if ($line -match 'clean block') { $script:Pending['SawClean'] = $true }
+    }
+    $start = $i + 1
+  }
+  $script:Pending[$posKey] = $pos + $start
+}
+
 function Emit-PendingLines {
   if (-not $script:Pending) { return }
   foreach ($fld in @('Out', 'Err')) {
     $f = $script:Pending[$fld]
-    if (-not (Test-Path $f)) { continue }
-    $lines = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)
-    $key = 'Shown' + $fld
-    $n = [int]$script:Pending[$key]
-    if ($lines.Count -gt $n) {
-      for ($i = $n; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -ne '') {
-          Log $lines[$i]
-          if ($lines[$i] -match 'clean block') { $script:Pending['SawClean'] = $true }
-        }
-      }
-      $script:Pending[$key] = $lines.Count
-    }
+    if (-not $f) { continue }
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    Emit-StreamTail $f $fld
   }
 }
 
@@ -2971,7 +3288,7 @@ function Cancel-Pending {
   Remove-PendingTask
   $script:Pending = $null
   $script:PendingTimer.Stop()
-  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = '' }
+  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = ''; $script:FreeUsageResumeStartedAt = [int64]0 }
   Enable-Buttons
   Log 'cancelled current command'
   # taskkill /F gives rotation no chance to run its own teardown; restore the
@@ -2997,7 +3314,7 @@ function Complete-Pending {
   }
   Remove-PendingTask
   $script:Pending = $null
-  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = '' }
+  if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = ''; $script:FreeUsageResumeStartedAt = [int64]0 }
   Enable-Buttons
   Refresh-Status
   Update-WgcfStatus
@@ -3335,7 +3652,25 @@ function Get-WgcfMonitorMetrics {
         $ar = 0; $as = 0
         if ($null -ne $j.metrics.active_requests) { $ar = [int]$j.metrics.active_requests }
         if ($null -ne $j.metrics.active_streams) { $as = [int]$j.metrics.active_streams }
-        return @{ active_requests = $ar; active_streams = $as }
+        # The rolling per-minute buckets are the only durable source of
+        # "messages spent today" - the gateway log rotates on restart.
+        $minutes = @()
+        # The gateway exposes the rolling per-minute buckets as metrics.series
+        # (older builds called them minutes); the literal field name matters.
+        $series = if ($j.metrics -and $j.metrics.series) { $j.metrics.series } else { $null }
+        if (-not $series -and $j.metrics -and $j.metrics.minutes) { $series = $j.metrics.minutes }
+        if ($series) {
+          foreach ($m in @($series)) {
+            if (-not $m.minute) { continue }
+            $minutes += [pscustomobject]@{
+              minute  = [string]$m.minute
+              total   = [int]$m.total
+              success = [int]$m.success
+              errors  = [int]$m.errors
+            }
+          }
+        }
+        return @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
       } finally { $r.Dispose() }
     }
     return $null
@@ -3344,6 +3679,249 @@ function Get-WgcfMonitorMetrics {
     $script:WgcfMonitorDownUntil = $now + 60
     return $null
   }
+}
+
+# ---- durable message meter --------------------------------------------------
+# One JSON line per minute (UTC ISO key + total/success/errors). The dashboard
+# only keeps a rolling hour, so without this file a gateway restart erases the
+# day's count - exactly when the free wall is closest.
+# The 3s status tick used to parse this file three times per tick: once for the
+# message meter, once for the quota forecast, once for the completion age. At
+# 2.5k rows that was ~1.4s per parse on the UI thread, so the panel spent most
+# of the tick inside ConvertFrom-Json - and it got worse every minute the ledger
+# grew. One parse is cached per (path, mtime, length); the writer below refreshes
+# the cache in place so its own rewrite never forces a re-read.
+$script:LedgerCache = @{ Path = ''; Mtime = [int64]0; Length = [int64]0; Rows = @{} }
+$script:LastCompletionAt = [int64]0
+$script:LastCompletionStamp = ''
+
+function Read-MessageLedger {
+  param([string]$Path = $script:MessageLedgerFile)
+  $empty = @{}
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
+  $stamp = [int64]0; $len = [int64]0
+  try {
+    $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $stamp = $fi.LastWriteTimeUtc.Ticks
+    $len = [int64]$fi.Length
+  } catch { return $empty }
+  $c = $script:LedgerCache
+  if ($c -and $c.Path -eq $Path -and $c.Mtime -eq $stamp -and $c.Length -eq $len) { return $c.Rows }
+  $rows = @{}
+  foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+    if (-not $line) { continue }
+    try { $j = $line | ConvertFrom-Json } catch { continue }
+    if (-not $j.minute) { continue }
+    $rows[[string]$j.minute] = @{
+      minute = [string]$j.minute
+      total = [int]$j.total
+      success = [int]$j.success
+      errors = [int]$j.errors
+    }
+  }
+  $script:LedgerCache = @{ Path = $Path; Mtime = $stamp; Length = $len; Rows = $rows }
+  return $rows
+}
+
+function Get-LastCompletionAge {
+  param([string]$Path = $script:MessageLedgerFile, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $rows = Read-MessageLedger $Path
+  if (-not $rows -or $rows.Count -eq 0) { return $null }
+  # Derive the newest success from the shared cache instead of re-reading the
+  # file; the scan is memoised against the same (path, mtime, length) identity.
+  $c = $script:LedgerCache
+  $stamp = if ($c) { ('{0}|{1}|{2}' -f $c.Path, $c.Mtime, $c.Length) } else { '' }
+  if ($script:LastCompletionStamp -ne $stamp) {
+    $best = [int64]0
+    foreach ($k in @($rows.Keys)) {
+      $r = $rows[$k]
+      if (-not $r -or [int]$r.success -le 0) { continue }
+      try { $u = [DateTimeOffset]::Parse([string]$r.minute).ToUniversalTime().ToUnixTimeSeconds() } catch { continue }
+      if ($u -gt $best) { $best = $u }
+    }
+    $script:LastCompletionAt = $best
+    $script:LastCompletionStamp = $stamp
+  }
+  if ([int64]$script:LastCompletionAt -le 0) { return $null }
+  return [int]($Now - [int64]$script:LastCompletionAt)
+}
+
+function Get-MessagesToday {
+  param([hashtable]$Rows, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $today = [DateTimeOffset]::FromUnixTimeSeconds($Now).LocalDateTime.Date
+  $total = [int]0; $success = [int]0; $errors = [int]0
+  foreach ($k in @($Rows.Keys)) {
+    $e = $Rows[$k]
+    try { $stamp = [DateTimeOffset]::Parse([string]$e.minute).LocalDateTime.Date } catch { continue }
+    if ($stamp -ne $today) { continue }
+    $success += [int]$e.success
+    $errors += [int]$e.errors
+    $total += [int]$e.total
+  }
+  return @{ total = $total; success = $success; errors = $errors }
+}
+
+function Update-MessageLedgerFromMonitor {
+  param($Metrics, [string]$Path = $script:MessageLedgerFile, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  # The status timer fires every 3s; one read (and one HTTP fetch) every 30s
+  # is plenty for a per-minute meter.
+  if (($Now - [int64]$script:MessageLedgerLastAt) -lt 30) { return $script:MessageLedgerToday }
+  $script:MessageLedgerLastAt = $Now
+  if ($null -eq $Metrics -or -not $Metrics.minutes) { return $script:MessageLedgerToday }
+  try {
+    $rows = Read-MessageLedger $Path
+    foreach ($m in @($Metrics.minutes)) {
+      if (-not $m.minute) { continue }
+      $key = [string]$m.minute
+      $old = if ($rows.ContainsKey($key)) { $rows[$key] } else { @{ total = 0; success = 0; errors = 0; identity = '' } }
+      # A later read of the same minute is cumulative; keep the high-water mark.
+      $rows[$key] = @{
+        minute = $key
+        # Stamp the lane that owned the minute so per-identity quota learning
+        # does not inherit another identity's usage after a rotation.
+        identity = if ($old.identity) { [string]$old.identity } else { Get-QuotaIdentity }
+        total = [Math]::Max([int]$old.total, [int]$m.total)
+        success = [Math]::Max([int]$old.success, [int]$m.success)
+        errors = [Math]::Max([int]$old.errors, [int]$m.errors)
+      }
+    }
+    # Two days is enough for "today" plus a rollover boundary; bounded file.
+    $cutoff = [DateTimeOffset]::FromUnixTimeSeconds($Now).AddDays(-2)
+    $keep = @()
+    foreach ($k in @($rows.Keys)) {
+      try { $stamp = [DateTimeOffset]::Parse([string]$rows[$k].minute) } catch { continue }
+      if ($stamp -ge $cutoff) { $keep += $rows[$k] }
+    }
+    # The cache handed back below must mirror the file, not the pre-filter
+    # dictionary: a dropped row left in it would reappear on the next read and
+    # inflate the meter.
+    $rows = @{}
+    foreach ($r in @($keep)) { $rows[[string]$r.minute] = $r }
+    $obj = @($keep | Sort-Object { [DateTimeOffset]::Parse([string]$_.minute) } | ForEach-Object {
+      [pscustomobject]@{ minute = $_.minute; total = $_.total; success = $_.success; errors = $_.errors }
+    })
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # Serialize each row on its own line. ConvertTo-Json collects an array
+    # into one JSON array when piped whole, which Read-MessageLedger cannot
+    # parse as a single row.
+    $lines = @($obj | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 })
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllText($tmp, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    # Hand the rows we just wrote back to the cache with the new stamp, so the
+    # next tick reads memory instead of re-parsing the file it just produced.
+    try {
+      $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+      $script:LedgerCache = @{ Path = $Path; Mtime = $fi.LastWriteTimeUtc.Ticks; Length = [int64]$fi.Length; Rows = $rows }
+    } catch {}
+    $script:MessageLedgerToday = Get-MessagesToday -Rows $rows -Now $Now
+  } catch {
+    Log ('message ledger: ' + $_.Exception.Message)
+  }
+  return $script:MessageLedgerToday
+}
+
+# ---- learned quota ---------------------------------------------------------
+# The upstream never publishes the per-identity message cap, but every wall
+# carries retryAfterMs. Correlating it with the message ledger gives an
+# observed cap and a reset time, so the pre-warm can fire before the wall.
+function Read-QuotaLearn {
+  param([string]$Path = $script:QuotaLearnFile)
+  $rows = @{}
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $rows }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    foreach ($p in @($j.PSObject.Properties)) {
+      $e = $p.Value
+      $rows[$p.Name] = @{
+        cap = [int]$e.cap; resetAtMs = [int64]$e.resetAtMs
+        windowSec = [int]$(if ($e.PSObject.Properties.Name -contains 'windowSec' -and [int]$e.windowSec -gt 0) { $e.windowSec } else { [int]$script:QuotaLearnWindowSec })
+        samples = [int]$e.samples; observedAt = [int64]$e.observedAt
+        lastErrMs = [int64]$e.lastErrMs
+      }
+    }
+  } catch {}
+  return $rows
+}
+
+function Save-QuotaLearn {
+  param([hashtable]$Rows, [string]$Path = $script:QuotaLearnFile, [int64]$Now = 0)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $obj = @{}
+  $keep = @($Rows.Keys | Where-Object { $Rows[$_].cap -gt 0 } |
+    Sort-Object { [int64]$Rows[$_].observedAt } -Descending | Select-Object -First 32)
+  foreach ($k in $keep) { $obj[$k] = $Rows[$k] }
+  try {
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+  } catch {}
+}
+
+function Get-LedgerSuccess {
+  param([int64]$FromMs, [int64]$ToMs, [hashtable]$Rows, [string]$Identity = '')
+  $sum = [int]0
+  foreach ($k in @($Rows.Keys)) {
+    $row = $Rows[$k]
+    # Old ledger rows have no identity; they belong to whatever lane was live
+    # when they were written, so keep them as legacy contributions.
+    if ($Identity -and $row.identity -and ([string]$row.identity -ne $Identity)) { continue }
+    try { $stamp = [DateTimeOffset]::Parse([string]$row.minute).ToUnixTimeMilliseconds() } catch { continue }
+    if ($stamp -lt $FromMs -or $stamp -gt $ToMs) { continue }
+    $sum += [int]$row.success
+  }
+  return $sum
+}
+
+function Record-QuotaWall {
+  param([string]$Identity, [int64]$ErrorTsMs, [int64]$RetryAfterMs, [int64]$Now = 0,
+        [string]$LedgerPath = $script:MessageLedgerFile, [string]$Path = $script:QuotaLearnFile)
+  if (-not $Identity -or $ErrorTsMs -le 0 -or $RetryAfterMs -le 0) { return $false }
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $rows = Read-QuotaLearn $Path
+  $e = if ($rows.ContainsKey($Identity)) { $rows[$Identity] } else { @{ cap = 0; resetAtMs = 0; samples = 0; observedAt = 0; lastErrMs = 0; windowSec = [int]$script:QuotaLearnWindowSec } }
+  if ([int64]$e.lastErrMs -eq $ErrorTsMs) { return $false }
+  $resetAtMs = $ErrorTsMs + $RetryAfterMs
+  $windowStartMs = $resetAtMs - ([int64]$script:QuotaLearnWindowSec * 1000)
+  $used = Get-LedgerSuccess -FromMs $windowStartMs -ToMs $ErrorTsMs -Rows (Read-MessageLedger $LedgerPath) -Identity $Identity
+  if ($used -le 0) { return $false }
+  $e.lastErrMs = $ErrorTsMs
+  # Keep the highest observed cap: an earlier low count can be a different
+  # bucket (short cooldown), while the daily wall is the ceiling we care about.
+  if ([int]$used -gt [int]$e.cap) { $e.cap = [int]$used }
+  $e.resetAtMs = $resetAtMs
+  $e.windowSec = [int]$script:QuotaLearnWindowSec
+  $e.samples = [int]$e.samples + 1
+  $e.observedAt = $Now
+  $rows[$Identity] = $e
+  Save-QuotaLearn -Rows $rows -Path $Path -Now $Now
+  return $true
+}
+
+function Get-QuotaForecast {
+  param([string]$Identity, [int64]$Now = 0,
+        [string]$LedgerPath = $script:MessageLedgerFile, [string]$Path = $script:QuotaLearnFile)
+  if ($Now -le 0) { $Now = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
+  $all = Read-QuotaLearn $Path
+  $nowMs = $Now * 1000
+  $empty = @{ used = 0; cap = 0; pct = 0; resetAtMs = [int64]0; learned = $false }
+  if (-not $Identity -or -not $all.ContainsKey($Identity)) { return $empty }
+  $e = $all[$Identity]
+  if ([int]$e.cap -le 0) { return $empty }
+  $resetMs = [int64]$e.resetAtMs
+  # Advance the learned 24h window until the next reset is in the future.
+  $windowSec = [int64]$e.windowSec
+  while ($resetMs -le $nowMs) { $resetMs += ($windowSec * 1000) }
+  $startMs = $resetMs - ($windowSec * 1000)
+  $used = Get-LedgerSuccess -FromMs $startMs -ToMs $nowMs -Rows (Read-MessageLedger $LedgerPath) -Identity $Identity
+  $pct = [int][Math]::Floor(($used / [Math]::Max(1, [int]$e.cap)) * 100)
+  return @{ used = $used; cap = [int]$e.cap; pct = $pct; resetAtMs = $resetMs; learned = $true }
 }
 
 # Tri-state idleness: $true/$false when the monitor answers, $null when it is
@@ -3465,15 +4043,38 @@ function Maybe-WgcfSched {
 
   $due = $false; $why = ''
   # With no recorded epoch the tunnel age is unknown and cumulative usage spans
-  # past activations, so the proactive token/age triggers are skipped; only the
-  # reactive 429 backstop still applies. This stops enabling the scheduler from
-  # rotating instantly on stale usage.
+  # past activations, so the token/age triggers are skipped; the reactive 429
+  # and the learned message budget (which carries its own window) still apply.
+  # Learned daily message budget from the ledger + retryAfterMs. This is the
+  # meter that actually walls the lane, so at 80% it becomes a rotation trigger
+  # (on the idle gate below), not just a pre-warm hint.
+  $fc = $null
+  try { $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity) -Now $now } catch {}
+  $quotaWarm = (-not $script:WgcfReactiveOnly) -and $fc -and $fc.learned -and ([int]$fc.pct -ge 80)
   if ($reactive) {
     $due = $true; $why = 'recent 429 on direct lane'
-  } elseif ($epoch -gt 0 -and $u.tokens -ge $script:WgcfTokThreshold) {
-    $due = $true; $why = ('{0:N0} prompt tokens' -f $u.tokens)
-  } elseif ($epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
+  } elseif ($quotaWarm) {
+    $due = $true; $why = ('learned message budget {0}% ({1}/{2})' -f $fc.pct, $fc.used, $fc.cap)
+  } elseif ((-not $script:WgcfReactiveOnly) -and $epoch -gt 0 -and ($now - $epoch) -ge $script:WgcfMaxAgeSec) {
     $due = $true; $why = ('{0} min old' -f [int](($now - $epoch) / 60))
+  }
+  # 1:1 pre-warm: while the live block is still serving, at ~70% of its budget
+  # make sure exactly one verified-clean spare is waiting. The sweep classifies
+  # untested accounts first (probes are free) and registers only when none
+  # passes, so "find another 1 clean block" never spends the registration API
+  # unless it has to. The learned-budget rotation above uses the same spare;
+  # at 80% it goes straight to the idle-gated swap instead of waiting.
+  if (-not $script:WgcfReactiveOnly -and -not $due -and -not $reactive -and $epoch -gt 0) {
+    $age70 = [int64][Math]::Floor($script:WgcfMaxAgeSec * 0.70)
+    if (($now - $epoch) -ge $age70 -and
+        (($now - [int64]$script:WgcfPreWarmLastAt) -ge $script:WgcfPreWarmGapSec)) {
+      if ((Get-WgcfCleanCount) -lt $script:WgcfCleanTarget) {
+        $script:WgcfPreWarmLastAt = $now
+        $pct = [int][Math]::Floor((($now - $epoch) / [Math]::Max(1, [int64]$script:WgcfMaxAgeSec)) * 100)
+        Log ('scheduler: pre-warm at ~{0}% of the block age ({1} min) - verifying one clean spare' -f $pct, [int](($now - $epoch) / 60))
+        Run-Mgr @('autoscale') 'pre-warm: verify one clean spare' -Background -Owner 'sched'
+      }
+    }
   }
   if (-not $due) { return }
   $gap = if ($reactive) { $script:WgcfReactiveGapSec } else { $script:WgcfMinRotateGapSec }
@@ -3521,7 +4122,7 @@ function Maybe-WgcfSched {
 
 function Read-FreeUsageLedger {
   param([string]$Path = $script:FreeUsageLedgerFile)
-  $empty = @{ version = 1; sessions = @{}; observed = @{} }
+  $empty = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
   if (-not (Test-Path -LiteralPath $Path)) { return $empty }
   try {
     $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
@@ -3535,6 +4136,23 @@ function Read-FreeUsageLedger {
           errorCountSeen = [int]$s.errorCountSeen
           lastOutcome    = [string]$s.lastOutcome
           resolved       = [bool]$s.resolved
+          holdUntil      = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdUntil') { $s.holdUntil } else { 0 })
+          holdLoggedAt   = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdLoggedAt') { $s.holdLoggedAt } else { 0 })
+          holdErrSec     = [int64]$(if ($s.PSObject.Properties.Name -contains 'holdErrSec') { $s.holdErrSec } else { 0 })
+        }
+      }
+    }
+    # Rotation budget per walled message: count/lastAt/holdUntil. Keeping it
+    # keyed by message id means a new wall is a new budget, and the reset time
+    # of the wall that was actually retried is what the wait is measured from.
+    $rotations = @{}
+    if ($j -and ($j.PSObject.Properties.Name -contains 'rotations') -and $j.rotations) {
+      foreach ($p in $j.rotations.PSObject.Properties) {
+        $rr = $p.Value
+        $rotations[$p.Name] = @{
+          count = [int]$rr.count
+          lastAt = [int64]$rr.lastAt
+          at = [int64]$(if ($rr.PSObject.Properties.Name -contains 'at') { $rr.at } else { 0 })
         }
       }
     }
@@ -3552,19 +4170,33 @@ function Read-FreeUsageLedger {
         }
       }
     }
-    return @{ version = 1; sessions = $sessions; observed = $observed }
+    return @{ version = 1; sessions = $sessions; observed = $observed; rotations = $rotations }
   } catch { return $empty }
 }
 
 function Save-FreeUsageLedger {
   param([hashtable]$Ledger, [string]$Path = $script:FreeUsageLedgerFile)
   try {
-    $obj = @{ version = 1; sessions = @{}; observed = @{} }
+    $obj = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     foreach ($k in @($Ledger.sessions.Keys)) {
       $e = $Ledger.sessions[$k]
       if ([int64]$e.lastAttemptAt -gt 0 -and ($now - [int64]$e.lastAttemptAt) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
       $obj.sessions[$k] = $e
+    }
+    # Rotation budgets are bounded twice: by age and by count, so the file
+    # cannot grow with every walled message.
+    if ($Ledger.ContainsKey('rotations') -and $Ledger.rotations) {
+      $rotKeep = New-Object System.Collections.Generic.List[object]
+      foreach ($rk in @($Ledger.rotations.Keys)) {
+        $re = $Ledger.rotations[$rk]
+        if (-not $re) { continue }
+        if (($now - [int64]$re.at) -gt $script:FreeUsageLedgerMaxAgeSec) { continue }
+        $rotKeep.Add([pscustomobject]@{ key = $rk; entry = $re })
+      }
+      foreach ($it in @($rotKeep | Sort-Object { [int64]$_.entry.at } -Descending | Select-Object -First 32)) {
+        $obj.rotations[$it.key] = $it.entry
+      }
     }
     # Observations are evidence of a block the client healed on its own. Keep
     # them bounded the same way, newest first, so the ledger cannot grow.
@@ -3669,6 +4301,7 @@ try:
               WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_type,
            (SELECT z.seq FROM session_message z
               WHERE z.session_id = sm.session_id ORDER BY z.seq DESC LIMIT 1) AS newest_seq,
+           CAST(json_extract(sm.data,'$.error.retryAfterMs') AS INTEGER) AS retry_after_ms,
            (CASE WHEN json_extract(sm.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END) AS has_retry,
            (SELECT CASE WHEN json_extract(a.data,'$.retry') IS NOT NULL THEN 1 ELSE 0 END FROM session_message a
               WHERE a.session_id = sm.session_id AND a.type='assistant' AND a.seq > sm.seq
@@ -3692,7 +4325,8 @@ try:
             'userAfter': r[11], 'errorCount': r[12], 'assistantAfter': r[13],
             'lastAssistantErrorType': r[14], 'lastAssistantBlock': r[15],
             'newestType': r[16], 'newestSeq': r[17],
-            'hasRetry': r[18], 'lastAssistantRetry': r[19],
+            'retryAfterMs': r[18],
+            'hasRetry': r[19], 'lastAssistantRetry': r[20],
         })
     print(json.dumps(out))
     conn.close()
@@ -3716,6 +4350,12 @@ except Exception as e:
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($r in @($arr)) {
       if ($r.PSObject.Properties.Name -contains 'error') { Log-FreeUsage ('free-usage: db read: ' + $r.error); return @() }
+      # The free-model wall is a daily window: retryAfterMs is when the
+      # allocation refills. 0 when the tier did not report one. PS 5.1 has no
+      # if-expression, so the reset stamp is computed here, not in the literal.
+      $retryMs = [int64]$r.retryAfterMs
+      $resetAtMs = [int64]0
+      if ($retryMs -gt 0) { $resetAtMs = [int64]$r.timeCreated + $retryMs }
       [void]$list.Add([pscustomobject]@{
         MessageId              = [string]$r.messageID
         SessionId              = [string]$r.sessionID
@@ -3735,6 +4375,8 @@ except Exception as e:
         LastAssistantBlock     = [bool]($r.lastAssistantBlock -eq 1)
         NewestType             = [string]$r.newestType
         NewestSeq              = [int64]$r.newestSeq
+        RetryAfterMs           = $retryMs
+        ResetAtMs              = $resetAtMs
         HasRetry               = [bool]($r.hasRetry -eq 1)
         LastAssistantRetry     = [bool]($r.lastAssistantRetry -eq 1)
       })
@@ -3746,9 +4388,56 @@ except Exception as e:
   }
 }
 
+# Is the system WARP client carrying traffic? One helper so the gate, the
+# planner and the harness read the same seam instead of shelling warp-cli
+# three different ways.
+function Test-SystemWarpConnected {
+  $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+  if (-not (Test-Path $warpExe)) { return $false }
+  try { return (((& $warpExe --accept-tos status 2>&1) | Out-String) -match 'Status update:\s*Connected') } catch { return $false }
+}
+
+# System WARP lane proof: warp-reset records one {ts, ok} row per registration
+# reset, and ok is only true when the reset's own probe answered 200. A row
+# newer than the failure is therefore the same evidence a wgcf epoch is on the
+# tunnel lane: the identity the wall keyed on is gone.
+function Test-WarpResetSince([int64]$SinceMs) {
+  try {
+    $p = Join-Path $script:Root 'warp-reset-state.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    $since = [int64][Math]::Floor($SinceMs / 1000)
+    # PS 5.1 ConvertFrom-Json can hand back a single nested array through the
+    # pipeline; unroll it before normalizing (same shape oc2api.ps1 guards).
+    $hist = @((Get-Content -LiteralPath $p -Raw | ConvertFrom-Json))
+    if ($hist.Count -eq 1 -and $hist[0] -is [System.Array]) { $hist = @($hist[0]) }
+    foreach ($e in $hist) {
+      if ($null -eq $e) { continue }
+      if (-not ($e.PSObject.Properties.Name -contains 'ok')) { continue }
+      if ([int64]$e.ts -gt $since -and [bool]$e.ok) { return $true }
+    }
+  } catch {}
+  return $false
+}
+
 # Gate: the wgcf tunnel is the live agent egress and its block was activated
 # after the failure. All OS reads are overridable so a harness can simulate a
 # world without flipping the real tunnel.
+# App-only lanes carry opencode through a loopback proxy instead of a system
+# tunnel, so the "tunnel service Running" proof below does not apply to them.
+function Test-AppLaneEgress {
+  param([int64]$ErrorTsMs = 0)
+  try {
+    $p = Join-Path $script:Root 'wgcf-accounts\app-lane.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    if (-not $j -or -not $j.port -or -not $j.started) { return $false }
+    if ($ErrorTsMs -gt 0 -and ([int64]$j.started * 1000) -le $ErrorTsMs) { return $false }
+    $c = New-Object Net.Sockets.TcpClient
+    try { $c.Connect('127.0.0.1', [int]$j.port); return $true } catch { return $false }
+    finally { $c.Close() }
+  } catch { return $false }
+}
+
 function Test-CleanAgentEgress {
   param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle, [hashtable]$Override = @{})
   function O([string]$k, [scriptblock]$calc) {
@@ -3764,6 +4453,11 @@ function Test-CleanAgentEgress {
     } catch { return $false }
   }
   if ($warp) { return $false }
+  # App-only lane: proof is a live loopback proxy started after the failure
+  # (its rotation already probed the model through it before switching).
+  if (-not $Override -or -not $Override.ContainsKey('AppLane')) {
+    if (Test-AppLaneEgress -ErrorTsMs $ErrorTsMs) { return $true }
+  } elseif ($Override['AppLane']) { return $true }
   # Usque lane: a live multi-exit pool is the agent egress, not the wgcf tunnel.
   # The gateway hops exits per request, so a resume is not pinned to the burned
   # block; a ready gateway plus one healthy exit is proof enough. No freshness
@@ -3785,6 +4479,30 @@ function Test-CleanAgentEgress {
       if (-not $idle) { return $false }
     }
     return $true
+  }
+  # System WARP lane: the gateway rides the host route (warp.enabled=false) and
+  # warp-cli is the egress, with no wgcf account yet - the normal state right
+  # after the WARP lane was connected. The tunnel checks below cannot describe
+  # it, so this used to report "not clean" forever: the free-usage loop rotated
+  # warp-reset every gap until its hourly cap and never resumed, even after a
+  # reset whose own probe answered 200. Proof here is that recorded reset.
+  $wgcfActive = $false
+  if ($Override -and $Override.ContainsKey('State')) {
+    $wgcfActive = [bool]([string]$Override['State'].active)
+  } else {
+    try {
+      if (Test-Path -LiteralPath $script:WgcfStateFile) {
+        $s0 = Get-Content -LiteralPath $script:WgcfStateFile -Raw | ConvertFrom-Json
+        $wgcfActive = [bool]([string]$s0.active)
+      }
+    } catch {}
+  }
+  if (-not $wgcfActive) {
+    $warpUp = O 'WarpConnected' { Test-SystemWarpConnected }
+    if (-not $warpUp) { return $false }
+    if ($SkipFreshness) { return $true }
+    if ($ErrorTsMs -le 0) { return $false }
+    return (Test-WarpResetSince $ErrorTsMs)
   }
   $active = ''; $method = ''; $updated = [int64]0
   if ($Override -and $Override.ContainsKey('State')) {
@@ -3982,6 +4700,13 @@ function Advance-EgressRecovery {
   $advanced = if ([int64]$g.badEpoch -gt 0) { [int64]$st.updated -gt [int64]$g.badEpoch } else { [int64]$st.updated -gt 0 }
   $moved = ([bool]$g.badAccount -and [bool]$st.active -and ([string]$st.active -ne [string]$g.badAccount))
   if (-not (Test-CleanAgentEgress -SkipFreshness)) { return }
+  # System WARP lane: a successful registration reset after the gate armed is
+  # the whole proof - there is no wgcf epoch or /64 to compare, and without
+  # this the gate sat on its 300s timeout holding background work.
+  if ([int64]$g.errorTsMs -gt 0 -and (Test-WarpResetSince $g.errorTsMs)) {
+    Exit-EgressRecovery 'released (warp reset)'
+    return
+  }
   $prefix = ''
   $prefixOk = $false
   if ($advanced -or $moved) {
@@ -4053,14 +4778,36 @@ function Test-FreeUsageResumeDone {
 }
 
 function Complete-FreeUsageResume {
+  param([switch]$Force)
   if (-not $script:FreeUsageBusy) { return }
-  if (-not $script:FreeUsageResumeTask -and -not $script:FreeUsageResumeProc) { return }
-  if (-not (Test-FreeUsageResumeDone)) { return }
+  if (-not $script:FreeUsageResumeTask -and -not $script:FreeUsageResumeProc) {
+    # Nothing tracked: a start that half-failed leaves Busy true with no child.
+    # Only -Force may clear that, so a missing handle is never silent success.
+    if ($Force) {
+      $script:FreeUsageBusy = $false
+      $script:FreeUsageBusySession = ''
+      $script:FreeUsageResumeStartedAt = [int64]0
+    }
+    return
+  }
+  if (-not $Force -and -not (Test-FreeUsageResumeDone)) { return }
+  if ($Force) {
+    # A hung resume must not keep running behind the panel and fight the next
+    # one for the same session; stop it before releasing the flag.
+    try {
+      if ($script:FreeUsageResumeTask) { Stop-ScheduledTask -TaskName $script:FreeUsageResumeTask -ErrorAction SilentlyContinue }
+      elseif ($script:FreeUsageResumeProc -and -not $script:FreeUsageResumeProc.HasExited) {
+        & taskkill.exe /T /F /PID $script:FreeUsageResumeProc.Id 2>$null | Out-Null
+      }
+    } catch {}
+  }
   $summary = 'finished'
   try {
     if ($script:FreeUsageResumeOut -and (Test-Path -LiteralPath $script:FreeUsageResumeOut)) {
       Copy-Item -LiteralPath $script:FreeUsageResumeOut -Destination (Join-Path $script:Root 'free-usage-resume-last.json') -Force -ErrorAction SilentlyContinue
-      if (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"error"','free usage limit','all upstream attempts failed' -Quiet -ErrorAction SilentlyContinue) {
+      if (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"skip"' -Quiet -ErrorAction SilentlyContinue) {
+        $summary = 'skipped (session is open in a client)'
+      } elseif (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern '"type":"error"','free usage limit','all upstream attempts failed' -Quiet -ErrorAction SilentlyContinue) {
         $summary = 'finished with an error'
       } elseif (Select-String -LiteralPath $script:FreeUsageResumeOut -Pattern 'TASK DONE' -Quiet -ErrorAction SilentlyContinue) {
         $summary = 'finished (TASK DONE)'
@@ -4084,6 +4831,7 @@ function Complete-FreeUsageResume {
   $script:FreeUsageResumeErr = ''
   $script:FreeUsageBusy = $false
   $script:FreeUsageBusySession = ''
+  $script:FreeUsageResumeStartedAt = [int64]0
 }
 
 # Free-usage has priority over proactive WARP work. Classify whatever command
@@ -4150,7 +4898,19 @@ function Invoke-ForceRotate {
 
 function Maybe-FreeUsageResume {
   if (-not $script:FreeUsageResumeOn) { return }
-  if ($script:FreeUsageBusy) { return }
+  $now = Get-FreeUsageNow
+  if ($script:FreeUsageBusy) {
+    # A resume child that hangs (dead upstream, a prompt the agent never
+    # answers) used to leave FreeUsageBusy true forever, so detection stopped
+    # for the rest of the panel's life. Abandon it after the cap and let the
+    # next tick decide again.
+    if ([int64]$script:FreeUsageResumeStartedAt -gt 0 -and
+        ($now - [int64]$script:FreeUsageResumeStartedAt) -ge $script:FreeUsageResumeStartCapSec) {
+      Log-FreeUsage ('free-usage: resume {0} exceeded {1}s - abandoning it' -f $script:FreeUsageBusySession, $script:FreeUsageResumeStartCapSec)
+      Complete-FreeUsageResume -Force
+    }
+    return
+  }
   # A resume must not run while the gateway is leaving/restarting or a startup
   # restore is in flight: those would fight the route transition.
   if ($script:RcState -or $script:ResumeWgcfPending -or $script:BootRetryUntil) { return }
@@ -4159,12 +4919,48 @@ function Maybe-FreeUsageResume {
   # rotation (already handling it), or unrelated background work stops the scan.
   $pendClass = Get-FreeUsagePendingClass
   if ($pendClass -eq 'user' -or $pendClass -eq 'own' -or $pendClass -eq 'otherbg') { return }
-  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if (($now - $script:FreeUsageLastScan) -lt $script:FreeUsageScanSec) { return }
   $script:FreeUsageLastScan = $now
   $signals = @(Get-FreeUsageSignals)
-  if ($signals.Count -eq 0) { return }
   $ledger = Read-FreeUsageLedger
+  # A session held for the reported quota window becomes due long after the
+  # error has aged out of the normal 30-minute scan window, so the held session
+  # gets one widened read when its window opens. Two misses 30s apart (a bad
+  # sqlite read looks the same as a deleted session) release the hold.
+  $heldId = ''; $heldUntil = [int64]0; $heldErrSec = [int64]0
+  foreach ($hk in @($ledger.sessions.Keys)) {
+    $he = $ledger.sessions[$hk]
+    if ([int64]$he.holdUntil -gt 0 -and $now -ge ([int64]$he.holdUntil - 60)) {
+      $heldId = $hk; $heldUntil = [int64]$he.holdUntil; $heldErrSec = [int64]$he.holdErrSec
+      break
+    }
+  }
+  if ($heldId) {
+    $inWindow = $false
+    foreach ($s in $signals) { if ($s.SessionId -eq $heldId) { $inWindow = $true; break } }
+    if (-not $inWindow) {
+      $wide = @()
+      if ($heldErrSec -gt 0 -and $script:SessionDb -and (Test-Path -LiteralPath $script:SessionDb)) {
+        $wide = @(Get-FreeUsageSignals -SinceMs ((([int64]$heldErrSec - 60) * 1000)))
+      }
+      if ($wide.Count -gt 0) {
+        $signals = $wide
+      } else {
+        $heMiss = $ledger.sessions[$heldId]
+        if ([int64]$heMiss.holdLoggedAt -gt 0 -and ($now - [int64]$heMiss.holdLoggedAt) -ge 30) {
+          $heMiss.holdUntil = [int64]0
+          $ledger.sessions[$heldId] = $heMiss
+          Save-FreeUsageLedger $ledger
+          Log-FreeUsage ('free-usage: {0} is gone from the session db - releasing the quota-window hold' -f $heldId)
+        } elseif ([int64]$heMiss.holdLoggedAt -le 0) {
+          $heMiss.holdLoggedAt = $now
+          $ledger.sessions[$heldId] = $heMiss
+          Save-FreeUsageLedger $ledger
+        }
+      }
+    }
+  }
+  if ($signals.Count -eq 0) { return }
   # Drop entries whose session has since produced an assistant turn with no error.
   # A healed block that was never resumed is evidence, not an attempt: record it
   # once so the next incident is provable from the ledger, not just the DB.
@@ -4199,23 +4995,86 @@ function Maybe-FreeUsageResume {
     if ($s.LastAssistantRetry) { continue }
     if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
     $ageB = $now - [int64][Math]::Floor($s.ErrorTsMs / 1000)
-    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    # A held session is read on a widened window once its quota window opens;
+    # its error is deliberately old and must not be dropped for it.
+    if ($ageB -gt $script:FreeUsageSignalMaxAgeSec -and $s.SessionId -ne $heldId) { continue }
     if ($ageB -lt $script:FreeUsageGraceSec) { continue }
     $blockSig = $s
     break
+  }
+  if ($blockSig -and [int64]$blockSig.RetryAfterMs -gt 0) {
+    # Learn the observed daily cap from this wall before any rotation changes
+    # the identity. Deduped per error timestamp, so 10s scans do not inflate
+    # the sample count.
+    try {
+      $ident = Get-QuotaIdentity
+      [void](Record-QuotaWall -Identity $ident -ErrorTsMs $blockSig.ErrorTsMs -RetryAfterMs $blockSig.RetryAfterMs)
+    } catch {}
   }
 
   # A live block-burned error outranks any proactive work. Rotate as soon as the
   # error is terminal and old enough; Test-CleanAgentEgress (never a later
   # assistant row) is the only proof the block moved past it. Return after this
   # so a fresh 429 is never mistaken for a session that is ready to resume.
+  #
+  # The free-model wall reports retryAfterMs (~20 h, the daily window). A fresh
+  # identity clears it, so a few rotations are worth trying - but once the
+  # budget is spent the wall is a clock, not a block: holding for the reported
+  # reset beats churning registrations into Cloudflare's hourly cap.
+  $forceResume = $false
   if ($blockSig) {
+    $errSecB = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+    $rot = if ($ledger.ContainsKey('rotations') -and $ledger.rotations.ContainsKey($blockSig.MessageId)) {
+      $ledger.rotations[$blockSig.MessageId]
+    } else {
+      @{ count = 0; lastAt = [int64]0; at = $now }
+    }
+    $holdUntil = [int64]0
+    if ([int64]$blockSig.ResetAtMs -gt 0) {
+      $holdUntil = [int64][Math]::Floor([int64]$blockSig.ResetAtMs / 1000) + [int64]$script:FreeUsageResetSlackSec
+    }
+    if ($holdUntil -gt 0 -and $now -ge $holdUntil) {
+      $forceResume = $true
+      if ($ledger.ContainsKey('rotations')) { [void]$ledger.rotations.Remove($blockSig.MessageId) }
+      $when = [DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')
+      Log-FreeUsage ('free-usage: quota window for {0} reopened at {1} - resuming without rotating' -f $blockSig.SessionId, $when)
+    }
+  }
+  if ($blockSig -and -not $forceResume) {
     if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs)) {
       # A busy lane is not by itself a reason to rotate. If the active block
       # already moved past this error, resume now on the clean block instead of
       # waiting for an idle window: a resume starts a new run, it does not flip
       # the wire, so there is no in-flight request to cut.
       if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs -IgnoreIdle)) {
+      # Rotation budget: a fresh identity/64 is worth a few tries, then the
+      # wall is the daily clock the tier reported. Hold for its reset instead
+      # of spending Cloudflare's hourly registration cap for nothing.
+      if ([int]$rot.count -ge [int]$script:FreeUsageRotateAttemptCap) {
+        if ($holdUntil -gt 0) {
+          # Record the hold on the session so the window opening is acted on
+          # even after the error has aged out of the 30-minute scan window.
+          $hEntry = if ($ledger.sessions.ContainsKey($blockSig.SessionId)) { $ledger.sessions[$blockSig.SessionId] } else {
+            @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false; holdUntil = [int64]0; holdLoggedAt = [int64]0; holdErrSec = [int64]0 }
+          }
+          if ([int64]$hEntry.holdUntil -ne $holdUntil) {
+            $hEntry.holdUntil = $holdUntil
+            $hEntry.holdErrSec = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+            $hEntry.holdLoggedAt = [int64]0
+            $ledger.sessions[$blockSig.SessionId] = $hEntry
+          }
+          if (($now - [int64]$rot.at) -ge 300) {
+            $rot.at = $now
+            $ledger.rotations[$blockSig.MessageId] = $rot
+            Save-FreeUsageLedger $ledger
+            $when = [DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')
+            Log-FreeUsage ('free-usage: {0} rotation budget spent ({1}) - holding for the quota window at {2}' -f $blockSig.SessionId, $rot.count, $when)
+          } elseif ($ledger.sessions.ContainsKey($blockSig.SessionId) -and [int64]$ledger.sessions[$blockSig.SessionId].holdUntil -eq $holdUntil) {
+            Save-FreeUsageLedger $ledger
+          }
+        }
+        return
+      }
       # Need a rotation that lands after the failure. Only ask while the rest of
       # the egress path is healthy, and rate-limit the request.
       $basics = Test-CleanAgentEgress -SkipFreshness
@@ -4248,8 +5107,19 @@ function Maybe-FreeUsageResume {
         }
         [void](Enter-EgressRecovery -Owner 'free-usage' -ErrorTsMs $blockSig.ErrorTsMs -Preempt)
         $m = Get-SelectedModel
-        Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0}, retry backoff {1}s)' -f $m, $script:FreeUsageRotateGapCur)
-        Run-Mgr @('wgcf-next', $m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage'
+        # wgcf accounts are the preferred rotation (own tunnel, no churn);
+        # with none clean, a WARP registration reset re-mints the identity the
+        # upstream wall keys on - the only lever left that actually clears it.
+        $rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }
+        Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0} via {1}, retry backoff {2}s)' -f $m, $rotCmd, $script:FreeUsageRotateGapCur)
+        Run-Mgr @($rotCmd, $m) ("free-usage: rotate for clean block ({0} via {1})" -f $m, $rotCmd) -Background -Owner 'free-usage'
+        if ($ledger.ContainsKey('rotations')) {
+          $rot.count = [int]$rot.count + 1
+          $rot.lastAt = $now
+          if ([int64]$rot.at -le 0) { $rot.at = $now }
+          $ledger.rotations[$blockSig.MessageId] = $rot
+          Save-FreeUsageLedger $ledger
+        }
       }
       return
       }
@@ -4257,6 +5127,27 @@ function Maybe-FreeUsageResume {
   }
 
   $chosen = $null
+  # The reported window opened: resume the session that hit the wall. This
+  # deliberately skips the clean-egress test - a refilled quota is the proof,
+  # and the block may still look dirty to every heuristic here.
+  if ($forceResume -and $blockSig) {
+    $errSecF = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+    $entry = if ($ledger.sessions.ContainsKey($blockSig.SessionId)) { $ledger.sessions[$blockSig.SessionId] } else {
+      @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false; holdUntil = [int64]0; holdLoggedAt = [int64]0 }
+    }
+    if ([int64]$entry.lastAttemptAt -gt 0 -and ($errSecF - [int64]$entry.lastAttemptAt) -gt $script:FreeUsageChainResetSec) {
+      $entry.attempts = 0; $entry.resolved = $false; $entry.lastOutcome = ''
+    }
+    $settled = ($blockSig.UserAfter -eq 0) -and (-not $blockSig.LastAssistantBlock) -and
+      (($blockSig.NewestSeq -eq $blockSig.Seq) -or ($blockSig.NewestType -eq 'idle'))
+    if ($settled -and -not $entry.resolved -and ([int]$entry.attempts -lt $script:FreeUsageAttemptCap)) {
+      $chosen = @{ Signal = $blockSig; Entry = $entry }
+    } elseif ($settled -and [int]$entry.attempts -ge $script:FreeUsageAttemptCap) {
+      $entry.lastOutcome = 'exhausted'
+      $ledger.sessions[$blockSig.SessionId] = $entry
+    }
+  }
+  if ($null -eq $chosen) {
   foreach ($s in $signals) {
     if (-not $s.SessionId -or -not $s.MessageId) { continue }
     if ($s.Archived) { continue }
@@ -4268,7 +5159,7 @@ function Maybe-FreeUsageResume {
     if (-not $s.Directory -or -not (Test-Path -LiteralPath $s.Directory)) { continue }
     $errSec = [int64][Math]::Floor($s.ErrorTsMs / 1000)
     $age = $now - $errSec
-    if ($age -gt $script:FreeUsageSignalMaxAgeSec) { continue }
+    if ($age -gt $script:FreeUsageSignalMaxAgeSec -and $s.SessionId -ne $heldId) { continue }
     if ($age -lt $script:FreeUsageGraceSec) { continue }
     # Already recovered on a later assistant turn.
     if ($s.AssistantAfter -gt 0 -and -not $s.LastAssistantErrorType) { continue }
@@ -4299,6 +5190,7 @@ function Maybe-FreeUsageResume {
     $chosen = @{ Signal = $s; Entry = $entry }
     break
   }
+  }
   Save-FreeUsageLedger $ledger
   if ($null -eq $chosen) { return }
   $sig = $chosen.Signal
@@ -4325,14 +5217,17 @@ function Maybe-FreeUsageResume {
   $entry.errorCountSeen = [int]$sig.ErrorCount
   $entry.lastOutcome = 'resuming'
   $entry.resolved = $false
+  $entry.holdUntil = [int64]0
   $ledger.sessions[$sig.SessionId] = $entry
   Save-FreeUsageLedger $ledger
   $script:FreeUsageBusy = $true
   $script:FreeUsageBusySession = $sig.SessionId
+  $script:FreeUsageResumeStartedAt = $now
   Log-FreeUsage ('free-usage: resuming {0} attempt {1}/{2}' -f $sig.SessionId, $entry.attempts, $script:FreeUsageAttemptCap)
   if (-not (Start-FreeUsageResume $sig.Directory $sig.SessionId $script:FreeUsageResumePrompt)) {
     $script:FreeUsageBusy = $false
     $script:FreeUsageBusySession = ''
+    $script:FreeUsageResumeStartedAt = [int64]0
   }
 }
 
@@ -4382,7 +5277,51 @@ function Copy-Diagnostics {
   }
 }
 
+# Lane status: what is actually on/off across the three egress lanes. warp-cli
+# (process spawn) and the wgcf clean inventory (directory scan) are too heavy
+# for every 3 s tick, so they refresh at most every 12 s and are cached; the
+# service check rides the same slow cadence.
+$script:LaneStatus = @{ At = [DateTime]::MinValue; WarpCli = '?'; WarpSvc = '?'; Clean = $null; WarpMode = '?' }
+function Get-LaneStatus {
+  $now = [DateTime]::Now
+  if (($now - $script:LaneStatus.At).TotalMilliseconds -ge 12000) {
+    $script:LaneStatus.At = $now
+    $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+    if (Test-Path $warpExe) {
+      $ws = try { (& $warpExe --accept-tos status 2>&1 | Out-String) } catch { '' }
+      if ($ws -match 'Status update:\s*Connected') { $script:LaneStatus.WarpCli = 'Connected' }
+      elseif ($ws -match 'Status update:\s*Connecting') { $script:LaneStatus.WarpCli = 'Connecting' }
+      elseif ($ws -match 'Status update:') { $script:LaneStatus.WarpCli = 'Disconnected' }
+      else { $script:LaneStatus.WarpCli = 'unreachable' }
+      # Tunnel mode (Warp/Proxy/...) decides what the egress line should say:
+      # Proxy means the client tunnels into a local SOCKS5 listener, not the
+      # default route, so "system WARP client (Connected)" would be a lie.
+      $wsm = try { (& $warpExe --accept-tos settings 2>&1 | Out-String) } catch { '' }
+      if ($wsm -match '(?im)^\(.*?\)\s*Mode:\s*([^\r\n]+)') { $script:LaneStatus.WarpMode = $Matches[1].Trim() }
+      else { $script:LaneStatus.WarpMode = '?' }
+    } else { $script:LaneStatus.WarpCli = 'n/a' }
+    $svc = Get-Service -Name 'CloudflareWARP' -ErrorAction SilentlyContinue
+    $script:LaneStatus.WarpSvc = if ($svc) { $svc.Status.ToString() } else { 'Missing' }
+    $script:LaneStatus.Clean = try { Get-WgcfCleanCount } catch { $null }
+  }
+  return $script:LaneStatus
+}
+
 function Refresh-StatusCore {
+  # Per-minute request buckets feed the durable message meter. Check the gap
+  # before the fetch too, so we do not hit the dashboard on every 3s tick.
+  try {
+    if ((([DateTimeOffset]::Now.ToUnixTimeSeconds()) - [int64]$script:MessageLedgerLastAt) -ge 30) {
+      $mm = Get-WgcfMonitorMetrics
+      if ($null -ne $mm) { [void](Update-MessageLedgerFromMonitor -Metrics $mm) }
+      else {
+        # A non-2xx returns null without touching the down-until stamp (only
+        # the catch sets it). Arm it here too, or the blocking fetch below runs
+        # on every 3s tick while the dashboard is unhealthy.
+        $script:WgcfMonitorDownUntil = [DateTimeOffset]::Now.ToUnixTimeSeconds() + 30
+      }
+    }
+  } catch {}
   # The palette is built once at load; rebuild the status colors if a stale
   # or partially-loaded instance left it null instead of throwing every tick.
   if (-not $script:C) {
@@ -4452,9 +5391,15 @@ function Refresh-StatusCore {
   }
   if ($h.ok -eq $false -and -not $h.warp) {
     $dot.ForeColor = $script:C.Yellow
-    $lblState.Text = 'Gateway: STARTING'
     $lblState.ForeColor = $script:C.Yellow
-    $lblInfo.Text = "$($h.raw)"
+    if ($h.proxies -and [int]$h.proxies.total -gt 0) {
+      # 503 with a proxy list: usque lane, not the warp pool
+      $lblState.Text = 'Gateway: DEGRADED - usque lane unhealthy'
+      $lblInfo.Text = ('usque proxies {0}/{1} healthy - exits re-register on their own, or press Restart' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
+    } else {
+      $lblState.Text = 'Gateway: STARTING'
+      $lblInfo.Text = "$($h.raw)"
+    }
     return
   }
   if ($h.ok -eq $false -and $h.warp) {
@@ -4471,23 +5416,79 @@ function Refresh-StatusCore {
     $dot.ForeColor = $script:C.Yellow
     $lblState.Text = 'Gateway: DEGRADED'
     $lblState.ForeColor = $script:C.Yellow
-    $lblInfo.Text = "$($h.raw)`r`nAPI: http://127.0.0.1:8080/v1"
+    $lblInfo.Text = "$($h.raw)`r`nAPI: http://127.0.0.1:8090/v1"
     return
   }
   $tunnel = 'Missing'
   try { $tunnel = (Get-Service -Name 'WireGuardTunnel$wgcf-active' -ErrorAction Stop).Status.ToString() } catch {}
+  $lane = Get-LaneStatus
+  # usque lane state comes from its own pool file, not healthz: the supervisor
+  # can enable/disable the lane between health probes.
+  $us = $null
+  try { $us = Get-Content -LiteralPath (Join-Path $script:Root 'usque-pool.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+  $usTotal = 0; $usHealthy = 0
+  if ($us -and $us.exits) { $usTotal = @($us.exits).Count; $usHealthy = @($us.exits | Where-Object { $_.healthy }).Count }
+  $usOn = [bool]($us -and [bool]$us.enabled)
+  $sup = ''
+  try { $sup = [string](Get-Content -LiteralPath (Join-Path $script:Root 'warp-failover-state.json') -Raw -ErrorAction Stop | ConvertFrom-Json).mode } catch {}
+  if (-not $sup) { $sup = 'n/a' }
   $warpOk = $true
   if ($h.warp) {
     $warpOk = ($h.warp.status -eq 'ready')
     $warpLine = ("WARP {0}  exits={1} active={2} standby={3} cooling={4}" -f $h.warp.status, $h.warp.size, $h.warp.active, $h.warp.standby, $h.warp.cooling)
     if ($tunnel -eq 'Running') { $warpLine += '  [CONFLICT: wgcf tunnel is also up]' }
+  } elseif ($h.proxies -and [int]$h.proxies.total -gt 1) {
+    # gateway egresses through the usque proxy list (healthz has no warp block)
+    $warpLine = ('egress via usque lane: {0}/{1} proxies healthy' -f [int]$h.proxies.healthy, [int]$h.proxies.total)
+  } elseif ($tunnel -eq 'Running') {
+    $warpLine = 'egress via wgcf tunnel (WireGuard)'
+  } elseif ($lane.WarpMode -match 'Proxy') {
+    # WARP client parked in proxy mode: it tunnels for the local SOCKS5
+    # listener (default 127.0.0.1:40000) and owns no default route.
+    $warpLine = 'egress: WARP SOCKS5 proxy (127.0.0.1:40000)'
   } else {
-    $warpLine = if ($tunnel -eq 'Running') { 'WARP off (egress via wgcf tunnel)' } else { 'WARP off (system direct route)' }
+    # No engine pool, no usque list, no wgcf tunnel: the gateway egresses
+    # "direct", which rides the system WARP client when it is Connected.
+    $warpLine = switch ($lane.WarpCli) {
+      'Connected'    { 'egress: system WARP client (Connected)' }
+      'Connecting'   { 'egress: system WARP client (Connecting)' }
+      'Disconnected' { 'egress: home IP direct (system WARP Disconnected)' }
+      'n/a'          { 'egress: home IP direct (warp-cli not installed)' }
+      default {
+        if ($lane.WarpSvc -eq 'Stopped') { 'egress: home IP direct (CloudflareWARP service stopped)' }
+        else { 'egress: home IP direct (system WARP unreachable)' }
+      }
+    }
   }
+  $cleanTxt = 'n/a'
+  if ($null -ne $lane.Clean) { $cleanTxt = ('{0}/{1}' -f [int]$lane.Clean, [int]$script:WgcfCleanTarget) }
+  $wgTxt = if ($tunnel -eq 'Running') { 'on' } else { 'off' }
+  $usTxt = if ($usOn) { ('on {0}/{1} healthy' -f $usHealthy, $usTotal) } else { 'off' }
+  $laneLine = ('lanes  wgcf: {0} (clean {1})   usque: {2}   supervisor: {3}   models {4}' -f $wgTxt, $cleanTxt, $usTxt, $sup, [int]$h.models.exposed)
   $dot.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
   $lblState.Text = 'Gateway: RUNNING'
   $lblState.ForeColor = if ($warpOk) { $script:C.Green } else { $script:C.Yellow }
-  $lblInfo.Text = ("{0}`r`nModels exposed: {1}   Anonymous: {2}   API: http://127.0.0.1:8080/v1" -f $warpLine, $h.models.exposed, $h.keys.anonymous)
+  $mt = $script:MessageLedgerToday
+  $msgLine = if ($mt) {
+    ('today {0} ok / {1} total / {2} errors' -f [int]$mt.success, [int]$mt.total, [int]$mt.errors)
+  } else {
+    'today -- (monitor warming up)'
+  }
+  try {
+    $fc = Get-QuotaForecast -Identity (Get-QuotaIdentity)
+    if ($fc -and $fc.learned) {
+      $msgLine += ('  budget {0}/{1} ({2}%)' -f $fc.used, $fc.cap, $fc.pct)
+    }
+  } catch {}
+  try {
+    $compAge = Get-LastCompletionAge
+    if ($null -ne $compAge) {
+      $msgLine += ('  last {0}m ago{1}' -f [int]($compAge / 60), $(if ($compAge -gt 3600) { ' [STALE]' } else { '' }))
+    }
+  } catch {}
+  # Three lines fit the card: the old four-line string put the model counters
+  # outside the label height, so the last line was always clipped.
+  $lblInfo.Text = ("{0}   api :8090/v1   {1}`r`n{2}`r`n{3}" -f $warpLine, $(if ($h.keys.anonymous) { 'anon' } else { 'keyed' }), $laneLine, $msgLine)
 }
 
 function Update-ElevationLabel {
@@ -4527,7 +5528,7 @@ function Refresh-Status {
 # Get-RecentSessions returns DB *history* (up to 20). Get-ActiveSessions
 # returns only sessions that currently have an open opencode.exe window
 # (matched by -s <id> on the process command line). The picker shows active
-# sessions first (★), then history. Closed tabs leave rows in the DB; use
+# sessions first (â˜…), then history. Closed tabs leave rows in the DB; use
 # "Clear Sessions" to reset the picker.
 function Get-RecentSessions {
   $db = $script:SessionDb
@@ -4855,7 +5856,7 @@ finally:
 }
 
 # populate the session picker from opencode.db read-only history.
-# sessions with an open opencode.exe window OR manually marked are ★ active.
+# sessions with an open opencode.exe window OR manually marked are â˜… active.
 function Populate-SessionPicker {
   $script:PickerState = 'loading'
   $script:PickerDetail = ''
@@ -4922,7 +5923,7 @@ function Session-Label($s, $isActive = $false) {
     if ($ms -lt 0) { $ms = 0 }
     $age = ' (' + ([TimeSpan]::FromMilliseconds($ms)).ToString('dd\.hh\:mm') + ' ago)'
   }
-  $star = if ($isActive) { '★ ' } else { '  ' }
+  $star = if ($isActive) { 'â˜… ' } else { '  ' }
   $bad = ''
   if (-not (Test-SessionModelOk $s)) { $bad = "  [model '$($s.ModelId)' unavailable]" }
   "$star$($s.Title)$age  [$((Short-Id $s.Id))...]$bad"
@@ -5256,6 +6257,36 @@ if ($env:OC_UNLIMITED_SELFTEST -eq 'deelevate') {
   [Console]::Out.WriteLine($o)
   if ($res -eq 'ok') { exit 0 } else { exit 1 }
 }
+
+# A relaunch after the panel was hidden to tray can inherit a hidden native
+# window: Application.Run shows the form but Windows keeps it invisible. Check
+# once after the message loop starts and restore it the same way a tray click
+# does, so a reboot/autostart always leaves a visible panel.
+$script:StartupShowTries = 0
+$script:StartupShowGuard = New-Object Windows.Forms.Timer
+$script:StartupShowGuard.Interval = 1000
+$script:StartupShowGuard.Add_Tick({
+  $script:StartupShowTries++
+  try {
+    $handle = $form.Handle
+    $visible = if ($handle) { [Win32]::IsWindowVisible($handle) } else { $false }
+    if ($handle -and -not $visible) {
+      Show-App
+      Write-GuiLog ("startup show guard: restored hidden window at try={0}" -f $script:StartupShowTries)
+      $script:StartupShowGuard.Stop()
+      $script:StartupShowGuard.Dispose()
+      return
+    }
+  } catch {
+    Write-GuiLog ('startup show guard error: ' + $_.Exception.Message)
+  }
+  if ($script:StartupShowTries -ge 15) {
+    Write-GuiLog 'startup show guard: window still hidden after 15 tries - use the tray Restore item'
+    $script:StartupShowGuard.Stop()
+    $script:StartupShowGuard.Dispose()
+  }
+})
+$script:StartupShowGuard.Start()
 
 [Windows.Forms.Application]::Run($form)
 $statusTimer.Stop()

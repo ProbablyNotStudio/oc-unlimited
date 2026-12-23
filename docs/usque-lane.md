@@ -46,10 +46,10 @@ this network — an isolated single-exit probe timed out at the SOCKS negotiatio
 | `<repo>\oc2api.ps1` | engine and CLI | `usque-*` verbs |
 | `<repo>\warp-failover.ps1` | supervisor | 300 s tick: auto-rebuild, maintain, rotate |
 | `<repo>\config.json` | gateway proxy list | `proxies[]` of `socks5://127.0.0.1:<port>` |
-| `127.0.0.1:8080/healthz` | gateway health | `proxies.total`, `proxies.healthy` |
+| `127.0.0.1:8090/healthz` | gateway health | `proxies.total`, `proxies.healthy` |
 | `127.0.0.1:8081` | gateway web UI | request stats, key pool, node health |
 
-The gateway is `opencode2api` v1.4.7 listening on `127.0.0.1:8080`. Its UI does not expose
+The gateway is `opencode2api` v1.4.7 listening on `127.0.0.1:8090`. Its UI does not expose
 per-exit `/64`s; use `usque-blocks` for that.
 
 ---
@@ -232,7 +232,7 @@ Exit codes follow the dispatcher: `0` success, `1` failure.
 ### Read state (recommended)
 
 ```powershell
-$root  = 'C:\Users\ace12\OneDrive\Desktop\OpenCode\oc-unlimited'
+$root  = 'C:\Users\ace12\Desktop\OpenCode\oc-unlimited'
 $state = Get-Content (Join-Path $root 'usque-pool.json') -Raw | ConvertFrom-Json
 if (-not $state.enabled) { throw 'usque lane is stopped' }
 
@@ -287,7 +287,7 @@ function Get-ExitProxy {
 
 ### Gateway vs direct free endpoint (verified)
 
-Use the gateway (`http://127.0.0.1:8080/v1/chat/completions` with a `server_keys` value) or the
+Use the gateway (`http://127.0.0.1:8090/v1/chat/completions` with a `server_keys` value) or the
 official CLI (`opencode run -m opencode-unlimited/<model>`) — both send officially shaped
 traffic and pass.
 
@@ -322,7 +322,7 @@ Diagnostics that do not change state:
 .\oc2api.ps1 usque-blocks
 Get-Content .\usque-pool.json -Raw
 curl.exe -s --socks5-hostname 127.0.0.1:41100 https://www.cloudflare.com/cdn-cgi/trace
-Invoke-RestMethod http://127.0.0.1:8080/healthz
+Invoke-RestMethod http://127.0.0.1:8090/healthz
 Get-Process usque | Select-Object Id, StartTime
 Get-Content "$env:LOCALAPPDATA\oc-unlimited\usque-accounts\logs\*.err" -Tail 20
 ```

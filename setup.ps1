@@ -37,7 +37,7 @@ $script:VisitRoot = if ($Root) { $Root } else { Split-Path -Parent $MyInvocation
 $script:Root = (Resolve-Path -LiteralPath $script:VisitRoot).Path
 $script:Engine = Join-Path $script:Root 'oc2api.ps1'
 $script:GuiScript = Join-Path $script:Root 'oc-unlimited-gui.ps1'
-$script:GatewayExe = Join-Path $script:Root 'opencode2api_v1.4.7_windows_amd64\opencode2api.exe'
+$script:GatewayExe = Join-Path $script:Root 'opencode2api_v1.5.2_windows_amd64\opencode2api.exe'
 $script:WgcfExe = Join-Path $script:Root 'wgcf\wgcf.exe'
 $script:ModelsFile = Join-Path $script:Root 'models.txt'
 $script:ConfigFile = Join-Path $script:Root 'config.json'
@@ -54,7 +54,7 @@ $script:WireproxyTarSha = 'bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5
 $script:WireproxyExeSha = 'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
 $script:OpencodeExe = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
 $script:OpenCodeConfig = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
-$script:GatewayUrl = 'http://127.0.0.1:8080'
+$script:GatewayUrl = 'http://127.0.0.1:8090'
 
 $script:Failed = 0
 $script:Warned = 0
@@ -287,7 +287,7 @@ function New-OpenCodeTemplate([string]$Key) {
       'opencode-unlimited' = [ordered]@{
         'npm'     = '@ai-sdk/openai-compatible'
         'name'    = 'OpenCode Unlimited'
-        'options' = [ordered]@{ 'baseURL' = 'http://127.0.0.1:8080/v1'; 'apiKey' = $Key }
+        'options' = [ordered]@{ 'baseURL' = 'http://127.0.0.1:8090/v1'; 'apiKey' = $Key }
         'models'  = $models
       }
     }

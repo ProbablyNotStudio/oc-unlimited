@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
     [string]$Root = '',
-    [int]$Target = 5,
+    [int]$Target = 1,
     [int]$TimeoutMin = 10,
     [int]$IntervalSec = 15,
     [switch]$Json,

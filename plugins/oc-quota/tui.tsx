@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import { createSignal } from "solid-js"
 
 const env = (globalThis as any).process?.env ?? {}
-const ENDPOINT = `${env.OC_QUOTA_GATEWAY ?? "http://127.0.0.1:8080"}/healthz`
+const ENDPOINT = `${env.OC_QUOTA_GATEWAY ?? "http://127.0.0.1:8090"}/healthz`
 const DASH = env.OC_QUOTA_DASH ?? "http://127.0.0.1:8083/dashz"
 const KEY = env.OC_QUOTA_KEY ?? "local-test-key"
 const POLL_MS = 10_000

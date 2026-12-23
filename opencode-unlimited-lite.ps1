@@ -52,7 +52,7 @@ $script:WgcfDir       = Join-Path $script:Root 'wgcf-accounts'
 $script:WgcfStateFile = Join-Path $script:WgcfDir 'state.json'
 $script:LogPath       = Join-Path $script:Root 'oc2api.log'
 $script:LiteLog       = Join-Path $script:Root 'oc-unlimited-lite.log'
-$script:ApiUrl        = 'http://127.0.0.1:8080'
+$script:ApiUrl        = 'http://127.0.0.1:8090'
 $script:Exe           = Join-Path $env:LOCALAPPDATA 'opencode\bin\opencode.exe'
 $script:Selftest      = [bool]$env:OC_UNLIMITED_SELFTEST
 

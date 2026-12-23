@@ -3,9 +3,16 @@
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
+# Pester shadows $root inside Describe/BeforeEach scopes; keep an explicit
+# repo root for tests that need to parse a script from disk.
+$script:repoRoot = $root
 $script:oldLibrary = $env:OC2API_LIBRARY
 $env:OC2API_LIBRARY = '1'
 . (Join-Path $root 'oc2api.ps1')
+# The shipped inventory policy is reactive-only: a scheduled sweep never
+# refills. The scheduled-rule cases below describe the machinery itself,
+# so they opt out; the reactive block asserts the shipped default.
+$script:ReactiveRotationOnly = $false
 
 Describe 'Normalize-Model' {
   It 'strips the provider prefix' {
@@ -400,21 +407,23 @@ Describe 'wgcf test attempt budget' {
 
 Describe 'wgcf pool growth target' {
   It 'caps one refill round at GrowBatch' {
-    (Get-WgcfGrowBatch -Existing 0) | Should Be $script:GrowBatch
     (Get-WgcfGrowBatch -Existing 0 -Deficit 40) | Should Be $script:GrowBatch
   }
   It 'registers only the remaining deficit below the target' {
-    (Get-WgcfGrowBatch -Existing 2) | Should Be ($script:InventoryTarget - 2)
+    # 1:1 policy: one active block, one verified spare - the default deficit is
+    # the whole target.
+    (Get-WgcfGrowBatch -Existing 0) | Should Be $script:InventoryTarget
     (Get-WgcfGrowBatch -Existing 0 -Deficit 3) | Should Be 3
+    (Get-WgcfGrowBatch -Existing 2) | Should Be 0
   }
   It 'grows nothing when the clean set already meets the target' {
     (Get-WgcfGrowBatch -Existing $script:InventoryTarget) | Should Be 0
     (Get-WgcfGrowBatch -Existing ($script:InventoryTarget + 25)) | Should Be 0
     (Get-WgcfGrowBatch -Existing 0 -Deficit 0) | Should Be 0
   }
-  It 'uses the inventory targets (5 stored, low water 4, ceiling 50)' {
-    $script:InventoryTarget | Should Be 5
-    $script:InventoryLowWater | Should Be 4
+  It 'uses the inventory targets (1 stored, low water 0, ceiling 50)' {
+    $script:InventoryTarget | Should Be 1
+    $script:InventoryLowWater | Should Be 0
     $script:InventoryMax | Should Be 50
   }
 }
@@ -554,6 +563,28 @@ Describe 'wgcf inventory policy' {
   }
 }
 
+Describe 'reactive-only inventory policy' {
+  It 'never refills on a schedule, only on a forced sweep' {
+    $old = $script:ReactiveRotationOnly
+    try {
+      $script:ReactiveRotationOnly = $true
+      (Test-WgcfInventoryRefillDue -Clean 0 -Target 20 -LowWater 5) | Should Be $false
+      (Test-WgcfInventoryRefillDue -Clean 19 -Target 20 -LowWater 5 -Debt 2) | Should Be $false
+      (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Force) | Should Be $true
+    } finally { $script:ReactiveRotationOnly = $old }
+  }
+  It 'ships with the policy enabled' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match '\$script:ReactiveRotationOnly = \$true'
+  }
+  It 'gates the panel proactive triggers on the same flag' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match '\$script:WgcfReactiveOnly = \$true'
+    $gui | Should Match '\$quotaWarm = \(-not \$script:WgcfReactiveOnly\)'
+    $gui | Should Match 'if \(-not \$script:WgcfReactiveOnly -and -not \$due'
+  }
+}
+
 Describe 'wgcf inventory refill trigger' {
   It 'starts a refill at the low-water mark, not only below it' {
     (Test-WgcfInventoryRefillDue -Clean 5 -Target 20 -LowWater 5) | Should Be $true
@@ -642,14 +673,17 @@ Describe 'wgcf exhaustion refill ledger' {
   }
   It 'uses the larger of target deficit and debt, clamped to the ceiling and batch' {
     (Get-WgcfRefillNeed -Clean 10 -Target 20 -Debt 0 -Profiles 30 -Ceiling 50) | Should Be 10
-    (Get-WgcfRefillNeed -Clean 18 -Target 20 -Debt 4 -Profiles 30 -Ceiling 50) | Should Be 4
+    # 1:1 policy: debt accelerates a due refill but never registers past the
+    # stored target - a 4-debt pool 2 under target registers 2, not 4.
+    (Get-WgcfRefillNeed -Clean 18 -Target 20 -Debt 4 -Profiles 30 -Ceiling 50) | Should Be 2
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 0 -Profiles 45 -Ceiling 50) | Should Be 5
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 48 -Ceiling 50) | Should Be 2
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 50 -Ceiling 50) | Should Be 0
     (Get-WgcfRefillNeed -Clean 0 -Target 20 -Debt 9 -Profiles 0 -Ceiling 50 -MaxBatch 6) | Should Be 6
   }
-  It 'makes debt alone enough to trigger a refill' {
-    (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 2) | Should Be $true
+  It 'debt triggers a refill only below the stored target' {
+    (Test-WgcfInventoryRefillDue -Clean 19 -Target 20 -LowWater 5 -Debt 2) | Should Be $true
+    (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 2) | Should Be $false
     (Test-WgcfInventoryRefillDue -Clean 20 -Target 20 -LowWater 5 -Debt 0) | Should Be $false
   }
   It 'books weights only when an account is actually removed' {
@@ -1440,8 +1474,8 @@ Describe 'wgcf rotated registration is opt-in' {
 Describe 'explicit state model' {
   It 'names every machine exactly once and lists legal states' {
     $names = @($script:StateMachines | ForEach-Object { $_.Name })
-    $names.Count | Should Be 12
-    (@($names | Select-Object -Unique).Count) | Should Be 12
+    $names.Count | Should Be 13
+    (@($names | Select-Object -Unique).Count) | Should Be 13
     foreach ($m in $script:StateMachines) {
       @($m.States).Count -gt 0 | Should Be $true
       $m.Scope | Should Match '^(engine|supervisor|panel)$'
@@ -1477,6 +1511,20 @@ Describe 'explicit state model' {
     $q.machines[4].state | Should Be 'overflow'
     $q2 = Get-StateSnapshot -Signals @{ Pid = 1; QueuePid = 9; QueueStats = [pscustomobject]@{ rejected = 0; queued = 2; active = 1; peakQueued = 2 } }
     $q2.machines[4].state | Should Be 'busy'
+  }
+
+  It 'names the carrying egress lane and flags a configured but dead usque lane' {
+    $u = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; UsqueState = [pscustomobject]@{ enabled = $true; exits = @([pscustomobject]@{ pid = 1 }, [pscustomobject]@{ pid = 2 }) }; UsqueAlive = $true; ProxyHealthy = 2; ProxyTotal = 2 }
+    $lane = @($u.machines | Where-Object { $_.name -eq 'lane' })[0]
+    $lane.state | Should Be 'usque'
+    $lane.healthy | Should Be $true
+    $d = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; UsqueState = [pscustomobject]@{ enabled = $true; exits = @([pscustomobject]@{ pid = 1 }) }; UsqueAlive = $false; ProxyHealthy = 1; ProxyTotal = 1 }
+    $dead = @($d.machines | Where-Object { $_.name -eq 'lane' })[0]
+    $dead.state | Should Be 'usque'
+    $dead.healthy | Should Be $false
+    $dead.next | Should Match 'usque-maintain'
+    $w = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true; WarpEnabled = $true; WarpBlock = $true }
+    (@($w.machines | Where-Object { $_.name -eq 'lane' })[0]).state | Should Be 'warp'
   }
 
   It 'treats a missing panel as informational, not a fault' {
@@ -1824,19 +1872,19 @@ Describe 'gateway lane-drain gate' {
   }
   It 'drains to idle on a fresh idle signal' {
     New-Lane -Requests 0 -Streams 0
-    (Wait-LaneIdle -TimeoutSec 8) | Should Be 'idle'
+    (Wait-LaneIdle -TimeoutSec 8 -SkipDirectCheck) | Should Be 'idle'
   }
   It 'refuses to call a busy lane idle before the timeout' {
     New-Lane -Requests 3 -Streams 2
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = Wait-LaneIdle -TimeoutSec 2
+    $r = Wait-LaneIdle -TimeoutSec 2 -SkipDirectCheck
     $sw.Stop()
     $r | Should Be 'busy'
     $sw.ElapsedMilliseconds | Should BeGreaterThan 1200
   }
   It 'lets a reactive rotation move past the one request that just failed' {
     New-Lane -Requests 1 -Streams 0
-    (Wait-LaneIdle -TimeoutSec 8 -AllowSingleRequest) | Should Be 'idle'
+    (Wait-LaneIdle -TimeoutSec 8 -AllowSingleRequest -SkipDirectCheck) | Should Be 'idle'
   }
   It 'keeps the drain in Reset-WarpBlockWgcf and never flips without it' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
@@ -1844,6 +1892,39 @@ Describe 'gateway lane-drain gate' {
     $oc | Should Match 'rotation: gateway lane idle - proceeding'
     $oc | Should Match 'deferring \(keeping the current clean account\)'
     $oc | Should Match 'proceeding \(forced rotation\)'
+  }
+  It 'defers even a forced rotation while the direct CLI is mid-turn' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wait-LaneIdle(?s).*?\n\}').Value
+    $fn | Should Match "return 'direct-busy'"
+    $rot = [regex]::Match($oc, 'function Reset-WarpBlockWgcf(?s).*?\n\}').Value
+    $rot | Should Match "eq 'direct-busy'"
+    $rot | Should Match 'direct CLI mid-turn'
+  }
+  It 're-checks the direct CLI before every tunnel install' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wgcf-TestAccount(?s).*?\n\}').Value
+    $fn | Should Match 'Test-DirectCliBusy'
+    $fn | Should Match 'direct CLI mid-turn'
+    $fn | Should Match "Code = 'BUSY'"
+    # The guard must sit inside the per-attempt loop, not just at function entry.
+    $loop = [regex]::Match($fn, 'for \(\$attempt = 0;(?s).*?\n  \}').Value
+    $loop | Should Match 'Test-DirectCliBusy'
+  }
+  It 'treats BUSY as a defer signal in every Wgcf-TestAccount caller' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $busy = ([regex]::Matches($oc, "code -eq 'BUSY'")).Count
+    # pre-pass, serial scan, grow batch, audit
+    $busy | Should BeGreaterThan 2
+    $oc | Should Match "BUSY.*deferring"
+  }
+  It 'never resets WARP keys while the direct CLI is mid-turn' {
+    $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+    $warp = [regex]::Match($oc, 'function Reset-WarpBlock(?s).*?\n\}').Value
+    $warp | Should Match 'Test-DirectCliBusy'
+    $warp | Should Match 'direct CLI mid-turn'
+    $fb = [regex]::Match($oc, 'function Invoke-WgcfWithWarpKeyFallback(?s).*?\n\}').Value
+    $fb | Should Match 'Test-DirectCliBusy'
   }
   It 'exposes lane-state in the engine usage-free helper set' {
     $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
@@ -1907,8 +1988,8 @@ Describe 'supervisor lane gate' {
   }
   It 'defers a proactive WARP -> wgcf restore while the lane is busy' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
-    $sv | Should Match '(?s)function Restore-WgcfPrimary.*?Test-LaneIdleSupervisor.*?transition: Cloudflare WARP -> WGCF primary'
-    $sv | Should Match 'primary restore deferred: gateway lane is busy \(WARP stays up\)'
+    $sv | Should Match '(?s)function Test-LaneIdleSupervisorStable.*?transition: Cloudflare WARP -> WGCF primary'
+    $sv | Should Match 'not proven idle for two samples'
   }
   It 'does not gate the failure-driven fallback (only proactive restore)' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
@@ -1916,14 +1997,17 @@ Describe 'supervisor lane gate' {
     # wgcf -> WARP fallback must never wait on the lane. The lane check exists
     # only as the helper definition plus the single proactive-restore gate.
     $sv | Should Match '(?s)WARP fallback is connected but its egress probe failed; retrying.*?\(Restore-WgcfPrimary\)'
-    ([regex]::Matches($sv, 'Test-LaneIdleSupervisor')).Count | Should Be 2
+    ([regex]::Matches($sv, 'Test-LaneIdleSupervisorStable\)')).Count | Should Be 1
   }
   It 'keeps a missing WARP daemon from killing the supervisor' {
     $sv = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
     $sv | Should Match 'function Invoke-WarpCliRaw'
-    # One raw invocation, inside the helper; everything else goes through it.
-    ([regex]::Matches($sv, '& \$WarpCli --accept-tos')).Count | Should Be 1
-    $sv | Should Match '(?s)function Invoke-WarpCliRaw.*?ErrorActionPreference = ''Continue''.*?& \$WarpCli --accept-tos'
+    # Bounded process, not an unbounded `& warp-cli | Out-String`.
+    ([regex]::Matches($sv, '& \$WarpCli --accept-tos')).Count | Should Be 0
+    $fn = [regex]::Match($sv, 'function Invoke-WarpCliRaw(?s).*?\n\}').Value
+    $fn | Should Match 'Start-Process -FilePath \$WarpCli'
+    $fn | Should Match 'WaitForExit\(8000\)'
+    $fn | Should Match 'taskkill\.exe /T /F'
   }
 }
 
@@ -2165,12 +2249,15 @@ Describe 'panel free-usage rotation backoff' {
   function Save-FreeUsageLedger($l) {}
   function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
   function Log-FreeUsage([string]$s) { if ($script:FULog) { [void]$script:FULog.Add($s) } }
+  # The machine reads one clock seam; keep the wall clock in these tests.
+  function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   function Test-CleanAgentEgress {
     param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness)
     if ($SkipFreshness) { return [bool]$script:CleanBasics }
     return [bool]$script:CleanEgress
   }
   function Get-WgcfRotationEpoch { return [int64]$script:RotEpoch }
+  function Get-WgcfCleanCount { return [int]$script:WgcfCleanCount }
   function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
   function Test-EgressRecoveryActive { return $false }
   function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0, [switch]$Preempt) return $true }
@@ -2178,7 +2265,7 @@ Describe 'panel free-usage rotation backoff' {
   function Clear-FreeUsageYield {}
   function Run-Mgr {
     param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
-    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -eq 'wgcf-next') { [void]$script:RotateRequests.Add($Label) }
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
   }
   function Start-FreeUsageResume { param([string]$Dir, [string]$SessionId, [string]$Prompt) return $true }
   . ([scriptblock]::Create($fdefs))
@@ -2201,12 +2288,16 @@ Describe 'panel free-usage rotation backoff' {
     $script:FreeUsageRotateGapSec = 30
     $script:FreeUsageRotateGapCur = 30
     $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
     $script:FreeUsageRotateLastAt = [int64]0
     $script:FreeUsageRotateEpoch = [int64]-1
     $script:FreeUsageResumePrompt = 'x'
     $script:CleanBasics = $true
     $script:CleanEgress = $false
     $script:RotEpoch = [int64]1000
+    $script:WgcfCleanCount = 1
     $script:RotateRequests = New-Object System.Collections.ArrayList
     $script:FULog = New-Object System.Collections.ArrayList
     $script:Signal = [pscustomobject]@{
@@ -2269,12 +2360,15 @@ Describe 'panel free-usage priority preemption' {
   function Save-FreeUsageLedger($l) {}
   function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
   function Log-FreeUsage([string]$s) {}
+  # The machine reads one clock seam; keep the wall clock in these tests.
+  function Get-FreeUsageNow { return [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   function Test-CleanAgentEgress {
     param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness)
     if ($SkipFreshness) { return [bool]$script:CleanBasics }
     return [bool]$script:CleanEgress
   }
   function Get-WgcfRotationEpoch { return [int64]$script:RotEpoch }
+  function Get-WgcfCleanCount { return [int]$script:WgcfCleanCount }
   function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
   function Test-EgressRecoveryActive { return [bool]$script:GateActive }
   function Enter-EgressRecovery {
@@ -2286,7 +2380,7 @@ Describe 'panel free-usage priority preemption' {
   function Clear-FreeUsageYield {}
   function Run-Mgr {
     param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
-    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -eq 'wgcf-next') { [void]$script:RotateRequests.Add($Label) }
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
   }
   function Start-FreeUsageResume {
     param([string]$Dir, [string]$SessionId, [string]$Prompt)
@@ -2313,12 +2407,16 @@ Describe 'panel free-usage priority preemption' {
     $script:FreeUsageRotateGapSec = 30
     $script:FreeUsageRotateGapCur = 30
     $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
     $script:FreeUsageRotateLastAt = [int64]0
     $script:FreeUsageRotateEpoch = [int64]-1
     $script:FreeUsageResumePrompt = 'x'
     $script:CleanBasics = $true
     $script:CleanEgress = $false
     $script:RotEpoch = [int64]1000
+    $script:WgcfCleanCount = 1
     $script:GateActive = $false
     $script:RotateRequests = New-Object System.Collections.ArrayList
     $script:YieldMarks = New-Object System.Collections.ArrayList
@@ -2387,6 +2485,16 @@ Describe 'panel free-usage priority preemption' {
     $script:RotateRequests.Count | Should Be 1
     $script:ResumeCalls.Count | Should Be 0
   }
+  It 'falls back to warp-reset when no wgcf account is clean' {
+    # The wall keys on the WARP registration identity, so with an empty wgcf
+    # clean pool the ladder re-mints that identity instead of firing wgcf-next
+    # into the void (which only fed the backoff).
+    $script:WgcfCleanCount = 0
+    $script:Pending = @{ Cmd = 'autoscale'; Background = $true; Owner = 'sched'; Label = 'autoscale' }
+    Maybe-FreeUsageResume
+    $script:RotateRequests.Count | Should Be 1
+    $script:RotateRequests[0] | Should Match 'warp-reset'
+  }
   It 'does not resume a still-streaming error even when egress looks clean' {
     $script:CleanEgress = $true
     $script:Signal.AssistantAfter = 5
@@ -2405,6 +2513,541 @@ Describe 'panel free-usage priority preemption' {
   }
 }
 
+Describe 'panel free-usage reset-aware hold' {
+  # The free-model wall reports retryAfterMs (~20 h, the daily window). A fresh
+  # identity/64 clears it, so a few rotations are worth trying; past the budget
+  # the wall is a clock, and the machine must wait for the reported reset and
+  # resume by itself instead of churning registration resets into the hourly cap.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $htok = $null; $herr = $null
+  $hast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$htok, [ref]$herr)
+  $hdefs = ($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Maybe-FreeUsageResume', 'Get-FreeUsagePendingClass', 'Test-WarpResetSince') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+
+  function Get-FreeUsageSignals {
+    param([string]$DbPath, [int64]$SinceMs = 0)
+    return @($script:Signal)
+  }
+  function Read-FreeUsageLedger { return $script:FULedger }
+  function Save-FreeUsageLedger($l) { $script:SavedLedger = $l }
+  function Add-FreeUsageObservation { param($Ledger, $Signal, $Now) return $false }
+  function Log-FreeUsage([string]$s) { if ($null -ne $script:FULog) { [void]$script:FULog.Add($s) } }
+  function Get-FreeUsageNow { return [int64]$script:FUClock }
+  function Test-CleanAgentEgress {
+    param([int64]$ErrorTsMs = 0, [switch]$SkipFreshness, [switch]$IgnoreIdle)
+    if ($SkipFreshness) { return $true }
+    return $false
+  }
+  function Get-WgcfRotationEpoch { return [int64]0 }
+  function Get-WgcfCleanCount { return 0 }
+  function Get-SelectedModel { return 'deepseek-v4.1-flash-free' }
+  function Test-EgressRecoveryActive { return $false }
+  function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0, [switch]$Preempt) return $true }
+  function Set-FreeUsageYield {}
+  function Clear-FreeUsageYield {}
+  function Run-Mgr {
+    param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
+    if ($CmdArgs.Count -gt 0 -and [string]$CmdArgs[0] -in @('wgcf-next', 'warp-reset')) { [void]$script:RotateRequests.Add($Label) }
+  }
+  function Start-FreeUsageResume {
+    param([string]$Dir, [string]$SessionId, [string]$Prompt)
+    [void]$script:ResumeCalls.Add($SessionId)
+    return $true
+  }
+  . ([scriptblock]::Create($hdefs))
+
+  BeforeEach {
+    $script:RealTestRoot = $root
+    $script:FUClock = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:FreeUsageResumeOn = $true
+    $script:FreeUsageBusy = $false
+    $script:Pending = $null
+    $script:RcState = $null
+    $script:ResumeWgcfPending = $false
+    $script:BootRetryUntil = 0
+    $script:FreeUsageLastScan = 0
+    $script:MgrQueue = New-Object System.Collections.ArrayList
+    $script:FreeUsageScanSec = 10
+    $script:FreeUsageSignalMaxAgeSec = 1800
+    $script:FreeUsageGraceSec = 20
+    $script:FreeUsageAttemptCap = 3
+    $script:FreeUsageCooldownSec = 60
+    $script:FreeUsageChainResetSec = 300
+    $script:FreeUsageRotateGapSec = 30
+    $script:FreeUsageRotateGapCur = 30
+    $script:FreeUsageRotateBackoffMaxSec = 300
+    $script:FreeUsageRotateAttemptCap = 3
+    $script:FreeUsageResetSlackSec = 60
+    $script:FreeUsageResumeStartCapSec = 1800
+    $script:FreeUsageRotateLastAt = [int64]0
+    $script:FreeUsageRotateEpoch = [int64]-1
+    $script:FreeUsageResumePrompt = 'x'
+    $script:RotateRequests = New-Object System.Collections.ArrayList
+    $script:ResumeCalls = New-Object System.Collections.ArrayList
+    $script:FULog = New-Object System.Collections.ArrayList
+    $script:FULedger = @{ version = 1; sessions = @{}; observed = @{}; rotations = @{} }
+    $script:SavedLedger = $null
+    $script:Root = $TestDrive
+    $errMs = ([int64]$script:FUClock * 1000) - 60000
+    $script:Signal = [pscustomobject]@{
+      SessionId = 'ses_x'; MessageId = 'm1'; Archived = $false; ParentId = ''
+      ErrorStatus = 429; HasRetry = $false; LastAssistantRetry = $false
+      Directory = $TestDrive
+      ErrorTsMs = $errMs
+      RetryAfterMs = [int64]70000000
+      ResetAtMs = ($errMs + [int64]70000000)
+      AssistantAfter = 0; LastAssistantErrorType = ''; LastAssistantBlock = $false
+      NewestSeq = 2; Seq = 2; NewestType = 'idle'; UserAfter = 0; ErrorCount = 1
+    }
+  }
+
+  AfterEach {
+    # The hold tests point $script:Root at $TestDrive; give the repo root back
+    # so later Describes keep reading the real panel source.
+    $script:Root = $script:RealTestRoot
+    $root = $script:RealTestRoot
+  }
+
+  It 'spends at most three rotations, then holds for the reported window' {
+    for ($i = 0; $i -lt 5; $i++) {
+      $script:FreeUsageLastScan = 0
+      # 300s steps: past every backoff gap, inside the signal age window
+      $script:FUClock = [int64]$script:FUClock + 300
+      Maybe-FreeUsageResume
+    }
+    $script:RotateRequests.Count | Should Be 3
+    (@($script:FULog) | Where-Object { $_ -match 'rotation budget spent' }).Count | Should BeGreaterThan 0
+    $script:ResumeCalls.Count | Should Be 0
+    # The hold is recorded on the session so the window opening is acted on
+    # after the error has aged out of the 30-minute scan window.
+    $script:SavedLedger.sessions['ses_x'].holdUntil | Should BeGreaterThan 0
+    $script:SavedLedger.sessions['ses_x'].holdErrSec | Should BeGreaterThan 0
+  }
+
+  It 'resumes by itself once the reported window opens' {
+    # The error is ~20 h old here - far outside the normal scan window - so
+    # only the recorded hold can bring this session back. ResetAtMs puts the
+    # reported window just past (holdUntil = resetSec + 60s slack).
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal.ErrorTsMs = ([int64]$errSec * 1000)
+    $script:Signal.ResetAtMs = ([int64]($script:FUClock - 70) * 1000)
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 1; lastAttemptAt = [int64]$errSec; errorCountSeen = 1
+      lastOutcome = 'resuming'; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    $script:RotateRequests.Count | Should Be 0
+    $script:ResumeCalls.Count | Should Be 1
+    $script:ResumeCalls[0] | Should Be 'ses_x'
+  }
+
+  It 'a fresh window never overrides a newer user turn' {
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal.ErrorTsMs = ([int64]$errSec * 1000)
+    $script:Signal.ResetAtMs = ([int64]($script:FUClock - 70) * 1000)
+    $script:Signal.UserAfter = 1
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 1
+      lastOutcome = ''; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    $script:ResumeCalls.Count | Should Be 0
+  }
+
+  It 'releases a hold whose session has left the db after two misses' {
+    $errSec = [int64]$script:FUClock - 70000
+    $script:Signal = @()  # nothing in the db at all
+    $script:FULedger.sessions['ses_x'] = @{
+      attempts = 1; lastAttemptAt = [int64]$errSec; errorCountSeen = 1
+      lastOutcome = 'resuming'; resolved = $false
+      holdUntil = [int64]($script:FUClock - 10); holdLoggedAt = [int64]0; holdErrSec = [int64]$errSec
+    }
+    Maybe-FreeUsageResume
+    # First miss only stamps it.
+    $script:FULedger.sessions['ses_x'].holdUntil | Should BeGreaterThan 0
+    $script:FULedger.sessions['ses_x'].holdLoggedAt | Should Be ([int64]$script:FUClock)
+    # A second miss 30s later releases the hold.
+    $script:FUClock = [int64]$script:FUClock + 40
+    $script:FreeUsageLastScan = 0
+    Maybe-FreeUsageResume
+    $script:FULedger.sessions['ses_x'].holdUntil | Should Be 0
+  }
+
+  It 'the warp reset ledger proves the lane moved past the failure' {
+    $errSec = [int64]$script:FUClock - 60
+    $resetFile = Join-Path $TestDrive 'warp-reset-state.json'
+    # Only a successful reset AFTER the failure counts.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @(
+        [pscustomobject]@{ ts = $errSec - 30; ok = $false },
+        [pscustomobject]@{ ts = $errSec + 30; ok = $true }
+      )), (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $true
+    # A failed reset proves nothing.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @([pscustomobject]@{ ts = $errSec + 30; ok = $false })),
+      (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $false
+    # Nor does one that predates the failure.
+    [IO.File]::WriteAllText($resetFile, (
+      ConvertTo-Json -Compress -InputObject @([pscustomobject]@{ ts = $errSec - 30; ok = $true })),
+      (New-Object System.Text.UTF8Encoding($false)))
+    (Test-WarpResetSince ([int64]$errSec * 1000)) | Should Be $false
+  }
+}
+
+Describe 'WARP / wgcf lane handoff' {
+  $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+  $fo = Get-Content -LiteralPath (Join-Path $root 'warp-failover.ps1') -Raw
+  $gui = Get-Content -LiteralPath (Join-Path $root 'oc-unlimited-gui.ps1') -Raw
+  $htok = $null; $herr = $null
+  $hast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'oc2api.ps1'), [ref]$htok, [ref]$herr)
+  $hdefs = ($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-WgcfLaneMarker', 'Set-WgcfLaneMarker', 'Read-WarpDesired', 'Save-WarpDesired') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($hdefs))
+  function Get-WgcfLaneMarkerPath { return $script:HMarker }
+  function Get-WarpDesiredPath { return $script:HDesired }
+  function Invoke-WarpCliBounded { param([string[]]$CliArgs, [int]$TimeoutSec = 8) return "(user set)`tMode: Warp" }
+
+  BeforeEach {
+    $dir = Join-Path $TestDrive ('handoff-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $script:HMarker = Join-Path $dir 'wgcf-lane.json'
+    $script:HDesired = Join-Path $dir 'warp-desired.json'
+  }
+
+  It 'stores and clears the wgcf hold marker with the WARP config' {
+    (Read-WgcfLaneMarker) | Should Be $null
+    Set-WgcfLaneMarker -Enabled -WarpConfig @{ mode = 'Warp' }
+    $m = Read-WgcfLaneMarker
+    $m.enabled | Should Be $true
+    $m.warp.mode | Should Be 'Warp'
+    Set-WgcfLaneMarker -Enabled:$false
+    (Read-WgcfLaneMarker).enabled | Should Be $false
+  }
+  It 'captures the current WARP mode for replay on reconnect' {
+    $d = Save-WarpDesired
+    $d.mode | Should Be 'Warp'
+    (Read-WarpDesired).mode | Should Be 'Warp'
+  }
+  It 'stops the WARP service before wgcf and holds the supervisor off' {
+    $oc | Should Match 'Stop-CloudflareWarpService'
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$true'
+    $fo | Should Match 'function Test-WgcfLaneActive'
+    $fo | Should Match 'wgcf lane active; route supervisor leaving WARP stopped'
+    $fo | Should Match 'if \(Test-WgcfLaneActive\) \{'
+  }
+  It 'replays the saved WARP config on connect and clears the hold' {
+    $oc | Should Match 'Connect-WarpSystemLane'
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$false'
+    $oc | Should Match 'replayed WARP mode'
+    $oc | Should Match '\$desired = \(Read-WarpDesired\)\.mode'
+  }
+  It 'restores WARP when the wgcf handoff fails' {
+    $oc | Should Match 'if \(-not \$ok\) \{'
+    $oc | Should Match 'lane handoff: wgcf failed - restoring WARP'
+  }
+  It 'bounds the hold and checks tunnel liveness in the supervisor' {
+    $oc | Should Match 'expiresAt = \[int64\]\$ExpiresAt'
+    $oc | Should Match '\+ 3600'
+    $fo | Should Match '\$j.expiresAt'
+    $fo | Should Match 'Get-WgcfService'
+  }
+  It 'does not leave app-lane state behind on a system takeover' {
+    $oc | Should Match 'if \(Read-AppLaneState\) \{ \[void\]\(Stop-WgcfAppLane\)' 
+    $oc | Should Match 'Set-WgcfLaneMarker -Enabled:\$false'
+  }
+  It 'uses two idle samples and preserves proxy state across restores' {
+    $fo | Should Match 'function Test-LaneIdleSupervisorStable'
+    $fo | Should Match 'LaneIdleStreakSupervisor\+\+'
+    $fo | Should Match 'Test-LaneIdleSupervisorStable\)\)'
+    $oc | Should Match '\[string\]\$ProxyFile = '''''
+    $oc | Should Match 'snap\.proxyfile'
+    $oc | Should Match '\$baseSnap = '
+    $gui | Should Match 'StartupShowGuard'
+    $gui | Should Match 'IsWindowVisible\(\$handle\)'
+  }
+
+  It 'rotates the lane that actually owns egress and skips when none does' {
+    $oc | Should Match 'function Test-AppLaneOwnsEgress'
+    $oc | Should Match 'function Test-SystemWgcfOwnsEgress'
+    $oc | Should Match "return 'none'"
+    $oc | Should Match '\$scope = Get-RotationScope'
+    $oc | Should Match 'rotation skipped: app-only scope but no lane owns the gateway egress'
+    ([regex]::Matches($oc, '\$scope = Get-RotationScope')).Count | Should BeGreaterThan 1
+  }
+
+  It 'treats a connected system WARP client on a direct gateway proxy as an owned egress lane' {
+    $oc | Should Match 'function Test-SystemWarpOwnsEgress'
+    $oc | Should Match 'Status update:\\s\*Connected'
+    $oc | Should Match 'function Get-RotationScope(?s).{0,400}Test-SystemWarpOwnsEgress'
+  }
+
+  It 'keeps app-only dispatch reachable and guards the system rotations' {
+    $oc | Should Match '\$appOnly = @\(\$rest'
+    $oc | Should Match 'and -not \$appOnly'
+    $oc | Should Match "'warp-reset', 'wgcf-use'"
+    $oc | Should Match 'if \(Test-AppOnlyLane\) \{' 
+    $oc | Should Match 'Invoke-AppOnlyWgcfRotation -Model \$am'
+  }
+}
+
+Describe 'panel learned quota' {
+  # The upstream never publishes the daily message cap. A wall carries
+  # retryAfterMs; correlating it with the message ledger yields an observed
+  # cap and reset time. Extract the real functions; all paths are temp files.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $qtok = $null; $qerr = $null
+  $qast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$qtok, [ref]$qerr)
+  $qdefs = ($qast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-QuotaLearn', 'Save-QuotaLearn', 'Get-LedgerSuccess', 'Record-QuotaWall', 'Get-QuotaForecast', 'Read-MessageLedger') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($qdefs))
+
+  BeforeEach {
+    $script:QDir = Join-Path $TestDrive ('quota-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:QDir -Force | Out-Null
+    $script:QLedger = Join-Path $script:QDir 'ledger.jsonl'
+    $script:QLearn = Join-Path $script:QDir 'learn.json'
+    $script:QNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:QErrMs = $script:QNow * 1000 - (3600 * 1000)
+    $script:QRetry = 20 * 3600 * 1000
+    $rows = @(
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 7200).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 6; success = 3; errors = 3 }),
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 3600).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 4; success = 2; errors = 2 }),
+      ([pscustomobject]@{ minute = [DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 25 * 3600).ToString('yyyy-MM-ddTHH:mm:ssZ'); total = 9; success = 9; errors = 0 })
+    )
+    [IO.File]::WriteAllText($script:QLedger, (($rows | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $script:QuotaLearnWindowSec = 86400
+  }
+
+  It 'learns the cap from ledger success inside the observed window' {
+    (Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn) | Should Be $true
+    $e = (Read-QuotaLearn $script:QLearn)['account_1']
+    $e.cap | Should Be 5
+    $e.samples | Should Be 1
+    $e.resetAtMs | Should Be ($script:QErrMs + $script:QRetry)
+    # Same error row on the next 10s scan must not inflate the sample.
+    (Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now ($script:QNow + 10) -LedgerPath $script:QLedger -Path $script:QLearn) | Should Be $false
+    (Read-QuotaLearn $script:QLearn)['account_1'].samples | Should Be 1
+  }
+
+  It 'forecasts used/cap in the live window and advances past an old reset' {
+    [void](Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn)
+    $f = Get-QuotaForecast -Identity 'account_1' -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn
+    $f.learned | Should Be $true
+    $f.cap | Should Be 5
+    $f.used | Should Be 5
+    $f.pct | Should Be 100
+    # A day later the learned window has rolled over: nothing spent yet.
+    $f2 = Get-QuotaForecast -Identity 'account_1' -Now ($script:QNow + 86400) -LedgerPath $script:QLedger -Path $script:QLearn
+    $f2.used | Should Be 0
+    $f2.resetAtMs | Should BeGreaterThan (($script:QNow + 86400) * 1000)
+  }
+
+  It 'bounds the learned table and ignores unknowns' {
+    $f = Get-QuotaForecast -Identity 'nobody' -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn
+    $f.learned | Should Be $false
+    $rows = @{}
+    for ($i = 0; $i -lt 40; $i++) {
+      $rows[('account_' + $i)] = @{ cap = 10; resetAtMs = 0; samples = 1; observedAt = $i; lastErrMs = 0 }
+    }
+    Save-QuotaLearn -Rows $rows -Path $script:QLearn -Now $script:QNow
+    (Read-QuotaLearn $script:QLearn).Count | Should Be 32
+  }
+
+  It 'scopes ledger usage to the identity that walled' {
+    $nowMs = $script:QNow * 1000
+    $rows = @{
+      'a' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 60).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 4; total = 4; errors = 0; identity = 'account_A' }
+      'b' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 30).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 9; total = 9; errors = 0; identity = 'account_B' }
+      'c' = @{ minute = ([DateTimeOffset]::FromUnixTimeSeconds($script:QNow - 20).ToString('yyyy-MM-ddTHH:mm:ssZ')); success = 2; total = 2; errors = 0 }
+    }
+    (Get-LedgerSuccess -FromMs ($nowMs - 3600000) -ToMs $nowMs -Rows $rows -Identity 'account_A') | Should Be 6
+    (Get-LedgerSuccess -FromMs ($nowMs - 3600000) -ToMs $nowMs -Rows $rows -Identity 'account_B') | Should Be 11
+  }
+
+  It 'persists the learned reset window with the cap' {
+    [void](Record-QuotaWall -Identity 'account_1' -ErrorTsMs $script:QErrMs -RetryAfterMs $script:QRetry -Now $script:QNow -LedgerPath $script:QLedger -Path $script:QLearn)
+    (Read-QuotaLearn $script:QLearn)['account_1'].windowSec | Should Be 86400
+  }
+
+  It 'is wired into wall detection, pre-warm and the status readout' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Match 'Record-QuotaWall -Identity \$ident -ErrorTsMs \$blockSig\.ErrorTsMs'
+    $gui | Should Match '\$quotaWarm = \(-not \$script:WgcfReactiveOnly\) -and \$fc -and \$fc\.learned'
+    $gui | Should Match 'elseif \(\$quotaWarm\) \{'
+    $gui | Should Match 'learned message budget \{0\}% \(\{1\}/\{2\}\)'
+    $gui | Should Match 'WgcfIdleStreak -lt 2'
+    $gui | Should Match 'budget \{0\}/\{1\}'
+  }
+
+  It 'does not rotate on a fixed token count' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Not Match '\$script:WgcfTokThreshold'
+    $gui | Should Not Match '\$u\.tokens -ge'
+    $gui | Should Not Match '\$tok70'
+    $gui | Should Not Match '170k tokens'
+    $gui | Should Match '\$epoch -gt 0 -and \(\$now - \$epoch\) -ge \$script:WgcfMaxAgeSec'
+    $gui | Should Match '\$age70 = \[int64\]\[Math\]::Floor\(\$script:WgcfMaxAgeSec \* 0\.70\)'
+  }
+}
+
+Describe 'app-only lane scope' {
+  $oc = Get-Content -LiteralPath (Join-Path $root 'oc2api.ps1') -Raw
+  $etok = $null; $eerr = $null
+  $east = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'oc2api.ps1'), [ref]$etok, [ref]$eerr)
+  $edefs = ($east.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { $_.Name -eq 'Test-AppOnlyLane' } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  . ([scriptblock]::Create($edefs))
+
+  BeforeEach { $script:AppOnlyLanes = $true; Remove-Item Env:OC_LANE_SCOPE -ErrorAction SilentlyContinue }
+  AfterEach { Remove-Item Env:OC_LANE_SCOPE -ErrorAction SilentlyContinue }
+
+  It 'defaults to app-only scope' {
+    (Test-AppOnlyLane) | Should Be $true
+  }
+  It 'honours the explicit system and app overrides' {
+    $env:OC_LANE_SCOPE = 'system'
+    (Test-AppOnlyLane) | Should Be $false
+    $env:OC_LANE_SCOPE = 'app'
+    (Test-AppOnlyLane) | Should Be $true
+  }
+  It 'wires the -SystemImpact opt-in into lane-connect and usque-pool' {
+    $oc | Should Match 'Connect-DirectLane -Lane \$lane -SystemImpact:\$sys'
+    $oc | Should Match 'usque-pool needs the CloudflareWARP service stopped'
+    $oc | Should Match 'Test-AppOnlyLane.*-not \$sys'
+  }
+  It 'app-only wgcf uses loopback wireproxy and never installs a system tunnel' {
+    $oc | Should Match 'Start-WgcfAppLane -Account \$acct -Model \$Model'
+    $oc | Should Match "\`$proxy = 'http://127\.0\.0\.1:' \+ \`$port"
+    $oc | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$proxy\)'
+    $oc | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$restore\.proxies\)'
+    $oc | Should Match 'Stop-Process -Id \$proc\.Id -Force'
+  }
+  It 'app-only warp binds the gateway to the WARP client proxy' {
+    $oc | Should Match 'socks5h://127\.0\.0\.1:40000'
+    $oc | Should Match "'mode', 'proxy'"
+  }
+  It 'exposes lane-app-stop to restore the original proxy list' {
+    $oc | Should Match "'lane-app-stop' \{"
+    $oc | Should Match 'Stop-WgcfAppLane'
+  }
+  It 'adopts proxy changes with a hot reload before any restart' {
+    $oc | Should Match '/api/config/reload'
+    $oc | Should Match 'X-CSRF-Token'
+    $oc | Should Match 'function Apply-GatewayProxies'
+    $oc | Should Match 'Invoke-GatewayConfigReload -ConfigPath \$ConfigPath'
+    $oc | Should Match 'Restart-GatewayForProxies -Wanted @\(\$ProxyLines\)\.Count'
+  }
+  It 'routes automatic rotations through the app-only path' {
+    $oc | Should Match "'wgcf-next' \{(?s).{0,400}\$scope = Get-RotationScope"
+    $oc | Should Match "'wgcf-fresh'  \{(?s).{0,400}\$scope = Get-RotationScope"
+    $oc | Should Match "'warp-reset' \{(?s).{0,400}\$scope = Get-RotationScope"
+    $oc | Should Match 'Invoke-AppOnlyWgcfRotation -Model \$am'
+    $oc | Should Match 'Invoke-WgcfParallelWave -Accounts \$pool -Model \$Model'
+    $oc | Should Match 'Auto-ScaleWarpPool -Model \$Model -Force'
+  }
+  It 'treats a live loopback lane as clean in the free-usage gate' {
+    $gui = Get-Content -LiteralPath (Join-Path $root 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match 'function Test-AppLaneEgress'
+    $gui | Should Match 'Test-AppLaneEgress -ErrorTsMs \$ErrorTsMs'
+    $gui | Should Match 'wgcf-accounts\\app-lane\.json'
+  }
+}
+
+Describe 'panel message ledger' {
+  # The free wall counts messages per day. The gateway's rolling monitor only
+  # keeps an hour and its log rotates on restart, so the panel folds the
+  # per-minute buckets into a durable JSONL file. Extract the real functions;
+  # no gateway, no HTTP and no live lane state is touched.
+  $guiPath = Join-Path $root 'oc-unlimited-gui.ps1'
+  $mtok = $null; $merr = $null
+  $mast = [System.Management.Automation.Language.Parser]::ParseFile($guiPath, [ref]$mtok, [ref]$merr)
+  $mdefs = ($mast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { @('Read-MessageLedger', 'Get-MessagesToday', 'Update-MessageLedgerFromMonitor', 'Get-QuotaIdentity') -contains $_.Name } |
+    ForEach-Object { $_.Extent.Text }) -join "`n`n"
+  function Log { param([string]$m) }
+  function Read-WgcfState { return [pscustomobject]@{ active = 'account_1'; method = 'wireguard'; updated = 1 } }
+  . ([scriptblock]::Create($mdefs))
+
+  BeforeEach {
+    $script:MLPath = Join-Path $TestDrive ('msgs-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+    $script:MessageLedgerLastAt = [int64]0
+    $script:MessageLedgerToday = $null
+    $script:MLNow = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:MLMinute = [DateTimeOffset]::FromUnixTimeSeconds($script:MLNow).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  }
+
+  It 'merges minute buckets and keeps the high-water values' {
+    $seed = [pscustomobject]@{ minute = $script:MLMinute; total = 3; success = 1; errors = 2 } |
+      ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($script:MLPath, $seed, (New-Object System.Text.UTF8Encoding($false)))
+    $prevSec = [int64]$script:MLNow - 60
+    $prevMinute = [DateTimeOffset]::FromUnixTimeSeconds($prevSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $m = @{ minutes = @(
+      [pscustomobject]@{ minute = $script:MLMinute; total = 2; success = 1; errors = 1 },
+      [pscustomobject]@{ minute = $prevMinute; total = 5; success = 4; errors = 1 }
+    ) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $rows = Read-MessageLedger $script:MLPath
+    $rows.Count | Should Be 2
+    $rows[$script:MLMinute].total | Should Be 3
+    $rows[$script:MLMinute].errors | Should Be 2
+    $script:MessageLedgerToday.total | Should Be 8
+    $script:MessageLedgerToday.success | Should Be 5
+  }
+
+  It 'a repeated read of the same minute never duplicates a row' {
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 2; success = 1; errors = 1 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $script:MessageLedgerLastAt = [int64]0
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    (Read-MessageLedger $script:MLPath).Count | Should Be 1
+  }
+
+  It 'counts only local-today rows and drops rows older than two days' {
+    $oldSec = [int64]$script:MLNow - (3 * 86400)
+    $yesSec = [int64]$script:MLNow - 86400
+    $old = [DateTimeOffset]::FromUnixTimeSeconds($oldSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $yest = [DateTimeOffset]::FromUnixTimeSeconds($yesSec).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $lines = @(
+      ([pscustomobject]@{ minute = $script:MLMinute; total = 4; success = 3; errors = 1 } | ConvertTo-Json -Compress),
+      ([pscustomobject]@{ minute = $yest; total = 9; success = 9; errors = 0 } | ConvertTo-Json -Compress),
+      ([pscustomobject]@{ minute = $old; total = 7; success = 7; errors = 0 } | ConvertTo-Json -Compress)
+    )
+    [IO.File]::WriteAllText($script:MLPath, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $today = Get-MessagesToday -Rows (Read-MessageLedger $script:MLPath) -Now $script:MLNow
+    $today.total | Should Be 4
+    $today.success | Should Be 3
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 4; success = 3; errors = 1 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    (Read-MessageLedger $script:MLPath).Count | Should Be 2
+  }
+
+  It 'the 30s gap avoids a monitor read on every status tick' {
+    $before = $script:MessageLedgerLastAt
+    $m = @{ minutes = @([pscustomobject]@{ minute = $script:MLMinute; total = 1; success = 1; errors = 0 }) }
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now $script:MLNow)
+    $script:MessageLedgerLastAt | Should Be $script:MLNow
+    [void](Update-MessageLedgerFromMonitor -Metrics $m -Path $script:MLPath -Now ($script:MLNow + 5))
+    $script:MessageLedgerLastAt | Should Be $script:MLNow
+    (Test-Path -LiteralPath $script:MLPath) | Should Be $true
+  }
+
+  It 'is wired into the status readout and survives a restart' {
+    $gui = Get-Content -LiteralPath $guiPath -Raw
+    $gui | Should Match 'wgcf-accounts\\message-ledger\.jsonl'
+    $gui | Should Match 'today \{0\} ok'
+    $gui | Should Match 'Update-MessageLedgerFromMonitor -Metrics \$mm'
+    $gui | Should Match '\$j\.metrics\.series'
+  }
+}
+
 Describe 'rotation parallel pre-scan' {
   # Reset-WarpBlockWgcf lives in the engine, so extract its real body and drive it
   # with stubbed OS/tunnel/probe surface. The assertion is ordering: a block the
@@ -2418,6 +3061,7 @@ Describe 'rotation parallel pre-scan' {
     ForEach-Object { $_.Extent.Text }) -join "`n`n"
 
   function Test-Wgcf { return $true }
+  function Ensure-AppOnlyWarpMode { return $true }
   function Get-WgcfActivationMode { return 'wireguard' }
   function Test-Elevated { return $true }
   function Enter-WgcfTunnelLock { param([int]$TimeoutMs, [string]$Label, [switch]$Quiet) return $true }
@@ -2570,6 +3214,9 @@ Describe 'egress recovery gate' {
   }
   function Get-WgcfCleanCount { return [int]$script:CleanCount }
   function Get-GuiEgressPrefix { return [string]$script:Prefix }
+  # System WARP lane proof: these tests exercise the wgcf path, so the reset
+  # ledger never proves anything unless a test turns it on.
+  function Test-WarpResetSince { param([int64]$SinceMs) return [bool]$script:WarpResetOk }
   function Test-EgressRecoveryActive { return $false }
   function Enter-EgressRecovery { param([string]$Owner = 'free-usage', [int64]$ErrorTsMs = 0) return $true }
   function Test-Elevated { return $false }
@@ -2608,6 +3255,7 @@ Describe 'egress recovery gate' {
     $script:CleanCount = 5
     $script:Prefix = 'bad::/64'
     $script:Root = $TestDrive
+    $script:WarpResetOk = $false
     $script:WgcfStateFile = Join-Path $TestDrive 'state.json'
     Set-Content -LiteralPath $script:WgcfStateFile -Encoding ASCII -Value '{"active":"account_388","method":"wireguard","updated":100}'
   }
@@ -2746,7 +3394,8 @@ Describe 'egress recovery gate' {
     $gui.Contains("wgcf-audit', [string]`$batch) (`"audit wgcf pool ({0} clean, target {1})`" -f `$clean, `$script:WgcfCleanTarget) -Background -Owner 'sched'") | Should Be $true
     $gui.Contains("Run-Mgr @('autoscale') 'autoscale wgcf pool' -Background -Owner 'sched'") | Should Be $true
     $gui.Contains("wgcf-next', `$m) ('scheduler: wgcf-next ({0})' -f `$why) -Background -Owner 'sched'") | Should Be $true
-    $gui.Contains("wgcf-next', `$m) 'free-usage: rotate for clean block' -Background -Owner 'free-usage'") | Should Be $true
+    $gui.Contains("`$rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }") | Should Be $true
+    $gui.Contains("Run-Mgr @(`$rotCmd, `$m) (`"free-usage: rotate for clean block ({0} via {1})`" -f `$m, `$rotCmd) -Background -Owner 'free-usage'") | Should Be $true
     $gui | Should Match '(?s)\$statusTimer\.Add_Tick\(\{.*?Advance-EgressRecovery'
     $gui | Should Match '(?s)function Run-Mgr \{.*?Test-EgressRecoveryAllows.*?if \(\$script:Pending\)'
   }
@@ -3473,6 +4122,9 @@ Describe 'gateway stop reports failure instead of faking success' {
   It 'runs stop and restart elevated in the panel' {
     $gui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc-unlimited-gui.ps1'))
     $gui | Should Match "(?s)function Test-AdminCommand.*?'usque-pool', 'usque-stop', 'stop', 'restart'"
+    # The Connect button installs a WireGuard tunnel / reconnects WARP, so it
+    # must run High like the other lane controls.
+    $gui | Should Match "(?s)function Test-AdminCommand.*?'lane-connect'"
   }
 }
 
@@ -3582,9 +4234,9 @@ Describe 'Usque transport selection' {
     (@(Get-UsqueExitModeChain -Mode 'bogus') -join ',') | Should Be 'http2'
   }
 
-  It 'defaults the lane to l4 and exposes usque-mode' {
+  It 'defaults the lane to http2 and exposes usque-mode' {
     $oc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\oc2api.ps1'))
-    $oc | Should Match "UsqueExitMode = 'l4'"
+    $oc | Should Match "UsqueExitMode = 'http2'"
     $oc | Should Match "'usque-mode'"
     $oc | Should Match 'usque-mode <l4\|http2>'
   }
@@ -4166,37 +4818,1044 @@ Describe 'Usque hard kill and gateway proxy verification (v1.12.5)' {
     $oc = Get-Content -LiteralPath (Get-Command Restart-GatewayForProxies).ScriptBlock.File -Raw
     $oc | Should Match 'if \(-not \(Stop-Gateway\)\) \{ return \$false \}'
     $oc | Should Match 'if \(\$total -ge \$Wanted\) \{ return \$true \}'
-    $oc | Should Match 'a stale process may still hold port 8080'
+    $oc | Should Match 'a stale process may still hold port 8090'
   }
-  It 'appends and refreshes proxies only through the verifying restart' {
+  It 'appends and refreshes proxies through the hot-reload path' {
     $ocAppend = Get-Content -LiteralPath (Get-Command Add-UsqueExit).ScriptBlock.File -Raw
-    $ocAppend | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
-    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
-    $ocMaint | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
-    # The body of Add-UsqueExit must not stop the gateway without verifying it
-    # came back: ScriptBlock.File is the whole file, so scope the check to the
-    # function text instead of grepping the source globally.
+    # Scope to the function body: a restart in Add-UsqueExit truncates in-flight
+    # streams, so the append must adopt the list via the verified hot reload.
     $body = [regex]::Match($ocAppend, '(?s)function Add-UsqueExit \{.*?\n\}').Value
     $body.Length | Should BeGreaterThan 200
+    $body | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$lines\)'
+    $body | Should Not Match 'Restart-GatewayForProxies'
     $body | Should Not Match 'Stop-Gateway \| Out-Null'
+    $ocMaint = Get-Content -LiteralPath (Get-Command Invoke-UsqueMaintain).ScriptBlock.File -Raw
+    $ocMaint | Should Match 'Apply-GatewayProxies -ProxyLines'
   }
-  It 'retires duplicates and stops the lane through the verifying restart' {
+  It 'retires duplicates and stops the lane through the hot-reload path' {
     $ocDedupe = Get-Content -LiteralPath (Get-Command Remove-UsqueDuplicateExits).ScriptBlock.File -Raw
     $dedupeBody = [regex]::Match($ocDedupe, '(?s)function Remove-UsqueDuplicateExits \{.*?\n\}').Value
     $dedupeBody.Length | Should BeGreaterThan 200
-    $dedupeBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$lines\)\.Count'
+    $dedupeBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$lines\)'
     $ocStop = Get-Content -LiteralPath (Get-Command Stop-UsquePool).ScriptBlock.File -Raw
     $stopBody = [regex]::Match($ocStop, '(?s)function Stop-UsquePool \{.*?\n\}').Value
     $stopBody.Length | Should BeGreaterThan 200
+    $stopBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$state\.prev\.proxies\)'
     $stopBody | Should Match 'Restart-GatewayForProxies -Wanted \$wanted'
     $stopBody | Should Match 'gateway did not come back on the restored proxy list'
   }
-  It 'builds the pool through the verifying restart' {
+  It 'builds the pool through the hot-reload path' {
     $ocPool = Get-Content -LiteralPath (Get-Command Start-UsquePool).ScriptBlock.File -Raw
     $poolBody = [regex]::Match($ocPool, '(?s)function Start-UsquePool \{.*?\n\}').Value
     $poolBody.Length | Should BeGreaterThan 200
-    $poolBody | Should Match 'Restart-GatewayForProxies -Wanted @\(\$proxyLines\)\.Count'
+    $poolBody | Should Match 'Apply-GatewayProxies -ProxyLines @\(\$proxyLines\)'
     $poolBody | Should Match "gateway did not adopt the usque proxies"
+  }
+}
+
+# --- honesty + breaker regressions -------------------------------------------
+# These assert real behavior. Each one failed before its fix landed.
+
+Describe 'Get-RoutedQuietSeconds' {
+  It 'does not claim a day of quiet when a routed request fell outside the tail window' {
+    $saved = $logFile
+    try {
+      $f = Join-Path $TestDrive 'quiet-window.log'
+      $stamp = (Get-Date).ToUniversalTime().ToString('o')
+      $lines = New-Object System.Collections.Generic.List[string]
+      [void]$lines.Add(('{{"time":"{0}","event":"request_routed"}}' -f $stamp))
+      for ($i = 0; $i -lt 450; $i++) { [void]$lines.Add(('{{"time":"{0}","event":"other"}}' -f $stamp)) }
+      [IO.File]::WriteAllLines($f, $lines)
+      $logFile = $f
+      $q = Get-RoutedQuietSeconds
+      $q | Should BeLessThan 60
+    } finally { $logFile = $saved }
+  }
+  It 'still reports a day of quiet when no log exists at all' {
+    $saved = $logFile
+    try { $logFile = (Join-Path $TestDrive 'no-such.log'); Get-RoutedQuietSeconds | Should Be 86400 }
+    finally { $logFile = $saved }
+  }
+}
+
+Describe 'Set-RouterPid' {
+  It 'publishes the pid to both the canonical path and the watchdog gate path' {
+    $savedNew = $routerPidFile
+    $savedOld = $routerLegacyPidFile
+    try {
+      $newP = Join-Path $TestDrive 'router\router.pid'
+      $oldP = Join-Path $TestDrive 'oc-router.pid'
+      $script:routerPidFile = $newP
+      $script:routerLegacyPidFile = $oldP
+      Set-RouterPid 4242
+      (Get-Content -LiteralPath $newP -Raw).Trim() | Should Be '4242'
+      (Get-Content -LiteralPath $oldP -Raw).Trim() | Should Be '4242'
+    } finally { $script:routerPidFile = $savedNew; $script:routerLegacyPidFile = $savedOld }
+  }
+}
+
+Describe 'Get-ProxyFixupBreaker' {
+  BeforeEach {
+    $wf = Join-Path $script:repoRoot 'warp-failover.ps1'
+    if (-not (Test-Path -LiteralPath $wf)) { throw "missing $wf" }
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($wf, [ref]$tok, [ref]$err)
+    if ($err.Count) { throw ('warp-failover.ps1 parse error: ' + $err[0].Message) }
+    $def = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ProxyFixupBreaker' }, $true) | Select-Object -First 1
+    if (-not $def) { throw 'Get-ProxyFixupBreaker is missing from warp-failover.ps1' }
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  It 'trips after three rotations inside the hour' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 100; $b = $now - 200; $c = $now - 300
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b, $c) -Now $now | Should Be $true
+  }
+  It 'does not trip when every rotation is older than the hour' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 4000; $b = $now - 5000; $c = $now - 6000
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b, $c) -Now $now | Should Be $false
+  }
+  It 'does not trip below the cap' {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $a = $now - 100; $b = $now - 200
+    Get-ProxyFixupBreaker -AttemptTimes @($a, $b) -Now $now | Should Be $false
+  }
+}
+
+Describe 'Resolve-RouterPidFile' {
+  BeforeEach {
+    $wf = Join-Path $script:repoRoot 'tools\router-watch.ps1'
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($wf, [ref]$tok, [ref]$err)
+    if ($err.Count) { throw ('router-watch.ps1 parse error: ' + $err[0].Message) }
+    $def = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-RouterPidFile' }, $true) | Select-Object -First 1
+    if (-not $def) { throw 'Resolve-RouterPidFile is missing from router-watch.ps1' }
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  It 'falls back to the canonical pid file when the legacy gate is missing' {
+    $dir = Join-Path $TestDrive 'canon'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $canon = Join-Path $dir 'router.pid'
+    Set-Content -LiteralPath $canon -Value '9'
+    $PidFile = Join-Path $TestDrive 'gone.pid'
+    $CanonicalPidFile = $canon
+    Resolve-RouterPidFile | Should Be $canon
+  }
+  It 'prefers the legacy pid file when both exist' {
+    $legacy = Join-Path $TestDrive 'legacy.pid'
+    $canon = Join-Path $TestDrive 'canon2.pid'
+    Set-Content -LiteralPath $legacy -Value '1'
+    Set-Content -LiteralPath $canon -Value '2'
+    $PidFile = $legacy
+    $CanonicalPidFile = $canon
+    Resolve-RouterPidFile | Should Be $legacy
+  }
+}
+
+Describe 'state informational rows' {
+  It 'marks panel-owned rows informational when the panel is absent' {
+    $s = Get-StateSnapshot -Signals @{}
+    $rows = @($s.machines | Where-Object { $_.informational })
+    $rows.Count | Should BeGreaterThan 0
+    (@($rows | Where-Object { $_.state -ne 'unknown' })).Count | Should Be 0
+  }
+  It 'leaves engine-owned rows authoritative' {
+    $s = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    $s.machines[0].state | Should Be 'ready'
+    $s.machines[0].informational | Should Be $false
+  }
+  It 'exposes an informational count on the snapshot' {
+    $s = Get-StateSnapshot -Signals @{}
+    $s.informational | Should BeGreaterThan 0
+  }
+}
+
+Describe 'state transition history' {
+  BeforeEach {
+    $script:StateHistoryPath = Join-Path $TestDrive 'state-transitions.jsonl'
+  }
+  It 'records a transition only when a machine state actually changes' {
+    $a = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $a
+    Save-StateTransitions -Snapshot $a
+    $b = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $false; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $b
+    $h = @(Get-StateTransitions -Limit 50)
+    $gw = @($h | Where-Object { $_.name -eq 'gateway' })
+    $gw.Count | Should Be 2
+    $gw[0].to | Should Be 'ready'
+    $gw[1].from | Should Be 'ready'
+    $gw[1].to | Should Be 'draining'
+  }
+  It 'trims the log to the requested line budget' {
+    $line = '{"ts":1,"name":"gateway","from":"a","to":"b"}'
+    1..12 | ForEach-Object { Add-Content -LiteralPath $script:StateHistoryPath -Value $line }
+    $a = Get-StateSnapshot -Signals @{ Pid = 1; Ready = $true; HealthReachable = $true }
+    Save-StateTransitions -Snapshot $a -MaxLines 5
+    @(Get-Content -LiteralPath $script:StateHistoryPath).Count | Should BeLessThan 6
+  }
+}
+
+Describe 'Get-LastCompletionStamp' {
+  It 'returns the newest minute that actually recorded a success' {
+    $f = Join-Path $TestDrive 'message-ledger.jsonl'
+    $rows = @(
+      '{"minute":"2026-11-18T09:59:00Z","total":4,"success":1,"errors":3}',
+      '{"minute":"2026-11-18T10:00:00Z","total":6,"success":0,"errors":6}',
+      '{"minute":"2026-11-18T10:01:00Z","total":5,"success":2,"errors":3}'
+    )
+    [IO.File]::WriteAllLines($f, $rows)
+    $now = ([DateTimeOffset]::Parse('2026-11-18T10:05:00Z')).ToUnixTimeSeconds()
+    $s = Get-LastCompletionStamp -Path $f -Now $now
+    $s.at | Should Match '10:01:00'
+    $s.ageSec | Should Be 240
+    $s.stale | Should Be $false
+  }
+  It 'returns null when the ledger has no successes at all' {
+    $f = Join-Path $TestDrive 'no-success-ledger.jsonl'
+    [IO.File]::WriteAllLines($f, @('{"minute":"2026-11-18T10:00:00Z","total":6,"success":0,"errors":6}'))
+    Get-LastCompletionStamp -Path $f -Now 1794970800 | Should Be $null
+  }
+  It 'returns null when no ledger exists' {
+    Get-LastCompletionStamp -Path (Join-Path $TestDrive 'missing-ledger.jsonl') | Should Be $null
+  }
+}
+
+Describe 'Rotate-Backups' {
+  BeforeEach {
+    $dir = Join-Path $TestDrive 'backups'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    for ($i = 0; $i -lt 8; $i++) {
+      $p = Join-Path $dir ("f$i.bak")
+      Set-Content -LiteralPath $p -Value 'x'
+      (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddMinutes($i - 8)
+    }
+    $script:BackupTestDir = $dir
+  }
+  It 'reports a dry run without deleting anything' {
+    $n = Rotate-Backups -Path $script:BackupTestDir -Keep 3 -DryRun
+    $n | Should Be 5
+    @(Get-ChildItem -LiteralPath $script:BackupTestDir -File).Count | Should Be 8
+  }
+  It 'keeps only the newest files' {
+    $n = Rotate-Backups -Path $script:BackupTestDir -Keep 3
+    $n | Should Be 5
+    $names = @(Get-ChildItem -LiteralPath $script:BackupTestDir -File | ForEach-Object { $_.Name })
+    $names -contains 'f7.bak' | Should Be $true
+    $names -contains 'f0.bak' | Should Be $false
+  }
+}
+
+Describe 'Tier 1 hardening' {
+  It 'wgcf-cleanup dispatch honors the Wgcf-Cleanup return code' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "(?m)^\s*'wgcf-cleanup'\s*\{(?s).*?^\s*\}").Value
+    $block | Should Match 'if \(Wgcf-Cleanup\)'
+    $block | Should Match 'exit 1'
+  }
+  It 'router PID is published only inside the health-answered branch' {
+    $fn = (Get-Command Start-ModelRouter).ScriptBlock.ToString()
+    $loopAt = $fn.IndexOf('while ($sw.Elapsed')
+    $pidAt = $fn.IndexOf('Set-RouterPid')
+    # The old bug wrote the PID immediately after spawn (before the health
+    # loop). It must now be inside the wait loop, gated on Get-RouterStats
+    # answering. Early write lets two starters both pass "already running"
+    # and leaves a dead PID when the loser fails to bind.
+    $pidAt | Should BeGreaterThan $loopAt
+    $fn.Substring($pidAt - 400, 400) | Should Match 'Get-RouterStats'
+  }
+  It 'model-router wrapper publishes its PID only after the health answer' {
+    $m = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.ps1') -Raw
+    $all = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.ps1')
+    $startAt = @($all | Select-String '\$proc = \[System\.Diagnostics\.Process\]::Start' | Select-Object -Last 1)[0].LineNumber
+    $seg = (@($all | Select-Object -Skip ($startAt - 1) -First 25)) -join "`n"
+    $pidAt = $seg.IndexOf('Set-Content -LiteralPath $pidFile')
+    $healthAt = $seg.IndexOf('Get-RouterHealth')
+    $pidAt | Should BeGreaterThan $healthAt
+  }
+  It 'zen-inventory passes the key through a curl config file, not argv' {
+    $z = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\zen-inventory.ps1') -Raw
+    @([regex]::Matches($z, 'Authorization: Bearer \$\(')).Count | Should Be 0
+    $z | Should Match '-K '
+  }
+  It 'zen-inventory does not persist raw upstream response detail' {
+    $z = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\zen-inventory.ps1') -Raw
+    $z | Should Not Match 'detail\s*='
+  }
+}
+
+Describe 'Tier 2 hardening' {
+  It 'Apply-GatewayProxies reloads config after restoring the snapshot' {
+    $fn = (Get-Command Apply-GatewayProxies).ScriptBlock.ToString()
+    $restoreAt = $fn.IndexOf('Restore-GatewayProxies')
+    $reloadAfter = $fn.IndexOf('Invoke-GatewayConfigReload', $restoreAt)
+    $restoreAt | Should BeGreaterThan -1
+    $reloadAfter | Should BeGreaterThan $restoreAt
+  }
+  It 'queue proxy has a bounded upstream timeout' {
+    $q = Get-Content -LiteralPath (Join-Path $script:repoRoot 'queue-proxy.mjs') -Raw
+    $q | Should Match 'UPSTREAM_TIMEOUT_MS'
+    $q | Should Match 'AbortSignal\.timeout|setTimeout\([^\n]*abort'
+  }
+  It 'panel surfaces the last completion stamp with a stale flag' {
+    $g = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $g | Should Match 'last \{0\}m ago'
+    $g | Should Match 'STALE'
+    $g | Should Match 'Get-LastCompletionAge'
+  }
+  It 'completion stamp reports the newest success minute age' {
+    $f = Join-Path $TestDrive 'comp-ledger.jsonl'
+    $stamp = [DateTimeOffset]::UtcNow.AddMinutes(-5).ToString('o')
+    $line = '{"minute":"' + $stamp + '","total":4,"success":2,"errors":2}'
+    [IO.File]::WriteAllText($f, $line + "`n")
+    $s = Get-LastCompletionStamp -Path $f
+    $s.ageSec | Should BeGreaterThan 0
+    $s.ageSec | Should BeLessThan 600
+  }
+}
+
+Describe 'warp-force manual rotation' {
+  It 'Reset-WarpBlock accepts Force and skips the clean-block short circuit when forced' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $fn.Contains('[switch]$Force') | Should Be $true
+    $fn.Contains("if (`$probe.Code -eq '200' -and -not `$Force)") | Should Be $true
+    $fn.Contains('current block is already clean') | Should Be $true
+  }
+  It 'Reset-WarpBlock holds the tunnel lock around its rotation loop' {
+    $fn = [regex]::Match((Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw), 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $fn.Contains('Enter-WgcfTunnelLock') | Should Be $true
+    $fn.Contains('Exit-WgcfTunnelLock') | Should Be $true
+    $enter = $fn.IndexOf('Enter-WgcfTunnelLock')
+    $loop = $fn.IndexOf('for ($i = 1')
+    $enter | Should BeLessThan $loop
+  }
+  It 'warp-force dispatch forces rotation and is guarded by the usque ownership list' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-force' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Reset-WarpBlock -Model \$m -MaxCycles \$n -Force'
+    $block | Should Match 'MaxCycles'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-force'''
+  }
+}
+
+Describe 'council and sift use warp models only' {
+  It 'normalizes every model to opencode-unlimited and ignores OFM/nvidia profiles' {
+    $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw
+    $c | Should Match 'function ConvertTo-WarpModel'
+    $c | Should Match 'gateway takes bare ids on its warp/unlimited lane'
+    $c | Should Match '\$BaseUrl = ''http://127\.0\.0\.1:8090/v1/chat/completions'''
+    $c | Should Match '\$ApiKey = ''local-test-key'''
+    $c | Should Match '\$Models \| ForEach-Object \{ ConvertTo-WarpModel \$_ \}'
+    $c | Should Match '\$Chairman = ConvertTo-WarpModel \$Chairman'
+    $profiles = [regex]::Match($c, 'Profile routes are deliberately ignored(?s).*?\$profiles = @\{\}').Value
+    $profiles | Should Match '\$profiles = @\{\}'
+  }
+
+  It 'sift forwards only warp models to council' {
+    $s = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $script:repoRoot) 'sift\sift.ps1') -Raw
+    $s | Should Match "BaseUrl = 'http://127\.0\.0\.1:8090/v1/chat/completions'"
+    $s | Should Match "ApiKey = 'local-test-key'"
+    $s | Should Match 'gateway takes bare ids; strip any provider prefix'
+  }
+}
+
+Describe 'sift: council key config cleanup' {
+  It 'carries the curl cfg path on the call and deletes it after reading' {
+    $c = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\council.ps1') -Raw
+    $c | Should Match 'Cfg\s*=\s*\$cfgPath'
+    $c | Should Match 'Remove-Item[^\n]*\$Call\.Cfg'
+  }
+}
+
+Describe 'sift: dispatch and repair correctness' {
+  It 'has exactly one usque-append case using the refill helper' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $hits = @([regex]::Matches($oc, "'usque-append'\s*\{"))
+    $hits.Count | Should Be 1
+    $hits[0].Value | Should Not BeNullOrEmpty
+    $block = [regex]::Match($oc, "'usque-append' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Invoke-UsqueAppendRefill'
+    $block | Should Not Match 'Add-UsqueExit'
+  }
+  It 'scopes the doctor apiKey fix to the opencode-unlimited provider' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $m = [regex]::Match($oc, 'if \(\$ocJsonc -and \$ocKey(?s).*?key sync failed')
+    $m.Value | Should Match 'opencode-unlimited'
+    $m.Value | Should Not Match "[regex]::Match\(\$txt, '\(\`"apiKey\`""
+  }
+  It 'bails out of ledger critical sections when the mutex wait times out' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    # Four writers must check $held before entering the read-modify-write.
+    foreach ($id in @('Record-AccountAttempt','Record-AccountBurn','Add-WgcfRefillDebt','Pay-WgcfRefillDebt')) {
+      $fn = [regex]::Match($oc, ('function ' + $id + '(?s).*?\n\}')).Value
+      $fn | Should Match 'if \(-not \$held\)'
+    }
+  }
+  It 'defaults fresh and wgcf-fresh cycles to 12' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $hit = @([regex]::Matches($oc, '\$n = if \(\$rest\.Count -ge 2[^\n]*?else \{ 10 \}'))
+    $hit.Count | Should Be 0
+  }
+}
+
+Describe 'sift: panel monitor backoff' {
+  It 'arms the down-until stamp when the monitor fetch returns null' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $fn = [regex]::Match($gui, 'function Refresh-StatusCore(?s).*?\n\}').Value
+    $fn | Should Match 'WgcfMonitorDownUntil'
+  }
+}
+
+Describe 'auto fix (safe config repair)' {
+  It 'repairs config drift and verifies with a live probe, without wiping state' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match "'autofix'\s*\{"
+    $fn = [regex]::Match($oc, 'function Invoke-AutoFix(?s).*?\n\}').Value
+    $fn | Should Match 'Show-Doctor -Fix'
+    $fn | Should Match 'Test-ChatRaw'
+    $fn | Should Match 'Get-Health'
+    $fn | Should Match "eq '429'"
+    $block = [regex]::Match($oc, "'autofix' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Invoke-AutoFix'
+    $block | Should Not Match 'Remove-Item'
+  }
+  It 'exposes a non-destructive Auto Fix button in the panel' {
+    $gui = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $gui | Should Match "New-Btn 'Auto Fix'"
+    $m = [regex]::Match($gui, "(?s)\`$bAutoFix\.Add_Click\(\{.*?\}\)").Value
+    $m | Should Match "Run-Mgr @\('autofix'\)"
+    $m | Should Not Match 'Remove-Item'
+  }
+}
+
+Describe 'model router chain' {
+  It 'reads the shared models.txt list instead of a hardcoded stale chain' {
+    $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
+    $r | Should Match 'models\.txt'
+    $order = [regex]::Match($r, 'const ORDER = (?s).*?readModelList\(\)').Value
+    $order | Should Not Match 'glm-5\.3-flash-free'
+    $order | Should Not Match 'inkling-2-small-free'
+  }
+  It 'drops quarantine entries for models no longer in the chain' {
+    $r = Get-Content -LiteralPath (Join-Path $script:repoRoot 'tools\model-router.mjs') -Raw
+    $r | Should Match 'delete .+\.models\['
+  }
+}
+
+Describe 'WARP connection build' {
+  It 'uses the direct opencode provider and never the gateway' {
+    $root = Join-Path $script:repoRoot 'oc-unlimited-warp.ps1'
+    Test-Path $root | Should Be $true
+    $p = Get-Content -LiteralPath $root -Raw
+    $p | Should Match 'opencode/\$Model|opencode/'' \+'
+    $p | Should Match 'Start-Engine @\(''warp-fresh'', \(Get-SelectedModel\)'
+    $p | Should Match 'Start-Engine @\(''warp-force'''
+    $p | Should Match 'Start-Engine @\(''wgcf-fresh'''
+    $p | Should Match 'Start-Engine @\(''lane-connect'''
+    # The second picker routes through the local gateway/router; no engine
+    # operation here starts the gateway directly.
+    $p | Should Not Match 'Start-Gateway'
+    $p | Should Match 'healthz'
+    $p | Should Match 'endpoints\.json'
+    $p | Should Match 'routerPort'
+  }
+  It 'journals failures with an action hint' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Write-FailureRecord'
+    $p | Should Match 'failures\.jsonl'
+    $p | Should Match 'function Get-FailureSuggestion'
+    $p | Should Match 'LAST FAILURE:'
+    $p | Should Match 'function Write-PanelLogLine'
+    $p | Should Match 'warp-panel\.log'
+  }
+
+  It 'keeps rotation in app-only WARP proxy mode' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Ensure-AppOnlyWarpMode(?s).*?\n\}').Value
+    $fn | Should Match 'Test-AppOnlyLane'
+    $fn | Should Match "'mode', 'proxy'"
+    $fn | Should Match 'full tunnel'
+    $r = [regex]::Match($oc, 'function Reset-WarpBlock \{(?s).*?\n\}').Value
+    $r | Should Match 'Ensure-AppOnlyWarpMode'
+  }
+
+  It 'audits tunnel posture and refuses full-tunnel in app-only scope' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Match 'function Get-TunnelPosture'
+    $block = [regex]::Match($oc, "'tunnel-audit' \{(?s).*?\n  \}").Value
+    $block | Should Match 'catch-all'
+    $block | Should Match "'mode', 'proxy'"
+    $scope = [regex]::Match($oc, "'lane-scope' \{(?s).*?\n  \}").Value
+    $scope | Should Match 'lane-scope.json'
+    $fn = [regex]::Match($oc, 'function Test-AppOnlyLane(?s).*?\n\}').Value
+    $fn | Should Match 'lane-scope.json'
+    $wf = Get-Content -LiteralPath (Join-Path $script:repoRoot 'warp-failover.ps1') -Raw
+    $wf | Should Match 'function Test-FailoverAppOnly'
+    $wf | Should Match 'app-only scope: full-tunnel WARP refused'
+    $wf | Should Match 'not installing a system WireGuard wgcf tunnel'
+  }
+
+  It 'uses a fixed dialog layout with aligned health and lane controls' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "FormBorderStyle = 'FixedDialog'"
+    $p | Should Match 'MaximizeBox = \$false'
+    $p | Should Match "New-Lbl 'LANE \?' 600 14 140 22"
+    $p | Should Match 'nodeX = 524'
+    $p | Should Match 'nodeX \+= 16'
+  }
+
+  It 'shows a five-node health lattice and gateway lane pill' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Set-HealthDot'
+    $p | Should Match '\$script:HealthDots'
+    $p | Should Match 'foreach \(\$node in @\(''lane'', ''egress'', ''gateway'', ''router'', ''session''\)\)'
+    $p | Should Match 'function Update-Health'
+    $p | Should Match 'LANE \$lane'
+    $p | Should Match 'CLOSED'
+    $p | Should Match 'New-Card 18 558 724 176'
+    $p | Should Match 'usque \$\(\$r\.usque\)'
+  }
+  It 'blocks lane-owned verbs while the usque lane carries egress' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '\$laneOwned = @\(''fresh'', ''warp-fresh'''
+    $p | Should Match 'blocked: the usque lane owns egress'
+  }
+  It 'stops the usque lane when a usque run is cancelled' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Stop-UsqueCleanup'
+    $p | Should Match "if \(\`$cmd0 -eq 'usque-pool' -or \`$cmd0 -eq 'usque-stop'\) \{ Stop-UsqueCleanup \}"
+    $p | Should Match 'usque-stop'
+  }
+  It 'restarts a gateway that stays not ready instead of serving 503 forever' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Maybe-StartGateway(?s).*?\n\}').Value
+    $fn | Should Match 'not ready'
+    $fn | Should Match 'stuck not ready for 180s'
+    $fn | Should Match 'Start-Engine @\(''restart''\)'
+  }
+  It 'does not treat a stderr warning on a zero exit as a failure' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $fn | Should Not Match 'ErrPos -gt 0'
+  }
+  It 'writes a good identity when a probe returns no ip' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Get-AppIdentity(?s).*?\n\}').Value
+    $fn | Should Match 'if \(-not \$ip'
+  }
+
+  It 'audits scope and marks cancelled runs dirty' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Get-PuritySnapshot'
+    $p | Should Match 'function Assert-Purity'
+    $p | Should Match 'PURITY ALERT'
+    $p | Should Match '\$script:Dirty = \$true'
+    $p | Should Match '\[DIRTY\]'
+  }
+
+  It 'runs one-shot preflight with configurable endpoints' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Pre-flight'"
+    $p | Should Match "Start-Engine @\('preflight'\)"
+    $p | Should Match 'endpoints\.json'
+    $p | Should Match 'routerPort'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'preflight' \{(?s).*?\n  \}").Value
+    $block | Should Match 'warp-cli:'
+    $block | Should Match 'gateway:'
+    $block | Should Match 'router:'
+    $block | Should Match 'models:'
+    $oc | Should Match 'endpoints\.json'
+    $oc | Should Match '\$script:RouterPort'
+  }
+
+  It 'has a hidden entrypoint' {
+    $cmd = Join-Path $script:repoRoot 'OpenCode Unlimited WARP.cmd'
+    Test-Path $cmd | Should Be $true
+    $c = Get-Content -LiteralPath $cmd -Raw
+    $c | Should Match 'oc-unlimited-warp\.ps1'
+    $c | Should Match '-WindowStyle Hidden'
+  }
+
+  It 'kills the whole process tree on cancel and exit' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'taskkill\.exe /T /F /PID'
+    $p | Should Not Match 'Stop-Process -Id \$r\.Proc\.Id'
+  }
+
+  It 'runs the status probe off the UI thread and throttles it' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '\$script:StatusIntervalSec'
+    $p | Should Match 'function Start-StatusProbe'
+    $p | Should Match 'function Poll-StatusProbe'
+    $p | Should Match 'BeginInvoke'
+    $p | Should Match 'warp-cli'
+    $p | Should Match 'healthz'
+  }
+
+  It 'uses the engine direct-probe command instead of inline command quoting' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $start = $p.IndexOf('function Test-DirectModel')
+    $next = $p.IndexOf('function Get-SelectedModel', $start)
+    $fn = $p.Substring($start, $next - $start)
+    $fn.Contains("Start-Engine @('warp-test-session', " + '$sid, ' + '$Model)') | Should Be $true
+    $fn | Should Match 'Get-TestSessionId'
+    ($fn -match '\-Command') | Should Be $false
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-test-session' \{(?s).*?\n  \}").Value
+    $block | Should Match '\^ses_\[A-Za-z0-9_-\]\+\$'
+    $block | Should Match "'--server'"
+    $block | Should Match '-s'', \$sid'
+    $block | Should Match 'OPENCODE_PASSWORD'
+    $legacy = [regex]::Match($oc, "'warp-test' \{(?s).*?\n  \}").Value
+    $legacy | Should Match 'Invoke-BlockProbe'
+  }
+
+  It 'propagates the engine exit code through the wrapper and launcher' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'set RC=%ERRORLEVEL%'
+    $p | Should Match 'exit /b %RC%'
+    $p | Should Match 'WScript\.Quit rc'
+    $p | Should Match 'echo done %RC%'
+    $p | Should Match 'Get-RunnerExit'
+    # A 429 is a non-zero exit (warp-test exits 3), not a text pattern.
+    $p | Should Not Match '"type":"error"'
+  }
+
+  It 'propagates a non-zero exit code end to end' {
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -SelfTest 2>&1
+    $LASTEXITCODE | Should Be 0
+    ($out -join "`n") | Should Match 'SELFTEST ok'
+  }
+
+  It 'does not clean a marker it never writes' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Remove-Runner(?s).*?\n\}').Value
+    $fn | Should Not Match "'\.start'"
+  }
+
+  It 'reports a crashed or failed launcher instead of calling it finished' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $fn | Should Match 'Get-RunnerExit'
+    $fn | Should Match 'exit unknown'
+    $fn | Should Match 'finished with an error'
+  }
+
+  It 'streams output while the command runs' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Add-RunnerText'
+    $p | Should Match 'Add-RunnerText \$script:Runner\.Out'
+    $p | Should Match 'Add-RunnerText \$script:Runner\.Err'
+    $p | Should Match 'OutPos'
+    $p | Should Match 'FileShare\]::ReadWrite'
+  }
+
+  It 'cleans up a stranded tunnel after cancel and close' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Stop-TunnelCleanup'
+    $p | Should Match 'wgcf-cleanup'
+    $cancel = [regex]::Match($p, '(?s)\$bCancel\.Add_Click\(\{.*?\n\}\)').Value
+    $cancel | Should Match 'Stop-TunnelCleanup'
+    $close = [regex]::Match($p, '(?s)\$form\.Add_FormClosing\(\{.*?\n\}\)').Value
+    $close | Should Match 'Stop-TunnelCleanup'
+    $close | Should Match 'Remove-Runner'
+  }
+
+  It 'connects lanes app-only' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "lane-connect', 'warp', '-AppOnly'"
+    $p | Should Match "lane-connect', 'wgcf'"
+    $p | Should Not Match "lane-connect'[^\r\n]*-SystemImpact"
+    # Only the usque lane touches the system; connect buttons stay app-only.
+    $p | Should Match "usque-pool', \`$n, \`$mode, '-SystemImpact'"
+    # A healthy gateway must refresh the lane timestamp on every probe, or the
+    # lane turns DEGRADED after five minutes of uninterrupted healthy service.
+    $fn = [regex]::Match($p, 'function Update-Health(?s).*?\n\}').Value
+    $fn | Should Match 'if \(\$gwOk\) \{ \$script:LaneLastOk = '
+    $fn | Should Not Match 'if \(\$gwOk -and -not \$script:LaneLastOk\)'
+  }
+
+  It 'loads the model list from the direct CLI' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match '& \$exe models'
+    $p | Should Match 'opencode/\*'
+    $p | Should Match 'models\.txt'
+  }
+
+  It 'self-elevates the panel and opens the TUI on the same elevated token' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Test-Admin'
+    $p | Should Match '-Verb RunAs'
+    $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
+    # Reuse an existing WARP session/TUI; never create a new session on click.
+    $fn | Should Match 'Get-CimInstance Win32_Process -Filter "Name=''opencode.exe''"'
+    $fn | Should Match 'Get-SessionProvider'
+    $fn | Should Match 'Get-NewestWarpSession'
+    $fn | Should Match 'no new session created'
+    $p | Should Match 'function Get-NewestWarpSession'
+    $p | Should Not Match 'function New-UnlimitedSession'
+    $fn | Should Match '-s\\s\+ses_'
+    $fn | Should Match '\[WarpTrayWin32\]::ShowWindow'
+    $fn | Should Match '\[WarpTrayWin32\]::SetForegroundWindow'
+    $fn | Should Match 'high-service\.json'
+    # One session id only: a multi-line blob makes PowerShell run every id as a
+    # command and leaves a console full of CommandNotFoundException popups.
+    $picker = [regex]::Match($p, 'function Get-NewestWarpSession(?s).*?\n\}').Value
+    $picker | Should Match '-split'
+    $picker | Should Match '\$free\[0\]'
+  }
+
+  It 'opens exactly one session id in the TUI command' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $fn = [regex]::Match($p, 'function Start-OpenCode(?s).*?\n\}').Value
+    $fn | Should Match ' -s '' \+ \$sid'
+    $fn | Should Not Match '\-s \+ \$all'
+    $fn | Should Match 'Register-HighSession'
+    # Password is read inside the child from high-service.json, never written
+    # into a temp batch file.
+    $fn | Should Match 'ConvertFrom-Json\)\.password'
+    $fn | Should Match 'EncodedCommand'
+    $fn | Should Not Match 'set OPENCODE_PASSWORD='
+    $fn | Should Not Match 'oc-warp-open-'
+    $fn | Should Match '/k '
+    $fn | Should Not Match "'mini'"
+    $fn | Should Match 'Test-Admin'
+    $fn | Should Not Match 'explorer\.exe'
+  }
+
+  It 'survives an abandoned mutex from a crashed panel' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'AbandonedMutexException'
+    $p | Should Match '\$script:HaveMutex = \$true'
+  }
+
+  It 'publishes panel state without clobbering the main panel' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'panel-state\.json'
+    $p | Should Match 'function Write-PanelState'
+    $p | Should Match 'Local\\OpenCodeUnlimited_GUI'
+    $p | Should Match 'running-background'
+  }
+
+  It 'hides to the system tray instead of exiting on minimize and close' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'New-Object System\.Windows\.Forms\.NotifyIcon'
+    $p | Should Match 'function Show-App'
+    $p | Should Match '\$script:ReallyExit'
+    $p | Should Match '\$script:Restoring'
+    $p | Should Match 'Add_Resize'
+    $p | Should Match 'Add_FormClosing'
+    $p | Should Match 'New-Object System\.Windows\.Forms\.ToolStripMenuItem\(''Exit''\)'
+    # Close cancels and hides unless the tray Exit item asked for a real quit.
+    $close = [regex]::Match($p, '(?s)\$form\.Add_FormClosing\(\{.*?\n\}\)').Value
+    $close | Should Match 'if \(-not \$script:ReallyExit\)'
+    $close | Should Match '\$e\.Cancel = \$true'
+    $close | Should Match '\$form\.Hide\(\)'
+    # A second launch asks the running panel to come back from the tray.
+    $p | Should Match 'warp-show\.request'
+    $p | Should Match 'function Check-ShowRequest'
+    $p | Should Match 'Check-ShowRequest'
+    # Hide() must not end the message loop: ShowDialog would exit the process.
+    $p | Should Match '\[Windows\.Forms\.Application\]::Run\(\$form\)'
+    $p | Should Not Match 'ShowDialog\(\)'
+  }
+
+  It 'has no full-tunnel UDP fallback' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Not Match 'warp-udp'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $oc | Should Not Match "'warp-udp' \{"
+    $oc | Should Not Match '\$usqueOwnedCmds = @\([^\n]*''warp-udp'''
+  }
+
+  It 'offers both model providers in separate labelled pickers' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Get-UnlimitedModels'
+    $p | Should Match 'opencode-unlimited/'
+    $p | Should Match "New-Head 'DIRECT' 14 44 62"
+    $p | Should Match "New-Head 'GATEWAY' 14 80 62"
+    $p | Should Match '\$bPickUnlimited = New-Picker 82 72 336'
+    $p | Should Match 'function Get-SelectedUnlimitedModel'
+    $fn = [regex]::Match($p, 'function Test-UnlimitedModel(?s).*?\n\}').Value
+    $fn | Should Match 'Start-Engine @\(''test'', \$Model\)'
+  }
+
+  It 'rotates a synthetic app-only identity with the egress IP' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'app-identity\.json'
+    $p | Should Match 'function Get-AppIdentity'
+    $p | Should Match 'function Clear-AppIdentity'
+    $p | Should Match 'warpid_'
+    $runner = [regex]::Match($p, 'function New-Runner(?s).*?\n\}').Value
+    $runner | Should Match 'set OC_WARP_HWID='
+    $p | Should Match '\^ip=\(\.\+\)\$'
+    $p | Should Match '\$script:EgressIp'
+    $p | Should Match "New-Btn 'New ID'"
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Test-SystemBlock(?s).*?\n\}').Value
+    $fn | Should Match '\$env:OC_WARP_HWID'
+    $fn | Should Match 'probe-'
+    $fn | Should Match '\$hwid'
+  }
+
+  It 'passes the High-service password to elevated window wrappers' {
+    $g = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-gui.ps1') -Raw
+    $fn = [regex]::Match($g, 'function Start-WindowTask(?s).*?\n\}').Value
+    $fn | Should Match 'high-service\.json'
+    $fn | Should Match 'set OPENCODE_PASSWORD='
+    $fn | Should Match 'EncodedCommand'
+  }
+
+  It 'relaunches the panel from a button' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Relaunch-App'
+    $p | Should Match "New-Btn 'Relaunch'"
+    $fn = [regex]::Match($p, 'function Relaunch-App(?s).*?\n\}').Value
+    $fn | Should Match 'Wait-Process -Id \$PID'
+    $fn | Should Match '\$script:ReallyExit = \$true'
+    $fn | Should Match '\$form\.Close\(\)'
+  }
+
+  It 'chains a session retry after a successful block rotation' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Rotate \+ Retry'"
+    $p | Should Match 'Start-Engine @\(''warp-fresh'', \$model, ''2''\)'
+    $p | Should Match 'CmdArgs = @\(''warp-test-session'', \$sid, \$model\)'
+    $p | Should Match '\$script:Then = \$Then'
+    $finish = [regex]::Match($p, 'function Finish-Runner(?s).*?\n\}').Value
+    $finish | Should Match '\$then = \$script:Then'
+    $finish | Should Match 'if \(-not \$bad -and \$then\)'
+  }
+
+  It 'shows an ongoing command and keeps only Cancel clickable' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match 'function Update-BusyUi'
+    $p | Should Match 'WORKING: \$\(\$script:BusyLabel\)'
+    $p | Should Match '\$\{elapsed\}s'
+    $p | Should Match '\$script:HintIdle'
+    $p | Should Match '\$script:BusySince'
+    $p | Should Match '\$script:ActionButtons'
+    $fn = [regex]::Match($p, 'function Update-BusyUi(?s).*?\n\}').Value
+    # Idle restores every action button; busy disables them, not Cancel.
+    $fn | Should Match '\$b\.Enabled = \$true'
+    $fn | Should Match '\$b\.Enabled = \$false'
+    $fn | Should Not Match 'bCancel'
+    $p | Should Match 'Update-BusyUi'
+  }
+
+  It 'bounds the block probe so rotation cannot hang on one cycle' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Test-SystemBlock(?s).*?\n\}').Value
+    $fn | Should Match 'WaitForExit\(120000\)'
+    $fn | Should Match 'taskkill\.exe /T /F'
+    $fn | Should Match 'probe timed out after 120s'
+    $fn | Should Not Match '2>&1 \| Out-String'
+    # Direct CLI egress follows the app-only WARP proxy without system changes.
+    $fn | Should Match "'http://127\.0\.0\.1:40000'"
+    $fn | Should Match '\$env:HTTPS_PROXY = ' 
+    $fn | Should Match '\$oldHttps = \$env:HTTPS_PROXY'
+  }
+
+  It 'holds the route supervisor down after an explicit disconnect' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $disc = [regex]::Match($oc, "'disconnect' \{(?s).*?\n  \}").Value
+    $disc | Should Match 'disconnect-hold\.json'
+    $disc | Should Match 'expiresAt'
+    $lane = [regex]::Match($oc, "'lane-connect' \{(?s).*?\n  \}").Value
+    $lane | Should Match 'disconnect-hold\.json'
+    $lane | Should Match 'Remove-Item'
+    $wf = Get-Content -LiteralPath (Join-Path $script:repoRoot 'warp-failover.ps1') -Raw
+    $wf | Should Match 'function Test-DisconnectHold'
+    $wf | Should Match 'disconnect hold active; route supervisor staying down'
+  }
+
+  It 'disconnects every lane from one button' {
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Match "New-Btn 'Disconnect'"
+    $p | Should Match 'Start-Engine @\(''disconnect''\)'
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'disconnect' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Stop-WgcfAppLane'
+    $block | Should Match 'Stop-WgcfWireGuardTunnel'
+    $block | Should Match '--accept-tos disconnect'
+    $block | Should Not Match '--accept-tos connect'
+    $block | Should Match 'Enter-WgcfTunnelLock'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''disconnect'''
+  }
+
+  It 'keeps wgcf rotation separate from the WARP-only Fresh button' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $block = [regex]::Match($oc, "'warp-fresh' \{(?s).*?\n  \}").Value
+    $block | Should Match 'Reset-WarpBlock -Model \$m -MaxCycles \$n'
+    $block | Should Not Match 'Invoke-WgcfWithWarpKeyFallback'
+    $oc | Should Match '\$usqueOwnedCmds = @\([^\n]*''warp-fresh'''
+  }
+
+  It 'starts the gateway and puts WARP in proxy mode on a one-click connect' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $lane = [regex]::Match($oc, "'lane-connect' \{(?s).*?\n  \}").Value
+    $lane | Should Match "-not \(Get-GatewayPid\)"
+    $lane | Should Match 'Start-Gateway'
+    $fn = [regex]::Match($oc, 'function Connect-WarpAppLane(?s).*?\n\}').Value
+    $fn | Should Match "'mode', 'proxy'"
+    $fn | Should Not Match 'run "warp-cli set-mode warp-proxy" first'
+    $p = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc-unlimited-warp.ps1') -Raw
+    $p | Should Not Match 'Confirm-Gateway'
+    $p | Should Not Match 'The gateway is not running'
+    $p | Should Match 'Start-Engine @\(''lane-connect'', ''warp'', ''-AppOnly''\)'
+  }
+}
+
+Describe 'direct lane drain and WARP key fallback' {
+  It 'treats an in-flight direct opencode turn as busy' {
+    $rows = @(
+      [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'assistant'; newest_seq = 9; newest_time = 1795256821102; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 0; assistant_provider = 'opencode'; last_user_time = 1795256820929 }
+    )
+    Test-DirectSessionBusy -Activity $rows -NowMs 1795256830000 -MaxAgeSec 900 | Should Be $true
+  }
+  It 'ignores finished, stale, archived, parent and gateway turns' {
+    $base = [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'assistant'; newest_seq = 9; newest_time = 1795256821102; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 1; assistant_provider = 'opencode'; last_user_time = 1795256820929 }
+    $now = 1795256830000
+    Test-DirectSessionBusy -Activity @($base) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $inflight = $base | Select-Object *; $inflight.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($inflight) -NowMs ($now + 1000000) -MaxAgeSec 900 | Should Be $false
+    $archived = $base | Select-Object *; $archived.time_archived = 1; $archived.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($archived) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $parent = $base | Select-Object *; $parent.parent_id = 'ses_parent'; $parent.assistant_completed = 0
+    Test-DirectSessionBusy -Activity @($parent) -NowMs $now -MaxAgeSec 900 | Should Be $false
+    $gateway = $base | Select-Object *; $gateway.assistant_completed = 0; $gateway.assistant_provider = 'opencode-unlimited'
+    Test-DirectSessionBusy -Activity @($gateway) -NowMs $now -MaxAgeSec 900 | Should Be $false
+  }
+  It 'treats a queued user turn as busy' {
+    $rows = @(
+      [pscustomobject]@{ id = 'ses_a'; time_archived = 0; parent_id = $null; newest_type = 'user'; newest_seq = 10; newest_time = 1795256829900; assistant_seq = 9; assistant_time = 1795256821102; assistant_completed = 1; assistant_provider = 'opencode'; last_user_time = 1795256829900 }
+    )
+    Test-DirectSessionBusy -Activity $rows -NowMs 1795256830000 -MaxAgeSec 900 | Should Be $true
+  }
+  It 'drains the direct CLI lane before a tunnel swap' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Wait-LaneIdle(?s).*?\n\}').Value
+    $fn | Should Match 'Test-DirectCliBusy'
+    $fn | Should Match 'direct=busy'
+    $fn | Should Match '\$directBusy'
+  }
+  It 'retries wgcf three rounds with one WARP key reset between them' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Invoke-WgcfWithWarpKeyFallback(?s).*?\n\}').Value
+    $fn | Should Match 'Reset-WarpBlockWgcf'
+    $fn | Should Match 'Reset-WarpBlock -Model \$Model -MaxCycles 1 -Force'
+    $fn | Should Match 'WARP key reset'
+    $fn | Should Match '\$Rounds = 3'
+    foreach ($cmd in @('fresh', 'wgcf-fresh', 'wgcf-next')) {
+      $re = "(?m)^  '" + [regex]::Escape($cmd) + "'\s+\{(?s).*?(?=^  '[^']+'\s+\{|\z)"
+      $block = [regex]::Match($oc, $re).Value
+      $block | Should Match 'Invoke-WgcfWithWarpKeyFallback'
+    }
+  }
+}
+
+Describe 'session resume isolation' {
+  It 'runs the resume on a private server, never the shared background service' {
+    $a = @(New-SessionResumeArgs -SessionId 'ses_abc123' -Message 'hello')
+    ($a -contains 'run') | Should Be $true
+    ($a -contains '--standalone') | Should Be $true
+    ($a -contains '-s') | Should Be $true
+    ($a -contains 'ses_abc123') | Should Be $true
+    ($a -contains '--auto') | Should Be $true
+    ($a -join ' ') | Should Match '--format json'
+    $a[$a.Count - 1] | Should Be 'hello'
+  }
+  It 'treats a session named on an interactive client command line as held' {
+    $lines = @(
+      '"C:\x\opencode.exe" serve --port 28895',
+      '"C:\x\opencode.exe" run --standalone -s ses_abc123 --auto --format json go',
+      '"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_abc123'
+    )
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines $lines | Should Be $true
+  }
+  It 'does not treat servers or headless runs as holding the session' {
+    $lines = @(
+      '"C:\x\opencode.exe" serve --port 28895 -s ses_abc123',
+      '"C:\x\opencode.exe" run --standalone -s ses_abc123 --auto'
+    )
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines $lines | Should Be $false
+  }
+  It 'ignores clients attached to a different session and empty input' {
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines @('"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_zzz') | Should Be $false
+    Test-SessionHeldByInteractiveClient -SessionId '' -CommandLines @('"C:\x\opencode.exe" --server http://127.0.0.1:28895 -s ses_abc123') | Should Be $false
+    Test-SessionHeldByInteractiveClient -SessionId 'ses_abc123' -CommandLines @() | Should Be $false
+  }
+  It 'refuses a held session before probing the gateway and never calls opencode' {
+    $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+    $fn = [regex]::Match($oc, 'function Invoke-SessionResume(?s).*?\n\}').Value
+    $fn | Should Match 'Test-SessionHeldByInteractiveClient'
+    $fn | Should Match 'New-SessionResumeArgs'
+    $fn | Should Not Match '& \$oc run'
+    $held = $fn.IndexOf('Test-SessionHeldByInteractiveClient -SessionId')
+    $gate = $fn.IndexOf('Start-Gateway')
+    $held | Should BeGreaterThan -1
+    $gate | Should BeGreaterThan -1
+    ($held -lt $gate) | Should Be $true
+  }
+}
+
+Describe 'app rotation grows past a walled-only stash' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'ignores a lane record whose wireproxy is gone' {
+    $fn = [regex]::Match($oc, '(?s)function Invoke-AppOnlyWgcfRotation.*?
+}').Value
+    $fn | Should Match 'Get-Process -Id \(\[int\]\$curState\.pid\)'
+    $fn | Should Match "\`$current = ''"
+  }
+  It 'registers one block beyond the clean set when every clean block is walled' {
+    $fn = [regex]::Match($oc, '(?s)function Invoke-AppOnlyWgcfRotation.*?
+}').Value
+    $fn | Should Match '\$growTarget = \[Math\]::Min\(\[int\]\$script:InventoryMax'
+    $fn | Should Match 'Repair-WgcfInventory -Model \$Model -Target \$growTarget -Force'
+    $fn | Should Match 'clean inventory \{0\} is all walled'
+  }
+}
+
+Describe 'app lane pauses the gateway WARP pool' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'pauses the pool before the lane probe and restores it on stop' {
+    $warpFn = [regex]::Match($oc, '(?s)function Connect-WarpAppLane.*?
+}').Value
+    $wgcfFn = [regex]::Match($oc, '(?s)function Start-WgcfAppLane.*?
+}').Value
+    $stopFn = [regex]::Match($oc, '(?s)function Stop-WgcfAppLane.*?
+}').Value
+    foreach ($fn in @($warpFn, $wgcfFn)) {
+      $suspend = $fn.IndexOf('Suspend-GatewayWarpPoolForLane')
+      $probe = $fn.IndexOf('Test-ChatRaw $Model')
+      $suspend | Should BeGreaterThan -1
+      $probe | Should BeGreaterThan -1
+      ($suspend -lt $probe) | Should Be $true
+    }
+    $stopFn | Should Match 'Resume-GatewayWarpPoolAfterLane'
+  }
+  It 'only restores the pool on failure when this lane created the marker' {
+    $oc | Should Match "if \(\`$warpMark -eq 'new'\) \{ \[void\]\(Resume-GatewayWarpPoolAfterLane\) \}"
+  }
+  It 'writes the marker as plain JSON so a reload can read it' {
+    $oc | Should Match 'lane-warp\.json'
+    $oc | Should Match '\{"enabled":true\}'
+  }
+}
+
+Describe 'app lane reconciles the pool with a restart' {
+  $oc = Get-Content -LiteralPath (Join-Path $script:repoRoot 'oc2api.ps1') -Raw
+  It 'restarts only when the live pool disagrees with config' {
+    $oc | Should Match 'function Sync-GatewayWarpPoolRuntime'
+    $oc | Should Match '\(Get-LiveWarpPoolPresent\) -eq \$Present'
+    $oc | Should Match 'Restart-GatewayForProxies -Wanted 1'
+  }
+  It 'fails the lane when the pool cannot be paused' {
+    $sus = [regex]::Match($oc, '(?s)function Suspend-GatewayWarpPoolForLane.*?
+\}').Value
+    $sus | Should Match 'the WARP pool is still live'
   }
 }
 

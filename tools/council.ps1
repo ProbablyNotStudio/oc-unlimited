@@ -7,8 +7,11 @@
   Stage 3: a chairman synthesizes answers into one answer with an explicit
            consensus report. Synthesis is not a vote: a majority of seats can
            share a blind spot, so the chairman weighs instead of counting.
-  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent;
-  runs against http://127.0.0.1:8080.
+  Modeled on karpathy/llm-council and oh-my-opencode-slim's Council agent.
+
+  All seats and the chairman run on the local gateway's warp models only
+  (opencode-unlimited/<model> via 127.0.0.1:8090). Any provider prefix in
+  -Models/-Chairman is replaced; OFM/nvidia profile routes are ignored.
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +19,7 @@ param(
   [string]$Task = 'roblox_review',
   [string]$Prompt = '',
   [string]$PromptFile = '',
-  [string[]]$Models = @('big-pickle', 'glm-5.3-flash-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'baidu/ernie-5.5-flash-preview:free'),
+  [string[]]$Models = @('big-pickle', 'tidepool-alpha-free', 'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free', 'mimo-v2.6-flash-free', 'hy4-flash-free'),
   [hashtable]$SeatPrompts = @{},
   [switch]$Rank,
   [string]$Chairman = 'deepseek-v4.1-flash-free',
@@ -27,33 +30,50 @@ param(
   [string]$Effort = 'low',
   [int]$MaxPromptChars = 48000,
   [string]$OutDir = '',
-  [string]$BaseUrl = 'http://127.0.0.1:8080/v1/chat/completions',
-  [string]$ApiKey = 'local-test-key',
+  [string]$BaseUrl = 'https://opencode.ai/inference/openai/v1/chat/completions',
+  [string]$ApiKey = 'public',
   [string]$ProfileFile = (Join-Path $env:USERPROFILE '.config\oc-unlimited\council-profiles.json')
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Warp-only: the council always uses the local gateway's unlimited provider.
+# Any provider prefix in -Models/-Chairman is replaced, and OFM/nvidia profile
+# routes are ignored so a stale profile cannot pull a seat off the warp lane.
+function ConvertTo-WarpModel {
+  param([string]$Model)
+  if (-not $Model) { return '' }
+  # The gateway takes bare ids on its warp/unlimited lane; a provider prefix
+  # (opencode/, ofm/, nvidia/, workbuddy/) is stripped, never forwarded.
+  return ($Model -replace '^[A-Za-z0-9_.-]+/', '')
+}
+
+if ($BaseUrl -eq 'https://opencode.ai/inference/openai/v1/chat/completions') {
+  $BaseUrl = 'http://127.0.0.1:8090/v1/chat/completions'
+}
+if ($ApiKey -eq 'public') { $ApiKey = 'local-test-key' }
+$Models = @($Models | ForEach-Object { ConvertTo-WarpModel $_ } | Where-Object { $_ } | Select-Object -Unique)
+$Chairman = ConvertTo-WarpModel $Chairman
+
+# Sweep key-bearing curl configs left by older council runs (they used to be
+# never deleted). Only *.curl.cfg under council-* temp dirs are removed; the
+# run artifacts (responses, logs) are kept for diagnosis.
+try {
+  Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'council-*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ChildItem $_.FullName -Filter '*.curl.cfg' -File -ErrorAction SilentlyContinue } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+} catch {}
+
 if (-not $OutDir) {
   $OutDir = Join-Path $env:TEMP ('council-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# Optional per-model routes for providers that are not on the local gateway.
-# File shape: { "models": { "<id>": { "baseUrl": "...", "apiKey": "...", "model": "..." } } }
-# Keep this file outside the repository; it holds credentials.
+# Profile routes are deliberately ignored in warp-only mode. The saved file
+# carries OFM/nvidia keys and baseUrls; loading it would pull seats off the
+# gateway while still labelling them as warp models.
 $profiles = @{}
-if ($ProfileFile -and (Test-Path -LiteralPath $ProfileFile)) {
-  try {
-    $cfg = [IO.File]::ReadAllText($ProfileFile) | ConvertFrom-Json
-    if ($cfg.PSObject.Properties['models']) {
-      foreach ($p in $cfg.models.PSObject.Properties) { $profiles[$p.Name] = $p.Value }
-    }
-  } catch {
-    Write-Host ("council: profile file unreadable ({0}); gateway routes only" -f $_.Exception.Message) -ForegroundColor Yellow
-  }
-}
 
 $prompts = @{
   roblox_build = @"
@@ -193,13 +213,16 @@ function Start-Call {
   $argLine = '-sS --max-time {0} -K "{1}" --data-binary "@{2}" -o "{3}" {4}' -f $MaxTimeSec, $cfgPath, $bodyPath, $respPath, $route.BaseUrl
   $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru `
     -RedirectStandardError $errPath
-  [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Since = [Diagnostics.Stopwatch]::StartNew() }
+  [pscustomobject]@{ Model = $Model; Tag = $Tag; Prompt = $Prompt; Max = $effectiveMax; Process = $p; Resp = $respPath; Err = $errPath; Cfg = $cfgPath; Since = [Diagnostics.Stopwatch]::StartNew() }
 }
 
 function Read-Call {
   param($Call)
   try { $Call.Process.WaitForExit() } finally { $Call.Process.Dispose() }
   $Call.Since.Stop()
+  # The curl config holds the raw upstream bearer key in plaintext. Delete it
+  # the moment the call finishes; never leave credentials in %TEMP%.
+  if ($Call.Cfg) { Remove-Item -LiteralPath $Call.Cfg -Force -ErrorAction SilentlyContinue }
   $text = ''
   if (Test-Path -LiteralPath $Call.Resp) { $text = [IO.File]::ReadAllText($Call.Resp) }
   $err = ''

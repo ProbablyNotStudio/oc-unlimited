@@ -50,6 +50,7 @@ function Get-PanelProcesses {
 function Invoke-Oc2api([string[]]$CommandArgs) {
   if ($DryRun) { Write-Step ('dry-run: oc2api.ps1 {0}' -f ($CommandArgs -join ' ')); return }
   & powershell -NoProfile -ExecutionPolicy Bypass -File $oc2api @CommandArgs
+  if ($LASTEXITCODE -ne 0) { throw "oc2api.ps1 $($CommandArgs -join ' ') failed with exit $LASTEXITCODE" }
 }
 
 function Get-WarpState {
@@ -72,7 +73,7 @@ function Get-WgcfState {
 
 function Get-GatewayReady {
   try {
-    $h = Invoke-RestMethod 'http://127.0.0.1:8080/healthz' -TimeoutSec 3
+    $h = Invoke-RestMethod 'http://127.0.0.1:8090/healthz' -TimeoutSec 3
     return [bool]$h.ready
   } catch { return $false }
 }

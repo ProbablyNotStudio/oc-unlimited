@@ -29,8 +29,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $acctDir = Join-Path $Root 'wgcf-accounts'
 $freshSec = 900
-$targetClean = 5
-$lowWater = 4
+# Keep in sync with oc2api.ps1 InventoryTarget/InventoryLowWater (1:1 policy).
+$targetClean = 1
+$lowWater = 0
 $ceiling = 50
 $keep = @('account_175', 'account_168')
 $useTtlSec = 180
@@ -122,7 +123,7 @@ function Test-MutexHeld {
 }
 
 # --- gateway ---------------------------------------------------------------
-$health = Get-HttpJson 'http://127.0.0.1:8080/healthz' 3000
+$health = Get-HttpJson 'http://127.0.0.1:8090/healthz' 3000
 if ($health) {
     if ($health.ready) {
         Add-Result 'gateway' 'PASS' ("ready {0}; models {1}/{2}; proxies {3}/{4}" -f $health.version, $health.models.exposed, $health.models.total, $health.proxies.healthy, $health.proxies.total) ''
@@ -136,7 +137,7 @@ if ($health) {
         Add-Result 'gateway.proxies' 'WARN' ("{0}/{1} proxies healthy" -f $health.proxies.healthy, $health.proxies.total) 'check upstream / rotate'
     }
 } else {
-    Add-Result 'gateway' 'FAIL' 'healthz unreachable (127.0.0.1:8080)' 'start the gateway / panel'
+    Add-Result 'gateway' 'FAIL' 'healthz unreachable (127.0.0.1:8090)' 'start the gateway / panel'
 }
 
 # --- wgcf pool -------------------------------------------------------------

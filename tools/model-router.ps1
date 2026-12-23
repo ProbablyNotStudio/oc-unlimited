@@ -8,7 +8,7 @@
   tools/model-router.mjs, which re-sends a request to the next free model in
   the chain and remembers which models are cooling down.
 
-  Clients point at http://127.0.0.1:8083/v1 instead of http://127.0.0.1:8080/v1.
+  Clients point at http://127.0.0.1:8083/v1 instead of http://127.0.0.1:8090/v1.
   Any model id works: ask for a blocked model and it is served by an open one,
   with x-router-model naming the model that answered.
 
@@ -71,6 +71,10 @@ function Start-Router {
     $env:OC_ROUTER_LISTEN = "127.0.0.1:$Port"
     $env:OC_ROUTER_STATE = $stateFile
     $env:OC_ROUTER_LOG = $logFile
+    # App-only scope: on total exhaustion the router must NOT fall back to the
+    # system WARP registration reset (that churns the whole host). Rotation and
+    # identity recovery stay with the agent-owned app-only path.
+    $env:OC_ROUTER_RESET = '0'
     if ($Chain) { $env:OC_ROUTER_CHAIN = $Chain }
 
     # UseShellExecute detaches the child: Start-Process -RedirectStandardOutput
@@ -85,14 +89,19 @@ function Start-Router {
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
 
-    Set-Content -LiteralPath $pidFile -Value $proc.Id -Encoding ASCII
-
     $ready = $false
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 400
         if (Get-RouterHealth) { $ready = $true; break }
         if ($proc.HasExited) { break }
+    }
+
+    # Publish the PID only once the listener answers. An early write lets two
+    # overlapping starters both pass the "already running" check and leaves a
+    # dead PID naming the loser that failed to bind the port.
+    if ($ready -and -not $proc.HasExited) {
+        Set-Content -LiteralPath $pidFile -Value $proc.Id -Encoding ASCII
     }
 
     if (-not $ready) {
