@@ -161,7 +161,14 @@ function Start-Gateway {
   }
 
   if (-not (Test-Path $exe))    { Write-Err "gateway binary not found under $root"; return $false }
-  if (-not (Test-Path $config)) { Write-Err "config.json not found under $root"; return $false }
+  if (-not (Test-Path $config)) {
+    $example = Join-Path $root 'config.example.json'
+    if (Test-Path $example) {
+      Copy-Item $example $config
+      Write-Warn "config.json missing; created from config.example.json (edit if needed)"
+    } else {
+      Write-Err "config.json not found under $root"; return $false }
+    }
   if (-not (Test-GatewayWarpCoexistence)) { return $false }
 
   Clear-ProxyEnv
