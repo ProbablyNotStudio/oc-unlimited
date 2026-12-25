@@ -1,3 +1,10 @@
+## v1.13.106 - 2026-12-25
+
+- **Router: retry stale visual/responses continuation without replayed reasoning.** A 400 like `Responses continuation requires its original connection and model` (or an expired/missing reasoning reference) is now retried once on the same model with `reasoning_details`/`previous_response_id` stripped, so image/vision turns don't fail when OpenCode replays an upstream reasoning reference after a model/connection change. Covered by `tools/router-selftest.mjs` (60/60).
+- **Model/config cleanup.** `models.txt` drops stale `seaglass-alpha-free`/`subq-savant-1.4-free` to match the 9 live gateway models. `config.example.json` refreshed (adds `keys_direct`, stream-resume fields, `password_hash`; normalized encoding/EOL).
+- **WARP panel/autostart.** Autostart/doctor recognize the WARP panel launcher; `warp-autostart.ps1` starts the router in parallel (no panel delay); WARP panel paints health after startup.
+- Verified: `node tools/router-selftest.mjs` 60/60; `powershell -NoProfile -File tools/test-quiet.ps1` 536/536.
+
 ## v1.13.105 - 2026-12-14
 
 - **Gateway moved off 8080.** `steamwebhelper` holds `::1:8080` and another app needs `:8080`, so the gateway now binds `127.0.0.1:8090` (`config.json` `listen`). Router (`:8083`) upstreams to `:8090`; dashboard stays `:8081`.

@@ -172,7 +172,8 @@ function Start-Gateway {
   if (-not (Test-GatewayWarpCoexistence)) { return $false }
 
   Clear-ProxyEnv
-  Write-Info 'starting gateway (WARP registration takes a few seconds)...'
+  if ($NoWait) { Write-Info 'starting gateway (WARP registers in the background)...' }
+  else { Write-Info 'starting gateway (WARP registration takes a few seconds)...' }
   Rotate-Log $logFile
   Rotate-Log "$logFile.err"
   $proc = Start-Process -FilePath $exe -ArgumentList @('-config', ('"' + $config + '"')) `
@@ -6148,8 +6149,10 @@ function Show-Doctor {
     $taskArgs = [string]$act.Arguments
     $issues = @()
     if ($t.Principal.RunLevel -ne 'Highest') { $issues += ('RunLevel=' + $t.Principal.RunLevel) }
-    if ($execName -ne 'powershell.exe') { $issues += ('exec=' + $execName) }
-    if ($taskArgs -notmatch 'oc-unlimited-gui\.ps1') { $issues += 'wrong script' }
+    $isWarp = (($execName -ieq 'wscript.exe') -and ($taskArgs -match 'OpenCode_Unlimited\.vbs|warp-autostart\.ps1')) -or
+              (($execName -ieq 'powershell.exe') -and ($taskArgs -match 'warp-autostart\.ps1|oc-unlimited-warp\.ps1')) -or
+              (($execName -ieq 'cmd.exe') -and ($taskArgs -match 'OpenCode Unlimited WARP\.cmd'))
+    if (-not $isWarp) { $issues += ('not WARP autostart: ' + $execName) }
     # Same check Test-BootTask makes: a logon trigger with no delay fires
     # before DHCPv6/WARP is usable.
     $delay = ''

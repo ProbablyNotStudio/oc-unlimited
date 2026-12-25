@@ -2843,12 +2843,22 @@ function Cleanup-Tasks {
   $script:TaskCleanup = @()
 }
 
+function Test-WarpBootAction {
+  param($Action)
+  $execName = [IO.Path]::GetFileName([string]$Action.Execute)
+  $taskArgs = [string]$Action.Arguments
+  if ($execName -ieq 'wscript.exe') { return [bool]($taskArgs -match 'OpenCode_Unlimited\.vbs|warp-autostart\.ps1') }
+  if ($execName -ieq 'powershell.exe') { return [bool]($taskArgs -match 'warp-autostart\.ps1|oc-unlimited-warp\.ps1') }
+  if ($execName -ieq 'cmd.exe') { return [bool]($taskArgs -match 'OpenCode Unlimited WARP\.cmd') }
+  return $false
+}
+
 function Test-BootTask {
   try {
     $t = Get-ScheduledTask -TaskName 'OpenCode Unlimited' -ErrorAction Stop
     if ($t.Principal.RunLevel -ne 'Highest') { return $false }
-    if ([IO.Path]::GetFileName([string]$t.Actions[0].Execute) -ne 'powershell.exe') { return $false }
-    if ([string]$t.Actions[0].Arguments -notmatch 'oc-unlimited-gui\.ps1') { return $false }
+    # The WARP panel owns boot; a plain-GUI task would replace it at next logon.
+    if (-not (Test-WarpBootAction $t.Actions[0])) { return $false }
     # A logon trigger with no delay fires before DHCPv6/WARP is usable.
     $delay = ''
     try { $delay = [string]$t.Triggers[0].Delay } catch {}
@@ -2859,9 +2869,14 @@ function Test-BootTask {
 
 function Repair-BootTask {
   try {
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-      -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ($script:Root + '\oc-unlimited-gui.ps1') + '" -NoConsole') `
-      -WorkingDirectory $script:Root
+    $hiddenVbs = Join-Path $env:LOCALAPPDATA 'oc-unlimited\hidden\OpenCode_Unlimited.vbs'
+    if (Test-Path -LiteralPath $hiddenVbs) {
+      $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"' + $hiddenVbs + '"') -WorkingDirectory $script:Root
+    } else {
+      $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ($script:Root + '\tools\warp-autostart.ps1') + '"') `
+        -WorkingDirectory $script:Root
+    }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
     # Give DHCPv6/WARP a head start; the panel retries anyway if this is not enough.
     try { $trigger.Delay = 'PT30S' } catch {}

@@ -510,6 +510,38 @@ function wantsModelRewrite(urlPath) {
   return ROUTED_PATHS.has(urlPath.split('?')[0])
 }
 
+// Upstream rejects a replayed reasoning reference once the connection or model
+// that minted it is gone ("Responses continuation requires its original
+// connection and model"). The reference is optional history, so retry once
+// without it instead of failing the turn.
+function isStaleContinuation(text) {
+  if (!text) return false
+  if (/Responses continuation requires its original connection/i.test(text)) return true
+  return /reasoning (?:item|reference)/i.test(text) && /(?:not found|expir|does not exist|no longer)/i.test(text)
+}
+
+function stripStaleReasoning(payload) {
+  const out = Object.assign({}, payload)
+  let changed = false
+  if (Array.isArray(out.messages)) {
+    let hit = false
+    out.messages = out.messages.map((m) => {
+      if (!m || typeof m !== 'object' || !('reasoning_details' in m)) return m
+      const copy = Object.assign({}, m)
+      delete copy.reasoning_details
+      hit = true
+      return copy
+    })
+    if (hit) changed = true
+  }
+  if (Array.isArray(out.input)) {
+    const kept = out.input.filter((item) => !(item && typeof item === 'object' && item.type === 'reasoning'))
+    if (kept.length !== out.input.length) { out.input = kept; changed = true }
+  }
+  if ('previous_response_id' in out) { delete out.previous_response_id; changed = true }
+  return { payload: out, changed }
+}
+
 async function routeChat(req, res, body) {
   let payload
   try {
@@ -538,19 +570,37 @@ async function routeChat(req, res, body) {
 
     for (const model of list) {
       tried++
-      const attemptBody = Buffer.from(JSON.stringify(Object.assign({}, payload, { model })))
-      headers['content-length'] = String(attemptBody.length)
-      let upstream
-      try {
-        upstream = await callUpstream(req.url, req.method, headers, attemptBody)
-      } catch (err) {
-        const aborted = err && err.name === 'AbortError'
-        markFail(model, aborted ? 'timeout' : 'network', SHORT_COOLDOWN_SEC)
-        lastStatus = 504
-        lastText = aborted ? `no response within ${ATTEMPT_TIMEOUT_MS / 1000}s` : String(err && err.message ? err.message : err)
-        logLine(`attempt ${tried} ${model}: ${lastText}`)
-        continue
+      let attemptPayload = Object.assign({}, payload, { model })
+      let upstream = null
+      let detail = ''
+      for (let leg = 0; leg < 2; leg++) {
+        const attemptBody = Buffer.from(JSON.stringify(attemptPayload))
+        headers['content-length'] = String(attemptBody.length)
+        upstream = null
+        try {
+          upstream = await callUpstream(req.url, req.method, headers, attemptBody)
+        } catch (err) {
+          const aborted = err && err.name === 'AbortError'
+          markFail(model, aborted ? 'timeout' : 'network', SHORT_COOLDOWN_SEC)
+          lastStatus = 504
+          lastText = aborted ? `no response within ${ATTEMPT_TIMEOUT_MS / 1000}s` : String(err && err.message ? err.message : err)
+          logLine(`attempt ${tried} ${model}: ${lastText}`)
+          break
+        }
+        if (upstream.status >= 200 && upstream.status < 300) break
+        try { detail = (await upstream.text()).slice(0, 400) } catch {}
+        if (leg === 0 && upstream.status === 400 && isStaleContinuation(detail)) {
+          const stripped = stripStaleReasoning(attemptPayload)
+          if (stripped.changed) {
+            logLine(`retrying ${model} without stale reasoning references: ${detail.slice(0, 120)}`)
+            attemptPayload = stripped.payload
+            upstream = null
+            continue
+          }
+        }
+        break
       }
+      if (!upstream) continue
 
       if (upstream.status >= 200 && upstream.status < 300) {
         markOk(model)
@@ -569,8 +619,6 @@ async function routeChat(req, res, body) {
       }
 
       const kind = classify(upstream.status)
-      let detail = ''
-      try { detail = (await upstream.text()).slice(0, 400) } catch {}
       lastStatus = upstream.status
       lastText = detail
 

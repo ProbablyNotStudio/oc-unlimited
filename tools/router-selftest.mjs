@@ -117,6 +117,11 @@ function startStub(port) {
       res.end(JSON.stringify({ error: { message: 'messages: expected an array', type: 'invalid_request_error' } }))
       return
     }
+    if (model === 'delta-free' && /STALE_REF/.test(body.toString('utf8')) && /"reasoning_details"/.test(body.toString('utf8'))) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'Responses continuation requires its original connection and model', type: 'invalid_request_error' } }))
+      return
+    }
     if (model === 'delta-free' && /STREAMME/.test(body.toString('utf8'))) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.write('data: {"choices":[{"delta":{"content":"he"}}]}\n\n')
@@ -369,6 +374,24 @@ async function main() {
     check('request error body is the upstream body', /expected an array/.test(text400), text400.slice(0, 60))
     check('request error is not retried across models', stub.seen.length - seenBefore400 === 1,
       `legs=${stub.seen.length - seenBefore400}`)
+
+    // 4b. A stale replayed reasoning reference is retried once without it.
+    const seenBeforeStale = stub.seen.length
+    res = await post(routerPort, {
+      model: 'delta-free',
+      messages: [
+        { role: 'user', content: 'STALE_REF' },
+        { role: 'assistant', content: 'ok', reasoning_details: [{ type: 'reasoning.encrypted', data: 'stale' }] },
+        { role: 'user', content: 'STALE_REF next' }
+      ],
+      max_tokens: 4
+    })
+    await res.text()
+    check('stale reasoning reference is retried on the same model',
+      res.status === 200 && res.headers.get('x-router-model') === 'delta-free',
+      `status=${res.status} model=${res.headers.get('x-router-model')}`)
+    check('stale reasoning retry sends exactly one extra leg',
+      stub.seen.length - seenBeforeStale === 2, `legs=${stub.seen.length - seenBeforeStale}`)
 
     // 5. Streaming is relayed byte for byte.
     res = await post(routerPort, { model: 'delta-free', messages: [{ role: 'user', content: 'STREAMME' }], max_tokens: 4 })

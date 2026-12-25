@@ -6,10 +6,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'oc2api.ps1'
 $entry = Join-Path $root 'OpenCode Unlimited WARP.cmd'
 
-# Bring the model router up first: opencode-unlimited points at :8083 and an
-# autostart that only opens the panel leaves the WARP model dead on login.
+# Bring the model router up in parallel with the panel: opencode-unlimited
+# points at :8083, but router startup must not delay the WARP panel/gateway.
 try {
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $engine router start | Out-Null
+  $routerArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $engine + '"'), 'router', 'start')
+  Start-Process -FilePath 'powershell.exe' -ArgumentList $routerArgs -WindowStyle Hidden | Out-Null
 } catch {
   # Router failure is not fatal to the panel - preflight reports it.
 }
