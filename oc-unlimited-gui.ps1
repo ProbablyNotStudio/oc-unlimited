@@ -3290,11 +3290,9 @@ function Cancel-Pending {
   if ($label -eq 'free-usage resume') { $script:FreeUsageBusy = $false; $script:FreeUsageBusySession = ''; $script:FreeUsageResumeStartedAt = [int64]0 }
   Enable-Buttons
   Log 'cancelled current command'
-  # taskkill /F gives rotation no chance to run its own teardown; restore the
-  # route here so a cancelled rotation cannot strand a tunnel. Run it through
-  # the normal pending pipeline instead of Start-Process -Wait on the UI thread.
+  # Cleanup is manual after cancel (auto-run made cancel look like it did nothing).
   if ($label -match 'rotation|fresh|wgcf|auto-scale|WARP') {
-    Run-Mgr @('wgcf-cleanup') 'rotation cleanup after cancel'
+    Log 'rotation/WARP was cancelled; run "WARP -> Cleanup stale routes" if route is stuck'
   }
   Refresh-Status
   Start-NextQueuedMgr
