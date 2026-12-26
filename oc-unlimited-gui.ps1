@@ -2697,8 +2697,9 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
     $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
     $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+    $dirLiteral = "'" + ([string]$WorkDir -replace "'", "''") + "'"
     $highPw = [string]((Get-Content -LiteralPath $highCfg -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password)
-    $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+    $psCommand = "Set-Location -LiteralPath $dirLiteral; " + ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
     if ($hasWt) {
@@ -2959,6 +2960,7 @@ function Register-HighSession([string]$SessionId, [int]$Port) {
 function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
   if (-not (Test-Path $script:Exe)) { Log "opencode.exe not found: $($script:Exe)"; return $false }
   if (-not (Test-Path $Dir)) { $Dir = $script:Root }
+  if (-not $Arguments -or $Arguments.Count -eq 0) { $Arguments = @($Dir) }
   if ($Elevated) {
     # A High TUI still talks to a shared server, and that server is what runs
     # tools. Attaching the elevated TUI to the High companion service keeps
@@ -2995,7 +2997,8 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
       $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
       $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
       $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
-      $psCommand = [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+      $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
+      $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
       $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
       if ($hasWt) {
         $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
@@ -3024,7 +3027,8 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
     $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
     $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
     $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
-    $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+    $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
+    $psCommand = "Set-Location -LiteralPath $dirLiteral; " + ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     if ($hasWt) {
       $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
