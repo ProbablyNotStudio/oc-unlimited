@@ -513,7 +513,7 @@ $fontHdr  = New-Object Drawing.Font('Segoe UI', 8, [Drawing.FontStyle]::Bold)
 # ---------------------------------------------------------------- ui
 $form = New-Object Windows.Forms.Form
 $form.Text            = 'OpenCode Unlimited'
-$form.ClientSize      = New-Object Drawing.Size(940, 968)
+$form.ClientSize      = New-Object Drawing.Size(940, 880)
 $form.BackColor       = $C.Bg
 $form.ForeColor       = $C.Text
 $form.Font            = $fontUI
@@ -991,7 +991,7 @@ New-Card 'Direct-client WARP (opencode lane)' 20 472 900 160 $C.Green | Out-Null
 $bFresh = New-Btn 'Fresh WARP Block' 40 510 130 32 $C.Green
 $bFresh.Add_Click({
   $m = Get-SelectedModel
-  Run-Mgr @('fresh', $m) "fresh WARP block (verify with $m)"
+  Run-Mgr @('warp-fresh', $m) "fresh WARP block (verify with $m)"
 })
 $bForceWarp = New-Btn 'Force WARP' 176 510 136 32 $C.Green
 $bForceWarp.Add_Click({
@@ -1040,9 +1040,17 @@ $bUnlock.Add_Click({ Run-Mgr @('desktop-unlock') 'desktop unlock' })
 # so openhop's App-Only proxy goes away until WARP is connected again. Both
 # verify warp=on instead of trusting "Connected".
 $bLaneWarp = New-Btn 'Connect WARP' 40 592 150 32 $C.Green
-$bLaneWarp.Add_Click({ Run-Mgr @('lane-connect', 'warp') 'connect WARP lane' })
+$bLaneWarp.Add_Click({ Run-Mgr @('lane-connect', 'warp', '-AppOnly') 'connect WARP lane (app-only)' })
 $bLaneWgcf = New-Btn 'Connect wgcf' 198 592 150 32
 $bLaneWgcf.Add_Click({ Run-Mgr @('lane-connect', 'wgcf') 'connect wgcf lane' })
+$bDisconnect = New-Btn 'Disconnect' 356 592 120 32 $C.Red
+$bDisconnect.Add_Click({
+  $r = [Windows.Forms.MessageBox]::Show(
+    "Disconnect all lanes (WARP/wgcf/usque/app proxy)?`n`nActive requests may fail.",
+    'OpenCode Unlimited', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning)
+  if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
+  Run-Mgr @('disconnect') 'disconnect all lanes'
+})
 
 # Usque lane toggle: swaps the gateway between its internal WARP pool and the
 # usque MASQUE/TCP-443 exits, the only egress that works on networks dropping
@@ -1070,6 +1078,83 @@ function Update-UsqueToggle {
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
 $script:UsqueOn = Get-UsqueLaneOn
+$script:UsqueRebuildAt = [int64]0
+$script:UsqueMaintainAt = [int64]0
+$script:UsqueMaintSpawnAt = [int64]0
+
+function Get-UsqueLaneInfo {
+  $info = [pscustomobject]@{ Configured = $false; Enabled = $false; Auto = $false; Target = 6; Mode = 'http2'; Alive = 0; Healthy = 0; Total = 0 }
+  $p = Join-Path $script:Root 'usque-pool.json'
+  if (-not (Test-Path -LiteralPath $p)) { return $info }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $info }
+  $info.Configured = $true; $info.Enabled = [bool]$j.enabled; $info.Auto = [bool]$j.auto
+  if ($j.PSObject.Properties['target_count'] -and [int]$j.target_count -gt 0) { $info.Target = [int]$j.target_count }
+  elseif ($j.PSObject.Properties['count'] -and [int]$j.count -gt 0) { $info.Target = [int]$j.count }
+  if ($j.mode) { $info.Mode = [string]$j.mode }
+  $exits = @($j.exits); $info.Total = $exits.Count
+  foreach ($e in $exits) {
+    if (-not $e) { continue }; $ep = 0
+    if ([int]::TryParse([string]$e.pid, [ref]$ep) -and $ep -gt 0) {
+      $proc = Get-Process -Id $ep -ErrorAction SilentlyContinue
+      if ($proc -and $proc.ProcessName -eq 'usque') { $info.Alive++; if ($e.healthy) { $info.Healthy++ } }
+    }
+  }
+  return $info
+}
+
+function Test-UsqueLaneOwned {
+  $info = Get-UsqueLaneInfo
+  return [bool]($info.Configured -and $info.Enabled -and ($info.Alive -gt 0 -or $info.Auto))
+}
+
+function Start-UsqueDetached([string[]]$CmdArgs, [string]$Tag) {
+  if (-not (Test-Elevated)) { return $false }
+  if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
+  $logDir = Join-Path $script:Root 'wgcf-accounts\logs'
+  try { if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } } catch {}
+  $stem = Join-Path $logDir ('usque-' + $Tag)
+  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $script:Mgr + '"')) + @($CmdArgs)
+  try {
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -PassThru `
+      -RedirectStandardOutput ($stem + '.out') -RedirectStandardError ($stem + '.err')
+    Log ("usque $Tag started pid=$($p.Id): $($CmdArgs -join ' ')"); return $true
+  } catch { Log ("usque $Tag launch failed: " + $_.Exception.Message); return $false }
+}
+
+function Maybe-RebuildUsqueLane {
+  if (-not (Test-Elevated) -or $script:Pending) { return }
+  $info = Get-UsqueLaneInfo
+  if (-not $info.Configured -or -not $info.Enabled -or -not $info.Auto -or $info.Alive -gt 0) { return }
+  if (Test-ActiveEgressRecovery) { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:UsqueRebuildAt -and ($now - $script:UsqueRebuildAt) -lt 180) { return }
+  $script:UsqueRebuildAt = $now
+  Log 'usque: lane enabled but no exit is alive; rebuilding'
+  [void](Start-UsqueDetached @('usque-pool', [string]$info.Target, [string]$info.Mode, '-SystemImpact') 'rebuild')
+}
+
+function Maybe-MaintainUsqueLane {
+  if ($script:Pending) { return }
+  $info = Get-UsqueLaneInfo
+  if (-not $info.Enabled -or $info.Alive -eq 0) { return }
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:UsqueMaintainAt -and ($now - $script:UsqueMaintainAt) -lt 30) { return }
+  $script:UsqueMaintainAt = $now
+  $tick = 180; $last = [int64]0
+  try {
+    $j = Get-Content -LiteralPath (Join-Path $script:Root 'usque-pool.json') -Raw | ConvertFrom-Json
+    $rm = if ($j.PSObject.Properties['rotate_minutes']) { [int]$j.rotate_minutes } else { 15 }
+    $n = if ($info.Total -gt 0) { $info.Total } else { 1 }
+    $tick = if ($rm -gt 0) { [int][Math]::Ceiling(($rm * 60) / $n) } else { 300 }
+    if ($j.PSObject.Properties['last_rotate']) { try { $last = [int64]$j.last_rotate } catch { $last = 0 } }
+  } catch {}
+  if ($tick -lt 60) { $tick = 60 }
+  $due = ($last -le 0 -or ($now - $last) -ge $tick)
+  $needReconcile = ($info.Alive -lt $info.Total) -or ($info.Healthy -lt $info.Alive)
+  if ((-not $due -and -not $needReconcile) -or ($script:UsqueMaintSpawnAt -and ($now - $script:UsqueMaintSpawnAt) -lt 120)) { return }
+  $script:UsqueMaintSpawnAt = $now
+  [void](Start-UsqueDetached @('usque-maintain') 'maintain')
+}
 $script:UsqueBtn = New-Btn 'Usque Lane' 750 554 150 32
 Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $script:UsqueOn
 $script:UsqueBtn.Add_Click({
@@ -1085,9 +1170,24 @@ $script:UsqueBtn.Add_Click({
     Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $false
     Run-Mgr @('usque-stop') 'stop usque lane'
   } else {
+    $n = '6'
+    $mode = 'http2'
+    try {
+      $p = Join-Path $script:Root 'usque-pool.json'
+      if (Test-Path -LiteralPath $p) {
+        $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($j.PSObject.Properties['target_count'] -and [int]$j.target_count -gt 0) { $n = [string][int]$j.target_count }
+        elseif ($j.PSObject.Properties['count'] -and [int]$j.count -gt 0) { $n = [string][int]$j.count }
+        if ($j.mode) { $mode = [string]$j.mode }
+      }
+    } catch {}
+    $r = [Windows.Forms.MessageBox]::Show(
+      "Start the usque lane ($n x $mode, TCP/443, system impact)?`n`nThis stops/starts the CloudflareWARP service.",
+      'OpenCode Unlimited', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question)
+    if ($r -ne [Windows.Forms.DialogResult]::Yes) { return }
     $script:UsqueOn = $true
     Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $true
-    Run-Mgr @('usque-pool') 'start usque lane (TCP/443 exits)'
+    Run-Mgr @('usque-pool', $n, $mode, '-SystemImpact') "start usque lane ($n x $mode, TCP/443 exits)"
   }
 })
 # Our Free Model sidecar toggle. Default OFF: the panel never starts it by
@@ -1690,159 +1790,9 @@ $bWatchdog.Add_Click({
   Log ('watchdog ' + $(if ($script:WatchdogOn) { 'enabled' } else { 'disabled' }))
 })
 
-# --- gemini-web bridge card (cookie-backed Gemini, no API key)
-New-Card 'gemini-web bridge (cookie-backed Gemini)' 20 640 900 80 $C.Blue | Out-Null
-$bBridgeRefresh = New-Btn 'Refresh Cookies' 40 670 160 32 $C.Green
-$bBridgeRefresh.Add_Click({
-  Log 'extracting Chrome cookies for gemini-web bridge...'
-  $pyExe = Get-PythonExe
-  if (-not $pyExe) { Log 'python not found - cannot refresh cookies'; return }
-  $extract = Join-Path $script:Root '..\gweb-bridge\extract_cookies.py'
-  if (-not (Test-Path -LiteralPath $extract)) { Log 'extract_cookies.py not found'; return }
-  $cookieDb = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Network\Cookies'
-  if (-not (Test-Path -LiteralPath $cookieDb)) { Log "Chrome cookie DB not found: $cookieDb"; return }
-  $out = [IO.Path]::GetTempFileName()
-  $err = [IO.Path]::GetTempFileName()
-  try {
-    $r = & $pyExe $extract $cookieDb 2>$err
-    if ($LASTEXITCODE -ne 0) {
-      $e = Get-Content $err -Raw -ErrorAction SilentlyContinue
-      Log "cookie extraction failed: $($e.Trim())"
-      return
-    }
-    $j = $r | ConvertFrom-Json -ErrorAction Stop
-    $psid = [string]$j.psid
-    $psidts = [string]$j.psidts
-    if (-not $psid -or -not $psidts) { Log 'cookie extraction returned no PSID/PSIDTS'; return }
-    $bridge = Join-Path $script:Root '..\gweb-bridge\bridge.py'
-    if (-not (Test-Path -LiteralPath $bridge)) { Log 'bridge.py not found'; return }
-    $content = Get-Content -LiteralPath $bridge -Raw
-    $content = $content -replace '(?s)PSID\s*=\s*\(.*?\)', ('PSID = ("' + $psid + '")')
-    $content = $content -replace '(?m)^PSIDTS\s*=.*$', ('PSIDTS = "' + $psidts + '"')
-    $email = [string]$j.email
-    $content = $content -replace '(?m)^ACCOUNT_EMAIL\s*=.*$', ('ACCOUNT_EMAIL = "' + $email.Replace('\', '\\').Replace('"', '\"') + '"')
-    [IO.File]::WriteAllText($bridge, $content, (New-Object System.Text.UTF8Encoding($false)))
-    $login = if ($email) { $email } else { '(unknown)' }
-    Log "cookies refreshed (psid_len=$($j.psid_len), psidts_len=$($j.psidts_len), account=$login)"
-  } catch {
-    Log "cookie refresh failed: $($_.Exception.Message)"
-  } finally {
-    Remove-Item $out -Force -ErrorAction SilentlyContinue
-    Remove-Item $err -Force -ErrorAction SilentlyContinue
-  }
-})
-$script:BridgeBtn = New-Btn 'gemini-web bridge' 210 670 170 32
-Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
-$script:BridgeAcctLbl = New-Lbl '' 392 678 290 18 $C.Dim
-$script:BridgeOn = $false
-$script:BridgePid = $null
-$script:BridgeBtn.Add_Click({
-  if ($script:BridgeOn) {
-    if ($script:BridgePid) {
-      try { Stop-Process -Id $script:BridgePid -Force -ErrorAction SilentlyContinue } catch {}
-      $script:BridgePid = $null
-    } else {
-      Get-NetTCPConnection -LocalPort 18901 -ErrorAction SilentlyContinue | ForEach-Object {
-        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-      }
-    }
-    $script:BridgeOn = $false
-    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $false
-    $script:BridgeAcctLbl.Text = ''
-    Log 'gemini-web bridge stopped'
-    return
-  }
-  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
-  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
-  if (-not $pyExe) { Log 'python not found - cannot start bridge'; return }
-  $bridgeDir = Join-Path $script:Root '..\gweb-bridge'
-  if (-not (Test-Path -LiteralPath $bridgeDir)) { Log 'gweb-bridge dir not found'; return }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $pyExe
-  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18901'
-  $psi.WorkingDirectory = $bridgeDir
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.CreateNoWindow = $true
-  try {
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $script:BridgePid = $p.Id
-    $script:BridgeOn = $true
-    Set-ToggleStyle $script:BridgeBtn 'gemini-web bridge' $true
-    Log 'gemini-web bridge started on 127.0.0.1:18901'
-    try {
-      Start-Sleep -Milliseconds 600
-      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18901/account' -TimeoutSec 2 -ErrorAction Stop
-      $who = if ($acct.email) { $acct.email } else { "PSID ...$($acct.psid_suffix)" }
-      $script:BridgeAcctLbl.Text = "account: $who ($($acct.psid_len) chars)"
-    } catch {
-      $script:BridgeAcctLbl.Text = 'account: (pending)'
-    }
-  } catch {
-    Log "bridge start failed: $($_.Exception.Message)"
-  }
-})
-$script:AgyBtn = New-Btn 'antigravity' 700 670 170 32 $C.Blue
-function Set-AgyStyle([bool]$On) {
-  $dot = [char]0x25CF
-  $b = $script:AgyBtn
-  $b.Text = 'antigravity  ' + $dot + ' ' + $(if ($On) { 'On' } else { 'Off' })
-  $b.Font = $fontBtnS
-  $b.UseVisualStyleBackColor = $false
-}
-Set-AgyStyle $false
-$script:AgyOn = $false
-$script:AgyPid = $null
-$script:AgyBtn.Add_Click({
-  if ($script:AgyOn) {
-    if ($script:AgyPid) {
-      try { Stop-Process -Id $script:AgyPid -Force -ErrorAction SilentlyContinue } catch {}
-      $script:AgyPid = $null
-    } else {
-      Get-NetTCPConnection -LocalPort 18902 -ErrorAction SilentlyContinue | ForEach-Object {
-        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-      }
-    }
-    $script:AgyOn = $false
-    Set-AgyStyle $false
-    Log 'antigravity bridge stopped'
-    return
-  }
-  $pyExe = Join-Path $env:LOCALAPPDATA 'Temp\opencode\gwebapi\.venv\Scripts\python.exe'
-  if (-not (Test-Path -LiteralPath $pyExe)) { $pyExe = Get-PythonExe }
-  if (-not $pyExe) { Log 'python not found - cannot start antigravity bridge'; return }
-  $agyDir = Join-Path $script:Root '..\antigravity-bridge'
-  if (-not (Test-Path -LiteralPath $agyDir)) { Log 'antigravity-bridge dir not found'; return }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $pyExe
-  $psi.Arguments = '-m uvicorn bridge:app --host 127.0.0.1 --port 18902'
-  $psi.WorkingDirectory = $agyDir
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.CreateNoWindow = $true
-  try {
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $script:AgyPid = $p.Id
-    $script:AgyOn = $true
-    Set-AgyStyle $true
-    Log 'antigravity bridge started on 127.0.0.1:18902'
-    try {
-      Start-Sleep -Milliseconds 900
-      $acct = Invoke-RestMethod -Uri 'http://127.0.0.1:18902/account' -TimeoutSec 3 -ErrorAction Stop
-      Log "antigravity account: $($acct.email) [$($acct.project)]"
-    } catch {
-      Log 'antigravity account: (pending)'
-    }
-  } catch {
-    Log "antigravity bridge start failed: $($_.Exception.Message)"
-  }
-})
-
 # --- config card
-New-Card 'Config && Sessions' 20 728 900 80 $C.Yellow | Out-Null
-$bConfig = New-Btn 'Config Editor' 40 760 150 32
+New-Card 'Config && Sessions' 20 640 900 80 $C.Yellow | Out-Null
+$bConfig = New-Btn 'Config Editor' 40 672 150 32
 $bConfig.Add_Click({
   $configPath = $script:ConfigPath
   if (-not (Test-Path $configPath)) { Log 'config.json not found'; return }
@@ -1956,7 +1906,7 @@ $bConfig.Add_Click({
   $btnClose.Add_Click({ $dlg.Close() })
   [void]$dlg.ShowDialog($form)
 })
-$bExportSess = New-Btn 'Export Sessions' 198 760 150 32
+$bExportSess = New-Btn 'Export Sessions' 198 672 150 32
 $bExportSess.Add_Click({
   $outFile = Join-Path $env:TEMP ('opencode_sessions_' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
   try {
@@ -1967,7 +1917,7 @@ $bExportSess.Add_Click({
     Log "export failed: $($_.Exception.Message)"
   }
 })
-$bImportSess = New-Btn 'Import Sessions' 356 760 150 32
+$bImportSess = New-Btn 'Import Sessions' 356 672 150 32
 $bImportSess.Add_Click({
   $dlg = New-Object Windows.Forms.OpenFileDialog
   $dlg.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
@@ -1979,35 +1929,35 @@ $bImportSess.Add_Click({
     Log "imported $added sessions"
   }
 })
-$bRepair = New-Btn 'Repair Autostart' 514 760 180 32 $C.Yellow
+$bRepair = New-Btn 'Repair Autostart' 514 672 180 32 $C.Yellow
 $bRepair.Add_Click({
   if (-not (Test-Elevated)) { Log 'autostart repair needs the elevated panel'; return }
   if (Repair-BootTask) { Log 'autostart task re-registered (RunLevel Highest)' }
   else { Log 'autostart repair failed (see oc-unlimited-gui.log)' }
 })
-$bSecrets = New-Btn 'Secrets Off OneDrive' 702 760 198 32 $C.Yellow
+$bSecrets = New-Btn 'Secrets Off OneDrive' 702 672 198 32 $C.Yellow
 $bSecrets.Add_Click({ Run-Mgr @('secrets-move') 'move wgcf secrets off OneDrive' })
 
 # --- output card
-New-Card 'Output' 20 808 900 140 $C.Blue | Out-Null
-$bDoctor = New-Btn 'Doctor' 40 820 110 32 $C.Green
+New-Card 'Output' 20 720 900 140 $C.Blue | Out-Null
+$bDoctor = New-Btn 'Doctor' 40 732 110 32 $C.Green
 $bDoctor.Add_Click({ Run-Mgr @('doctor') 'doctor (read-only checks)' })
-$bAutoFix = New-Btn 'Auto Fix' 158 820 110 32 $C.Green
+$bAutoFix = New-Btn 'Auto Fix' 158 732 110 32 $C.Green
 $bAutoFix.Add_Click({ Run-Mgr @('autofix') 'auto fix (non-destructive config repair)' })
-$bSupport = New-Btn 'Support Bundle' 276 820 140 32
+$bSupport = New-Btn 'Support Bundle' 276 732 140 32
 $bSupport.Add_Click({ Run-Mgr @('support') 'support bundle' })
-$bRelaunchApp = New-Btn 'Relaunch App' 424 820 130 32 $C.Yellow
+$bRelaunchApp = New-Btn 'Relaunch App' 424 732 130 32 $C.Yellow
 $bRelaunchApp.Add_Click({ Restart-App })
-$bCancel = New-Btn 'Cancel' 562 820 90 32
+$bCancel = New-Btn 'Cancel' 562 732 90 32
 $script:CancelBtn = $bCancel
 $bCancel.Add_Click({ Cancel-Pending })
-$bCopyDiag = New-Btn 'Copy Diag' 660 820 100 32
+$bCopyDiag = New-Btn 'Copy Diag' 660 732 100 32
 $bCopyDiag.Add_Click({ Copy-Diagnostics })
-$bClear = New-Btn 'Clear Output' 768 820 132 32
+$bClear = New-Btn 'Clear Output' 768 732 132 32
 $bClear.Add_Click({ $box.Clear(); if ($script:OutBuf) { $script:OutBuf.Clear() } })
 $lblBusy = New-Object Windows.Forms.Label
 $lblBusy.Text = ''
-$lblBusy.Location = New-Object Drawing.Point(40, 850)
+$lblBusy.Location = New-Object Drawing.Point(40, 762)
 $lblBusy.Size = New-Object Drawing.Size(700, 18)
 $lblBusy.ForeColor = $C.Yellow
 $lblBusy.BackColor = $C.Card
@@ -2016,7 +1966,7 @@ $form.Controls.Add($lblBusy)
 
 $box = New-Object Windows.Forms.TextBox
 $box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.ReadOnly = $true
-$box.Location = New-Object Drawing.Point(40, 872)
+$box.Location = New-Object Drawing.Point(40, 784)
 $box.Size = New-Object Drawing.Size(860, 72)
 $box.BackColor = $C.Field; $box.ForeColor = $C.Text
 $box.Font = $fontMono; $box.BorderStyle = 'FixedSingle'
@@ -2519,14 +2469,8 @@ function Start-GatewayIfDown {
   $h = Get-HealthSync
   if ($h) { return $false }
   if (-not (Test-InternetLink)) {
-    # No link yet: /healthz cannot answer, so a start only prints "already
-    # running". Wait for connectivity and let the watchdog resume.
-    Log 'no internet yet - waiting for connectivity'
-    if (-not $script:BootRetryUntil) {
-      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
-      $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    }
-    return $false
+    # Start anyway so the gateway is up as soon as egress appears.
+    Log 'no internet link detected - starting gateway anyway'
   }
   if (Test-GatewayWarming) {
     # The process is up but /healthz is not ready yet. Starting it again only
@@ -2535,7 +2479,7 @@ function Start-GatewayIfDown {
     if (-not $script:BootRetryUntil) {
       # Still arm the watchdog: if the pid ages past the warm window and the
       # probe never succeeds, Maybe-BootRetry will restart it.
-      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddSeconds($script:GatewayStaleSec + 120).ToUnixTimeSeconds()
       $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
     return $false
@@ -2546,7 +2490,7 @@ function Start-GatewayIfDown {
     # restart. Covers a slow upstream handshake, not just the first 5 minutes.
     Log 'gateway is up but not healthy yet - waiting for the probe'
     if (-not $script:BootRetryUntil) {
-      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddSeconds($script:GatewayStaleSec + 120).ToUnixTimeSeconds()
       $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
     return $false
@@ -2631,7 +2575,7 @@ $script:RunnerPrefix = 'OpenCode Unlimited Run '
 
 function Test-AdminCommand([string[]]$CmdArgs) {
   if (-not $CmdArgs -or $CmdArgs.Count -eq 0) { return $false }
-  return ($CmdArgs[0].ToLower() -in @('fresh', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart', 'lane-connect'))
+  return ($CmdArgs[0].ToLower() -in @('fresh', 'warp-fresh', 'warp-force', 'warp-reset', 'disconnect', 'wgcf-fresh', 'wgcf-next', 'wgcf-resume', 'wgcf-use', 'wgcf-audit', 'wgcf-setup', 'wgcf-cleanup', 'usque-pool', 'usque-stop', 'stop', 'restart', 'lane-connect'))
 }
 
 # A task that runs cmd.exe directly flashes a console/Windows Terminal window in
@@ -2674,9 +2618,14 @@ function ConvertTo-CmdSafe([string]$s) { return ($s -replace '%', '%%') }
 
 function New-RunnerWrapper([string[]]$CmdArgs, [string]$Out, [string]$Err) {
   $wrapper = Join-Path $env:TEMP ('oc-unlimited-run-' + [guid]::NewGuid().ToString('N') + '.cmd')
-  $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script:Mgr + '"'))
-  foreach ($a in $CmdArgs) { $argv += ('"' + ([string]$a).Replace('"', '""') + '"') }
-  $line = 'powershell.exe ' + ($argv -join ' ') + ' 1> "' + $Out + '" 2> "' + $Err + '"'
+  $q = { param($s) "'" + (([string]$s) -replace "'", "''") + "'" }
+  $argv = @('&', (& $q $script:Mgr))
+  foreach ($a in $CmdArgs) { $argv += (& $q ([string]$a)) }
+  $ps = ($argv -join ' ') + '; exit $LASTEXITCODE'
+  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ps))
+  $safeOut = ([string]$Out).Replace('"', '')
+  $safeErr = ([string]$Err).Replace('"', '')
+  $line = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $enc + ' 1> "' + $safeOut + '" 2> "' + $safeErr + '"'
   # Start/done sentinels. The scheduled-task path cannot see the child process,
   # so completion used to be polled through Get-ScheduledTask: ~600 ms of CIM
   # work every 500 ms tick, which froze the panel for the whole run. The wrapper
@@ -2685,9 +2634,9 @@ function New-RunnerWrapper([string[]]$CmdArgs, [string]$Out, [string]$Err) {
   $started = $wrapper + '.start'
   $done = $wrapper + '.done'
   $body = "@echo off`r`n" +
-    (ConvertTo-CmdSafe ('echo start> "' + $started + '"')) + "`r`n" +
+    (ConvertTo-CmdSafe ('echo start> "' + $started.Replace('"','') + '"')) + "`r`n" +
     (ConvertTo-CmdSafe $line) + "`r`n" +
-    (ConvertTo-CmdSafe ('echo done> "' + $done + '"')) + "`r`n" +
+    (ConvertTo-CmdSafe ('echo done> "' + $done.Replace('"','') + '"')) + "`r`n" +
     "exit /b 0`r`n"
   [IO.File]::WriteAllText($wrapper, $body, (Get-AnsiEncoding))
   return $wrapper
@@ -2743,9 +2692,7 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
     $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
-    # The scheduled task does not inherit the panel's environment. Set the
-    # High-service password in the wrapper as well as in the encoded command.
-    $body = "@echo off`r`nset OPENCODE_PASSWORD=$highPw`r`n$line`r`nexit /b 0`r`n"
+    $body = "@echo off`r`n$line`r`nexit /b 0`r`n"
     [IO.File]::WriteAllText($wrapper, (ConvertTo-CmdSafe $body), (Get-AnsiEncoding))
     $name = New-LimitedTask $wrapper $WorkDir $RunLevel
     $script:TaskCleanup += [pscustomobject]@{ Task = $name; Wrapper = $wrapper }
@@ -2843,12 +2790,20 @@ function Cleanup-Tasks {
   $script:TaskCleanup = @()
 }
 
+function Test-WarpBootAction {
+  param($Action)
+  $execName = [IO.Path]::GetFileName([string]$Action.Execute)
+  $taskArgs = [string]$Action.Arguments
+  if ($execName -ieq 'powershell.exe') { return [bool]($taskArgs -match 'oc-unlimited-gui\.ps1') }
+  return $false
+}
+
 function Test-BootTask {
   try {
     $t = Get-ScheduledTask -TaskName 'OpenCode Unlimited' -ErrorAction Stop
     if ($t.Principal.RunLevel -ne 'Highest') { return $false }
-    if ([IO.Path]::GetFileName([string]$t.Actions[0].Execute) -ne 'powershell.exe') { return $false }
-    if ([string]$t.Actions[0].Arguments -notmatch 'oc-unlimited-gui\.ps1') { return $false }
+    # Plain GUI owns boot on this machine.
+    if (-not (Test-WarpBootAction $t.Actions[0])) { return $false }
     # A logon trigger with no delay fires before DHCPv6/WARP is usable.
     $delay = ''
     try { $delay = [string]$t.Triggers[0].Delay } catch {}
@@ -2928,7 +2883,17 @@ function Get-HighLane {
     $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.ToCharArray()
     $pw = -join (1..40 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
     $cfg = [pscustomobject]@{ port = 28895; password = $pw }
-    try { [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) } catch {}
+    try {
+      [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
+      try {
+        $acl = Get-Acl -LiteralPath $cfgPath
+        $acl.SetAccessRuleProtection($true, $false)
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')
+        $acl.SetAccessRule($rule)
+        Set-Acl -LiteralPath $cfgPath -AclObject $acl
+      } catch {}
+    } catch {}
   }
   $port = [int]$cfg.port
   $alive = $false
@@ -3089,6 +3054,16 @@ function Enable-Buttons {
 function Run-Mgr {
   param([string[]]$CmdArgs, [string]$Label, [switch]$Background, [string]$Owner = '')
   $cmd = if ($CmdArgs.Count -gt 0) { ([string]$CmdArgs[0]).ToLower() } else { '' }
+  $laneOwned = @('fresh', 'warp-fresh', 'warp-force', 'disconnect', 'wgcf-fresh', 'wgcf-next',
+    'warp-reset', 'wgcf-use', 'wgcf-resume', 'autoscale', 'wgcf-register', 'wgcf-inventory',
+    'wgcf-audit', 'wgcf-parallel', 'wgcf-rescan', 'wgcf-scan-ports', 'wgcf-cleanup',
+    'wgcf-setup', 'lane-connect')
+  if ((-not $Background) -and $cmd -and ($laneOwned -contains $cmd) -and (Test-UsqueLaneOwned)) {
+    $msg = 'blocked: usque lane owns egress - stop Usque Lane first'
+    Log $msg
+    [Windows.Forms.MessageBox]::Show($msg, 'OpenCode Unlimited', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    return
+  }
   # The egress recovery gate holds only scheduled work. A user click never
   # passes -Background, so it always runs; a held command must return before the
   # queue block, or it would queue and bypass the gate on drain.
@@ -3138,7 +3113,7 @@ function Run-Mgr {
       return
     }
     $script:TaskPollAt = Get-NowMs
-    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd }
+    $script:Pending = @{ Task = $r.Task; Wrapper = $r.Wrapper; Started = ($r.Wrapper + '.start'); Done = ($r.Wrapper + '.done'); Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd; StartedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   } else {
     # quote the path: Start-Process joins the array without quoting
     $r = Start-HiddenCmd $CmdArgs $out $err
@@ -3147,7 +3122,7 @@ function Run-Mgr {
       Log 'could not start the command (see oc-unlimited-gui.log)'
       return
     }
-    $script:Pending = @{ Proc = $r.Proc; Wrapper = $r.Wrapper; Launcher = $r.Launcher; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd }
+    $script:Pending = @{ Proc = $r.Proc; Wrapper = $r.Wrapper; Launcher = $r.Launcher; Out = $out; Err = $err; Label = $Label; ShownOut = 0; ShownErr = 0; SawClean = $false; Background = [bool]$Background; Owner = $Owner; Cmd = $cmd; StartedAt = [DateTimeOffset]::Now.ToUnixTimeSeconds() }
   }
   if ($script:CancelBtn) { Set-CancelActive $true }
   $script:PendingTimer.Start()
@@ -3171,7 +3146,7 @@ function Start-NextQueuedMgr {
     # marker to preempt the command that just finished. Clear it before the
     # rotation starts, or the rotation would honor its own marker at the first
     # checkpoint and stop before testing a single account.
-    if (($own -eq 'free-usage' -or $own -eq 'force-rotate') -and $next.Args.Count -gt 0 -and ([string]$next.Args[0]).ToLower() -like 'wgcf-*') { Clear-FreeUsageYield }
+    if ($own -eq 'free-usage' -or $own -eq 'force-rotate') { Clear-FreeUsageYield }
     Run-Mgr $next.Args $next.Label -Background:$bg -Owner $own
     return
   }
@@ -3275,6 +3250,15 @@ function Cancel-Pending {
   $label = [string]$script:Pending.Label
   if ($script:Pending.ContainsKey('Task')) {
     try { Stop-ScheduledTask -TaskName $script:Pending.Task -ErrorAction SilentlyContinue } catch {}
+    try {
+      $w = [string]$script:Pending.Wrapper
+      if ($w) {
+        $leaf = [IO.Path]::GetFileName($w)
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -like "*$leaf*" } | ForEach-Object {
+          & taskkill.exe /T /F /PID $_.ProcessId 2>$null | Out-Null
+        }
+      }
+    } catch {}
   } else {
     $p = $script:Pending.Proc
     try {
@@ -3370,7 +3354,7 @@ function Maybe-StartAfterResume {
   $script:ResumeWgcfPending = $false
   try {
     if (Start-GatewayIfDown) {
-      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddSeconds($script:GatewayStaleSec + 120).ToUnixTimeSeconds()
       $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
   } catch { Write-GuiLog ('startup after resume: ' + $_.Exception.ToString()) }
@@ -3386,7 +3370,16 @@ function Maybe-Watchdog {
     $script:WatchdogMisses = 0
     return
   }
-  if (-not $script:WatchdogWasUp) { return }
+  $age = Get-GatewayPidAge
+  $listening = Test-GatewayPort
+  if (-not $script:WatchdogWasUp) {
+    # Never-ready but stuck process: recover after stale window.
+    if ($listening -and $age -ge $script:GatewayStaleSec) {
+      Log "watchdog: gateway never became ready after ${age}s - restarting it"
+      Run-Mgr @('start') 'watchdog: restart stuck gateway'
+    }
+    return
+  }
   $script:WatchdogMisses++
   if ($script:WatchdogMisses -ge 2) {
     $script:WatchdogMisses = 0
@@ -3410,11 +3403,17 @@ function Maybe-BootRetry {
   # A live gateway behind a failing probe is not "down". Leave it alone until
   # it ages past the stale window; restarting it only prints "already running".
   $age = Get-GatewayPidAge
-  if ((Test-GatewayPort) -and $age -ge 0 -and $age -lt $script:GatewayStaleSec) { return }
+  $listening = Test-GatewayPort
+  if ($listening -and $age -ge 0 -and $age -lt $script:GatewayStaleSec) { return }
   if ($now - $script:BootRetryLast -lt 60) { return }
   $script:BootRetryLast = $now
-  Log 'startup: gateway still down - retrying'
-  Run-Mgr @('start') 'startup retry: start gateway'
+  if ($listening -and $age -ge $script:GatewayStaleSec) {
+    Log "startup: gateway stuck not-ready for ${age}s - restarting it"
+    Run-Mgr @('start') 'startup retry: restart stuck gateway'
+  } else {
+    Log 'startup: gateway still down - retrying'
+    Run-Mgr @('start') 'startup retry: start gateway'
+  }
 }
 
 # opt-in: grow the wgcf pool when the gateway reports WARP pressure
@@ -5041,6 +5040,34 @@ function Maybe-FreeUsageResume {
     }
   }
   if ($blockSig -and -not $forceResume) {
+    # Provider-side quota windows (e.g. "Free usage limit reached for 11 hours")
+    # are not fixed by WARP/wgcf rotation. Hold until the reported reset instead
+    # of burning registration attempts; the reopen path above resumes later.
+    $isProviderQuota = $blockSig.ErrorType -in @('provider.free-limit', 'provider.quota')
+    if ($isProviderQuota) {
+      if ($holdUntil -gt ($now + 120)) {
+        $hEntry = if ($ledger.sessions.ContainsKey($blockSig.SessionId)) { $ledger.sessions[$blockSig.SessionId] } else {
+          @{ attempts = 0; lastAttemptAt = [int64]0; errorCountSeen = 0; lastOutcome = ''; resolved = $false; holdUntil = [int64]0; holdLoggedAt = [int64]0; holdErrSec = [int64]0 }
+        }
+        if ([int64]$hEntry.holdUntil -ne $holdUntil -or [int64]$hEntry.holdLoggedAt -le 0) {
+          $hEntry.holdUntil = $holdUntil
+          $hEntry.holdErrSec = [int64][Math]::Floor($blockSig.ErrorTsMs / 1000)
+          if ([int64]$hEntry.holdLoggedAt -le 0) { $hEntry.holdLoggedAt = $now }
+          $ledger.sessions[$blockSig.SessionId] = $hEntry
+          Save-FreeUsageLedger $ledger
+          $when = [DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')
+          Log-FreeUsage ('free-usage: {0} hit {1} quota window - holding until {2} (no WARP rotation)' -f $blockSig.SessionId, $blockSig.ErrorType, $when)
+        }
+        return
+      }
+      # No/short reset time: still a provider quota, not a WARP block. Don't burn rotations.
+      if (($now - [int64]$rot.at) -ge 300) {
+        $rot.at = $now
+        if ($ledger.ContainsKey('rotations')) { $ledger.rotations[$blockSig.MessageId] = $rot; Save-FreeUsageLedger $ledger }
+        Log-FreeUsage ('free-usage: {0} hit {1} (no reset window) - skipping WARP rotation' -f $blockSig.SessionId, $blockSig.ErrorType)
+      }
+      return
+    }
     if (-not (Test-CleanAgentEgress -ErrorTsMs $blockSig.ErrorTsMs)) {
       # A busy lane is not by itself a reason to rotate. If the active block
       # already moved past this error, resume now on the clean block instead of
@@ -5085,6 +5112,17 @@ function Maybe-FreeUsageResume {
         $script:FreeUsageRotateGapCur = $script:FreeUsageRotateGapSec
         $script:FreeUsageRotateEpoch = [int64]-1
       }
+      $usqueInfo = Get-UsqueLaneInfo
+      $deadUsque = [bool]($usqueInfo.Configured -and $usqueInfo.Enabled -and $usqueInfo.Alive -le 0)
+      if ($deadUsque) {
+        Maybe-RebuildUsqueLane
+        if (($now - [int64]$rot.at) -ge 300) {
+          $rot.at = $now
+          if ($ledger.ContainsKey('rotations')) { $ledger.rotations[$blockSig.MessageId] = $rot; Save-FreeUsageLedger $ledger }
+          Log-FreeUsage 'free-usage: usque lane enabled but dead - rebuild requested, skipping WARP/wgcf rotation'
+        }
+        return
+      }
       # Never stack a rotation behind one that is still running or queued, and if
       # the previous run did not advance the epoch, double the gap instead of
       # re-running the same serial scan on the next tick.
@@ -5107,10 +5145,10 @@ function Maybe-FreeUsageResume {
         }
         [void](Enter-EgressRecovery -Owner 'free-usage' -ErrorTsMs $blockSig.ErrorTsMs -Preempt)
         $m = Get-SelectedModel
-        # wgcf accounts are the preferred rotation (own tunnel, no churn);
-        # with none clean, a WARP registration reset re-mints the identity the
-        # upstream wall keys on - the only lever left that actually clears it.
-        $rotCmd = if ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }
+        # WARP registration reset is the preferred rotation (like WARP version);
+        # fall back to wgcf only when WARP is unavailable.
+        $warpExe = "$env:ProgramFiles\Cloudflare\Cloudflare WARP\warp-cli.exe"
+        $rotCmd = if (Test-Path -LiteralPath $warpExe) { 'warp-reset' } elseif ((Get-WgcfCleanCount) -gt 0) { 'wgcf-next' } else { 'warp-reset' }
         Log-FreeUsage ('free-usage: rotating egress for a fresh block ({0} via {1}, retry backoff {2}s)' -f $m, $rotCmd, $script:FreeUsageRotateGapCur)
         Run-Mgr @($rotCmd, $m) ("free-usage: rotate for clean block ({0} via {1})" -f $m, $rotCmd) -Background -Owner 'free-usage'
         if ($ledger.ContainsKey('rotations')) {
@@ -6038,20 +6076,29 @@ $form.Add_KeyDown({
 $script:PendingTimer = New-Object Windows.Forms.Timer
 $script:PendingTimer.Interval = 500
 $script:PendingTimer.Add_Tick({
-  Advance-RcState
-  Complete-Pending
-  if ($script:LoadWatch -and $script:LoadWatch.Proc.HasExited) {
-    if (Test-Path $script:LoadWatch.Out) {
-      Get-Content $script:LoadWatch.Out -Raw -ErrorAction SilentlyContinue | ForEach-Object {
-        $_ -split "`r?`n" | Where-Object { $_ -ne '' } | ForEach-Object { Log $_ }
-      }
-      Remove-Item $script:LoadWatch.Out -Force -ErrorAction SilentlyContinue
+  try {
+    Advance-RcState
+    if ($script:Pending -and $script:Pending.ContainsKey('StartedAt') -and (([DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$script:Pending.StartedAt) -gt 2700)) {
+      Log "pending command timed out: $($script:Pending.Label)"
+      Cancel-Pending
+    } else {
+      Complete-Pending
     }
-    $script:LoadWatch = $null
-    $script:PendingLoad = $false
-    $script:PendingTimer.Stop()
-    Enable-Buttons
-    Refresh-Status
+    if ($script:LoadWatch -and $script:LoadWatch.Proc.HasExited) {
+      if (Test-Path $script:LoadWatch.Out) {
+        Get-Content $script:LoadWatch.Out -Raw -ErrorAction SilentlyContinue | ForEach-Object {
+          $_ -split "`r?`n" | Where-Object { $_ -ne '' } | ForEach-Object { Log $_ }
+        }
+        Remove-Item $script:LoadWatch.Out -Force -ErrorAction SilentlyContinue
+      }
+      $script:LoadWatch = $null
+      $script:PendingLoad = $false
+      $script:PendingTimer.Stop()
+      Enable-Buttons
+      Refresh-Status
+    }
+  } catch {
+    Write-GuiLog ("pending timer: " + $_.Exception.ToString())
   }
 })
 
@@ -6067,6 +6114,8 @@ $statusTimer.Add_Tick({
     # The usque lane can be rebuilt by the supervisor without a click, so the
     # toggle follows the live marker instead of trusting its last click.
     Update-UsqueToggle
+    Maybe-RebuildUsqueLane
+    Maybe-MaintainUsqueLane
     # Same for the Our Free Model sidecar: OmniRoute or a crash can change it
     # between clicks, so the lamp mirrors /health.
     Update-OfmToggle
@@ -6156,7 +6205,7 @@ $form.Add_Shown({
   try {
     # A pending wgcf restore owns the tunnel and starts the gateway when done.
     if ((-not $script:ResumeWgcfPending) -and (Start-GatewayIfDown)) {
-      $script:BootRetryUntil = [DateTimeOffset]::Now.AddMinutes(10).ToUnixTimeSeconds()
+      $script:BootRetryUntil = [DateTimeOffset]::Now.AddSeconds($script:GatewayStaleSec + 120).ToUnixTimeSeconds()
       $script:BootRetryLast = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     }
   } catch { Write-GuiLog ("startup gateway: " + $_.Exception.ToString()) }

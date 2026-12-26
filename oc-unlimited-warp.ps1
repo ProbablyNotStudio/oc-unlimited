@@ -1658,7 +1658,6 @@ $timer.Add_Tick({
   }
 })
 $timer.Start()
-Update-Health
 
 $form.Add_Resize({
   # Minimize goes to the tray, not the taskbar. The guard stops the Resize that
@@ -1701,6 +1700,7 @@ $txtOutput.AppendText("WARP Connection ready. Direct opencode/<model> and gatewa
 Start-StatusProbe
 Maybe-RebuildUsqueLane
 Maybe-StartGateway
+Update-Health
 # Application.Run keeps the message loop alive after Hide(); ShowDialog would
 # return as soon as the form is hidden and take the whole panel down with it.
 [Windows.Forms.Application]::Run($form)

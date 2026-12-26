@@ -136,71 +136,79 @@ function Rotate-Log([string]$Path, [int64]$MaxBytes = 20971520) {
 
 function Start-Gateway {
   param([switch]$NoWait)
-  [void](Repair-StaleUsqueLane)
-  $existing = Get-GatewayPid
-  if ($existing) {
-    $h = Get-Health
-    if ($h -and $h -match '"ready"\s*:\s*true') { Write-Ok "already running (PID $existing)"; return $true }
-    # A process still inside its WARP warm-up window is not stale. Killing it
-    # here capped WARP initialisation at 90s and made the boot retry thrash.
-    $ageSec = -1
-    try { $ageSec = [int]((Get-Date) - (Get-Process -Id $existing -ErrorAction Stop).StartTime).TotalSeconds } catch {}
-    if ($ageSec -ge 0 -and $ageSec -lt 300) {
-      if ($NoWait) {
+  $mutex = $null
+  $haveLock = $false
+  try {
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\OpenCodeUnlimited_GatewayStart')
+    try { $haveLock = $mutex.WaitOne(15000) } catch [System.Threading.AbandonedMutexException] { $haveLock = $true }
+  } catch { $haveLock = $false }
+  try {
+    [void](Repair-StaleUsqueLane)
+    $existing = Get-GatewayPid
+    if ($existing) {
+      $h = Get-Health
+      if ($h -and $h -match '"ready"\s*:\s*true') { Write-Ok "already running (PID $existing)"; return $true }
+      # A process still inside its WARP warm-up window is not stale. Killing it
+      # here capped WARP initialisation at 90s and made the boot retry thrash.
+      $ageSec = -1
+      try { $ageSec = [int]((Get-Date) - (Get-Process -Id $existing -ErrorAction Stop).StartTime).TotalSeconds } catch {}
+      if ($ageSec -ge 0 -and $ageSec -lt 300) {
         Write-Ok ("gateway already starting (PID {0}); WARP continues registering in the background" -f $existing)
         return $true
       }
-      Write-Info ("gateway is still starting (PID {0}, {1}s); leaving it up" -f $existing, $ageSec)
-      return $false
+      Write-Warn "stale process (PID $existing); restarting"
+      if (-not (Stop-Gateway)) {
+        Write-Err ("gateway PID {0} is still running; refusing to spawn a second instance" -f $existing)
+        return $false
+      }
     }
-    Write-Warn "stale process (PID $existing); restarting"
-    if (-not (Stop-Gateway)) {
-      Write-Err ("gateway PID {0} is still running; refusing to spawn a second instance" -f $existing)
-      return $false
-    }
-  }
 
-  if (-not (Test-Path $exe))    { Write-Err "gateway binary not found under $root"; return $false }
-  if (-not (Test-Path $config)) {
-    $example = Join-Path $root 'config.example.json'
-    if (Test-Path $example) {
-      Copy-Item $example $config
-      Write-Warn "config.json missing; created from config.example.json (edit if needed)"
-    } else {
-      Write-Err "config.json not found under $root"; return $false }
-    }
-  if (-not (Test-GatewayWarpCoexistence)) { return $false }
+    if (-not (Test-Path $exe))    { Write-Err "gateway binary not found under $root"; return $false }
+    if (-not (Test-Path $config)) {
+      $example = Join-Path $root 'config.example.json'
+      if (Test-Path $example) {
+        Copy-Item $example $config
+        Write-Warn "config.json missing; created from config.example.json (edit if needed)"
+      } else {
+        Write-Err "config.json not found under $root"; return $false }
+      }
+    if (-not (Test-GatewayWarpCoexistence)) { return $false }
 
-  Clear-ProxyEnv
-  Write-Info 'starting gateway (WARP registration takes a few seconds)...'
-  Rotate-Log $logFile
-  Rotate-Log "$logFile.err"
-  $proc = Start-Process -FilePath $exe -ArgumentList @('-config', ('"' + $config + '"')) `
-            -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
-  $proc.Id | Set-Content $pidFile -Encoding ASCII
+    Clear-ProxyEnv
+    if ($NoWait) { Write-Info 'starting gateway (WARP registers in the background)...' }
+    else { Write-Info 'starting gateway (WARP registration takes a few seconds)...' }
+    Rotate-Log $logFile
+    Rotate-Log "$logFile.err"
+    $proc = Start-Process -FilePath $exe -ArgumentList @('-config', ('"' + $config + '"')) `
+              -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+              -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
+    $proc.Id | Set-Content $pidFile -Encoding ASCII
 
-  if ($NoWait) {
-    # Launch only: do not wait for WARP registration. Give the process a moment
-    # to fail on a bad config or a taken port, then return so "open" is instant.
-    Start-Sleep -Milliseconds 1500
-    if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
-      Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-      Write-Err "gateway exited immediately; see $logFile.err"
-      return $false
+    if ($NoWait) {
+      # Launch only: do not wait for WARP registration. Give the process a moment
+      # to fail on a bad config or a taken port, then return so "open" is instant.
+      Start-Sleep -Milliseconds 1500
+      if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
+        Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+        Write-Err "gateway exited immediately; see $logFile.err"
+        return $false
+      }
+      Write-Ok "gateway started (PID $($proc.Id)) on $apiUrl - WARP registers in the background"
+      return $true
     }
-    Write-Ok "gateway started (PID $($proc.Id)) on $apiUrl - WARP registers in the background"
-    return $true
+    if (Wait-Health 90) {
+      Write-Ok "gateway ready (PID $($proc.Id)) on $apiUrl"
+      return $true
+    }
+    # Leave it running: WARP may simply need longer than the wait window. The
+    # panel's boot retry will find a young process and leave it alone.
+    Write-Err 'gateway did not become ready within 90s; leaving it running to finish WARP'
+    if (Test-Path "$logFile.err") { Get-Content "$logFile.err" -Tail 10 | ForEach-Object { "    $_" } }
+    return $false
+  } finally {
+    if ($haveLock) { try { $mutex.ReleaseMutex() } catch {} }
+    if ($mutex) { try { $mutex.Dispose() } catch {} }
   }
-  if (Wait-Health 90) {
-    Write-Ok "gateway ready (PID $($proc.Id)) on $apiUrl"
-    return $true
-  }
-  # Leave it running: WARP may simply need longer than the wait window. The
-  # panel's boot retry will find a young process and leave it alone.
-  Write-Err 'gateway did not become ready within 90s; leaving it running to finish WARP'
-  if (Test-Path "$logFile.err") { Get-Content "$logFile.err" -Tail 10 | ForEach-Object { "    $_" } }
-  return $false
 }
 
 # Stop-Process opens the target with a wide access mask and fails with
@@ -2037,10 +2045,9 @@ function Set-WebUiPassword([string]$Value) {
       $acl.SetAccessRule($rule)
       Set-Acl -LiteralPath $webUiSecretFile -AclObject $acl
     } catch {}
-    [Environment]::SetEnvironmentVariable('OC_UNLIMITED_WEBUI_PASSWORD', $Value, 'User')
     $env:OC_UNLIMITED_WEBUI_PASSWORD = $Value
-    Write-Ok ('webui password stored at {0} and set as a user environment variable' -f $webUiSecretFile)
-    Write-Info 'the running panel picks it up on next launch (or set it in this shell before starting it)'
+    Write-Ok ('webui password stored at {0} (current user ACL)' -f $webUiSecretFile)
+    Write-Info 'restart the panel to pick it up in that process'
     return $true
   } catch {
     Write-Err ('could not store the webui password: ' + $_.Exception.Message)
@@ -2229,13 +2236,9 @@ function Test-GatewayWarpCoexistence {
   if (-not (Get-GatewayWarpEnabled)) { return $true }
   if ((Get-WgcfTunnelServiceStatus) -ne 'Running') { return $true }
   if (-not $Quiet) {
-    Write-Err 'config.json has warp.enabled=true but WireGuardTunnel$wgcf-active is Running.'
-    Write-Err 'The gateway userspace WARP is fail-closed and cannot initialise beside the wgcf tunnel.'
-    Write-Err 'Use one egress layer:'
-    Write-Err '  wgcf primary  : keep the tunnel and set warp.enabled=false (recommended)'
-    Write-Err ('  gateway WARP  : Stop-Service -Name "{0}"; set it to Manual; then set warp.enabled=true' -f ('WireGuardTunnel$' + $script:WgcfTunnelName))
+    Write-Warn 'config.json has warp.enabled=true but WireGuardTunnel$wgcf-active is Running (gateway may fail to init its own WARP). Starting anyway.'
   }
-  return $false
+  return $true
 }
 
 function Write-WgcfState {
@@ -5444,14 +5447,24 @@ function Move-SecretsOffOneDrive {
 # ---- download wgcf ----------------------------------------------------------
 function Wgcf-Download {
   $url = 'https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_windows_amd64.exe'
+  $expectedSha256 = 'E222FD9443D7CB3264D825A3E86967797FC9C938507C5D93E3CC21E4AED11DCC'
+  $expectedSize = 15426560
   if (-not (Test-Path $wgcfDir)) { New-Item -ItemType Directory -Path $wgcfDir -Force | Out-Null }
+  $tmp = Join-Path $wgcfDir 'wgcf.exe.download'
   Write-Info "downloading wgcf.exe from $url"
   try {
-    $web = New-Object System.Net.WebClient
-    $web.DownloadFile($url, $wgcfExe)
+    if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls } catch {}
+    Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -ErrorAction Stop
+    $item = Get-Item -LiteralPath $tmp -ErrorAction Stop
+    if ($item.Length -ne $expectedSize) { throw "unexpected size $($item.Length) (expected $expectedSize)" }
+    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($hash -ne $expectedSha256) { throw "checksum mismatch $hash" }
+    Move-Item -LiteralPath $tmp -Destination $wgcfExe -Force
     Write-Ok "wgcf.exe saved to $wgcfExe"
     return $true
   } catch {
+    try { if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } } catch {}
     Write-Err "download failed: $($_.Exception.Message)"
     return $false
   }
@@ -6148,8 +6161,10 @@ function Show-Doctor {
     $taskArgs = [string]$act.Arguments
     $issues = @()
     if ($t.Principal.RunLevel -ne 'Highest') { $issues += ('RunLevel=' + $t.Principal.RunLevel) }
-    if ($execName -ne 'powershell.exe') { $issues += ('exec=' + $execName) }
-    if ($taskArgs -notmatch 'oc-unlimited-gui\.ps1') { $issues += 'wrong script' }
+    $isWarp = (($execName -ieq 'wscript.exe') -and ($taskArgs -match 'OpenCode_Unlimited\.vbs|warp-autostart\.ps1')) -or
+              (($execName -ieq 'powershell.exe') -and ($taskArgs -match 'warp-autostart\.ps1|oc-unlimited-warp\.ps1|oc-unlimited-gui\.ps1')) -or
+              (($execName -ieq 'cmd.exe') -and ($taskArgs -match 'OpenCode Unlimited WARP\.cmd'))
+    if (-not $isWarp) { $issues += ('not recognized OC Unlimited autostart: ' + $execName + ' ' + $taskArgs) }
     # Same check Test-BootTask makes: a logon trigger with no delay fires
     # before DHCPv6/WARP is usable.
     $delay = ''
@@ -6582,24 +6597,25 @@ function Start-QueueProxy {
     if ($proc.HasExited) { Write-Err 'queue proxy exited before it answered'; return $false }
     Start-Sleep -Milliseconds 250
   }
-  try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+  try { if (-not $proc.HasExited) { Stop-ProcessHard -ProcessId $proc.Id | Out-Null } } catch {}
   Write-Err "queue proxy did not answer within 10s (see $queueLog)"
   return $false
 }
 
 function Stop-QueueProxy {
   $q = Get-QueuePid
-  if ($q) {
-    Stop-Process -Id $q -Force -ErrorAction SilentlyContinue
-    Remove-Item $queuePidFile -Force -ErrorAction SilentlyContinue
-    Write-Ok ("queue proxy stopped (PID {0})" -f $q)
-    return $true
-  }
+  if ($q) { Stop-ProcessHard -ProcessId $q | Out-Null }
   $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'queue-proxy\.mjs' })
+  foreach ($p in $procs) { Stop-ProcessHard -ProcessId ([int]$p.ProcessId) | Out-Null }
+  Start-Sleep -Milliseconds 300
+  $left = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'queue-proxy\.mjs' })
+  if ($left.Count -gt 0) {
+    Write-Err ("queue proxy still running ({0} process(es)); PID file kept" -f $left.Count)
+    return $false
+  }
   if (Test-Path $queuePidFile) { Remove-Item $queuePidFile -Force -ErrorAction SilentlyContinue }
-  if ($procs.Count -eq 0) { Write-Info 'queue proxy is not running'; return $true }
-  foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-  Write-Ok ("queue proxy stopped ({0} process(es))" -f $procs.Count)
+  if ($q -or $procs.Count -gt 0) { Write-Ok ("queue proxy stopped ({0} process(es))" -f [Math]::Max([int]$procs.Count, $(if($q){1}else{0}))) }
+  else { Write-Info 'queue proxy is not running' }
   return $true
 }
 
@@ -6662,6 +6678,8 @@ function Start-ModelRouter {
   if (-not $node) { Write-Err 'node is not on PATH (model router needs Node.js)'; return $false }
   if (-not (Test-Path -LiteralPath $routerStateDir)) { New-Item -ItemType Directory -Path $routerStateDir -Force | Out-Null }
   $routerLog = Join-Path $routerStateDir 'router.log'
+  $saved = @{}
+  foreach ($k in @('OC_ROUTER_LISTEN','OC_ROUTER_STATE','OC_ROUTER_LOG','OC_ROUTER_RESET')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k,'Process') }
   $env:OC_ROUTER_LISTEN = '127.0.0.1:8083'
   $env:OC_ROUTER_STATE = Join-Path $routerStateDir 'router-state.json'
   $env:OC_ROUTER_LOG = $routerLog
@@ -6670,39 +6688,56 @@ function Start-ModelRouter {
   $env:OC_ROUTER_RESET = '0'
   try {
     $proc = Start-Process -FilePath $node.Source -ArgumentList @($routerScript) -WorkingDirectory $root -WindowStyle Hidden -PassThru
-  } catch { Write-Err ('model router start failed: ' + $_.Exception.Message); return $false }
-  $sw = [Diagnostics.Stopwatch]::StartNew()
-  while ($sw.Elapsed.TotalSeconds -lt 10) {
-    $s = Get-RouterStats
-    if ($s) {
-      # Publish the PID only once the listener answers - same rule as the queue
-      # proxy. An early write lets two overlapping starters both pass the
-      # "already running" check and leaves a dead PID when the loser fails bind.
-      if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
-      Set-RouterPid $proc.Id
-      Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count)
-      return $true
-    }
-    if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
-    Start-Sleep -Milliseconds 250
+  } catch {
+    foreach ($k in $saved.Keys) { if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $saved[$k] } }
+    Write-Err ('model router start failed: ' + $_.Exception.Message); return $false
   }
-  Write-Err "model router did not answer within 10s (see $routerLog)"
-  return $false
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    while ($sw.Elapsed.TotalSeconds -lt 10) {
+      $s = Get-RouterStats
+      if ($s) {
+        # Publish the PID only once the listener answers - same rule as the queue
+        # proxy. An early write lets two overlapping starters both pass the
+        # "already running" check and leaves a dead PID when the loser fails bind.
+        if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
+        Set-RouterPid $proc.Id
+        Write-Ok ("model router ready (PID {0}, models {1})" -f $proc.Id, @($s.models).Count)
+        return $true
+      }
+      if ($proc.HasExited) { Write-Err 'model router exited before it answered'; return $false }
+      Start-Sleep -Milliseconds 250
+    }
+    try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+    Write-Err "model router did not answer within 10s (see $routerLog)"
+    return $false
+  } finally {
+    foreach ($k in $saved.Keys) { if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $saved[$k] } }
+  }
 }
 
 function Stop-ModelRouter {
   $q = Get-RouterPid
   if ($q) {
-    Stop-Process -Id $q -Force -ErrorAction SilentlyContinue
-    Remove-RouterPidFiles
-    Write-Ok ("model router stopped (PID {0})" -f $q)
-    return $true
+    Stop-ProcessHard -ProcessId $q | Out-Null
+    Start-Sleep -Milliseconds 300
+    if (-not (Get-Process -Id $q -ErrorAction SilentlyContinue)) {
+      Remove-RouterPidFiles
+      Write-Ok ("model router stopped (PID {0})" -f $q)
+      return $true
+    }
   }
   $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'model-router\.mjs' })
+  foreach ($p in $procs) { Stop-ProcessHard -ProcessId ([int]$p.ProcessId) | Out-Null }
+  Start-Sleep -Milliseconds 300
+  $left = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'model-router\.mjs' })
+  if ($left.Count -gt 0) {
+    Write-Err ("model router still running ({0} process(es)); PID file kept" -f $left.Count)
+    return $false
+  }
   Remove-RouterPidFiles
-  if ($procs.Count -eq 0) { Write-Info 'model router is not running'; return $true }
-  foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-  Write-Ok ("model router stopped ({0} process(es))" -f $procs.Count)
+  if ($q -or $procs.Count -gt 0) { Write-Ok ("model router stopped ({0} process(es))" -f [Math]::Max([int]$procs.Count, $(if($q){1}else{0}))) }
+  else { Write-Info 'model router is not running' }
   return $true
 }
 
