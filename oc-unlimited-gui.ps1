@@ -2680,7 +2680,7 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
   try {
     if (-not (Test-Path $WorkDir)) { $WorkDir = $script:Root }
     $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
-    if (-not (Test-Path $wt)) { throw 'Windows Terminal (wt.exe) was not found' }
+    $hasWt = Test-Path $wt
     $launchExe = $Exe
     $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
     $argLiterals = @($Arguments | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
@@ -2691,7 +2691,11 @@ function Start-WindowTask([string]$Exe, [string[]]$Arguments, [string]$WorkDir, 
     $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
     $wrapper = Join-Path $env:TEMP ('oc-unlimited-open-' + [guid]::NewGuid().ToString('N') + '.cmd')
-    $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
+    if ($hasWt) {
+      $line = 'start "" "' + $wt + '" -w new -d "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
+    } else {
+      $line = 'start "" /D "' + $WorkDir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
+    }
     $body = "@echo off`r`n$line`r`nexit /b 0`r`n"
     [IO.File]::WriteAllText($wrapper, (ConvertTo-CmdSafe $body), (Get-AnsiEncoding))
     $name = New-LimitedTask $wrapper $WorkDir $RunLevel
@@ -2966,15 +2970,19 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
     }
     try {
       $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
-      if (-not (Test-Path $wt)) { throw 'Windows Terminal (wt.exe) was not found' }
+      $hasWt = Test-Path $wt
       $launchExe = $script:Exe
       $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
       $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
       $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
       $psCommand = [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
       $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
-      $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
-      Start-Process -FilePath $wt -ArgumentList $wtArgs -WorkingDirectory $Dir -Verb RunAs
+      if ($hasWt) {
+        $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
+        Start-Process -FilePath $wt -ArgumentList $wtArgs -WorkingDirectory $Dir -Verb RunAs
+      } else {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoLogo -NoExit -EncodedCommand ' + $encoded) -WorkingDirectory $Dir -Verb RunAs
+      }
       Log 'opened OpenCode elevated via UAC prompt'
       return $true
     } catch {
@@ -2989,7 +2997,7 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
   }
   try {
     $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
-    if (-not (Test-Path $wt)) { throw 'Windows Terminal (wt.exe) was not found' }
+    $hasWt = Test-Path $wt
     $launchExe = $script:Exe
     $exeLiteral = "'" + ([string]$launchExe -replace "'", "''") + "'"
     $argLiterals = @($Arguments | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
@@ -2998,9 +3006,14 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
     $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
     $psCommand = ([string][char]36) + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
-    $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
-    Start-Process -FilePath $wt -ArgumentList $wtArgs -WorkingDirectory $Dir
-    Log 'opened OpenCode in a fresh Windows Terminal window'
+    if ($hasWt) {
+      $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
+      Start-Process -FilePath $wt -ArgumentList $wtArgs -WorkingDirectory $Dir
+      Log 'opened OpenCode in a fresh Windows Terminal window'
+    } else {
+      Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoLogo -NoExit -EncodedCommand ' + $encoded) -WorkingDirectory $Dir
+      Log 'opened OpenCode in a fresh PowerShell window (Windows Terminal not found)'
+    }
     return $true
   } catch {
     Log "failed to launch OpenCode terminal: $($_.Exception.Message)"
