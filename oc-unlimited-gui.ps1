@@ -75,6 +75,7 @@ try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {
 }
 try { [System.Windows.Forms.Application]::SetHighDpiMode([System.Windows.Forms.HighDpiMode]::SystemAware) } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
+try { [Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::CatchException) } catch {}
 
 # Some sessions resolve profile paths to 8.3 (e.g. C:\Users\GFAM~1) which can
 # throw from PowerShell's provider. Normalize to the real long path.
@@ -87,6 +88,7 @@ foreach ($name in 'TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME') {
     if ($full -and $full -ne $v) { [Environment]::SetEnvironmentVariable($name, $full, 'Process') }
   } catch {}
 }
+try { Set-Location -LiteralPath ([IO.Path]::GetFullPath($PSScriptRoot)) } catch {}
 
 # ---------------------------------------------------------------- paths
 $script:Root     = Split-Path -Parent $MyInvocation.MyCommand.Path
