@@ -172,22 +172,28 @@ $script:PythonResolved = $false
 function Get-PythonExe {
   if ($script:PythonResolved) { return $script:PythonExe }
   $script:PythonResolved = $true
-  $cmd = Get-Command python -ErrorAction SilentlyContinue
-  if (-not $cmd) { Write-GuiLog 'python not found - session picker disabled'; return $null }
-  $exe = [string]$cmd.Source
-  if (-not $exe) { $exe = [string]$cmd.Path }
-  if (-not $exe) { return $null }
-  if ($exe -like '*\Microsoft\WindowsApps\python*.exe') {
-    Write-GuiLog ("python is WindowsApps stub - session/free-usage disabled: " + $exe)
-    return $null
+  $candidates = @()
+  foreach ($name in @('python','python3','py')) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd) {
+      $p = [string]$cmd.Source; if (-not $p) { $p = [string]$cmd.Path }
+      if ($p) { $candidates += $p }
+    }
   }
-  if ((Test-Elevated) -and (Test-UserWritablePath $exe)) {
-    Write-GuiLog ("refusing elevated python from user-writable path: " + $exe)
-    try { Log "session picker disabled: python is in a user-writable path ($exe)" } catch {}
-    return $null
+  foreach ($p in @('C:\Program Files\Python312\python.exe','C:\Program Files\Python311\python.exe','C:\Program Files\Python310\python.exe')) {
+    if (Test-Path $p) { $candidates += $p }
   }
-  $script:PythonExe = $exe
-  return $exe
+  foreach ($exe in $candidates | Select-Object -Unique) {
+    if ($exe -like '*\Microsoft\WindowsApps\python*.exe') { continue }
+    if ((Test-Elevated) -and (Test-UserWritablePath $exe)) {
+      Write-GuiLog ("refusing elevated python from user-writable path: " + $exe)
+      continue
+    }
+    $script:PythonExe = $exe
+    return $exe
+  }
+  Write-GuiLog 'python not found - session picker disabled'
+  return $null
 }
 
 # Bring the already-running panel forward instead of starting a second copy.
