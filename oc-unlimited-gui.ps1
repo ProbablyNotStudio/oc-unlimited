@@ -92,6 +92,8 @@ try { Set-Location -LiteralPath ([IO.Path]::GetFullPath($PSScriptRoot)) } catch 
 
 # ---------------------------------------------------------------- paths
 $script:Root     = Split-Path -Parent $MyInvocation.MyCommand.Path
+try { [Environment]::CurrentDirectory = $script:Root } catch {}
+try { Set-Location -LiteralPath $script:Root } catch {}
 $script:Mgr      = Join-Path $script:Root 'oc2api.ps1'
 $script:Loader   = Join-Path $script:Root 'loadtest.ps1'
 $script:StateFile= Join-Path $script:Root 'gui-state.json'
@@ -6169,6 +6171,7 @@ $statusTimer = New-Object Windows.Forms.Timer
 $statusTimer.Interval = 3000
 $statusTimer.Add_Tick({
   try {
+    try { if ((Get-Location).Path -ne $script:Root) { Set-Location -LiteralPath $script:Root } } catch { try { Set-Location -LiteralPath $script:Root } catch {} }
     Refresh-Status
     # Publish the lane state before the schedulers run so a rotation they launch
     # this tick can already see a fresh idle/busy signal.
