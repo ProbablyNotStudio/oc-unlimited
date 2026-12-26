@@ -300,7 +300,7 @@ function Refresh-ApiKey {
 Refresh-ApiKey
 
 # ---------------------------------------------------------------- state
-$script:LastFolder = $script:Root
+$script:LastFolder = $(if (Test-Path 'C:\opencode') { 'C:\opencode' } else { $script:Root })
 $script:MarkedSessions = @()
 # Session picker machine state: idle -> loading -> ready|error. Published to
 # panel-state.json so `oc2api.ps1 state` can tell "picker failed" (no python /
@@ -2717,17 +2717,19 @@ function Start-ElevatedWindow([string]$Exe, [string[]]$Arguments, [string]$WorkD
 
 function Remove-PendingTask {
   if (-not $script:Pending) { return }
-  if ($script:Pending.ContainsKey('Task')) {
-    try { Unregister-ScheduledTask -TaskName $script:Pending.Task -Confirm:$false -ErrorAction SilentlyContinue } catch {}
-  }
-  if ($script:Pending.ContainsKey('Wrapper')) {
-    Remove-Item -LiteralPath $script:Pending.Wrapper -Force -ErrorAction SilentlyContinue
-    $launcher = Get-LauncherPath $script:Pending.Wrapper
-    if ($launcher) { Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue }
-    foreach ($marker in @(($script:Pending.Wrapper + '.start'), ($script:Pending.Wrapper + '.done'))) {
-      Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+  try {
+    if ($script:Pending.ContainsKey('Task')) {
+      try { Unregister-ScheduledTask -TaskName $script:Pending.Task -Confirm:$false -ErrorAction SilentlyContinue } catch {}
     }
-  }
+    if ($script:Pending.ContainsKey('Wrapper')) {
+      Remove-Item -LiteralPath $script:Pending.Wrapper -Force -ErrorAction SilentlyContinue
+      $launcher = Get-LauncherPath $script:Pending.Wrapper
+      if ($launcher) { Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue }
+      foreach ($marker in @(($script:Pending.Wrapper + '.start'), ($script:Pending.Wrapper + '.done'))) {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {}
 }
 
 function Test-TaskDone([string]$Name) {
@@ -3280,7 +3282,7 @@ function Cancel-Pending {
   }
   Emit-PendingLines
   foreach ($f in @($script:Pending.Out, $script:Pending.Err)) {
-    Remove-Item $f -Force -ErrorAction SilentlyContinue
+    try { Remove-Item $f -Force -ErrorAction SilentlyContinue } catch {}
   }
   Remove-PendingTask
   $script:Pending = $null
@@ -3307,7 +3309,7 @@ function Complete-Pending {
   $cleanBlock = [bool]$script:Pending['SawClean']
   $label = [string]$script:Pending.Label
   foreach ($f in @($script:Pending.Out, $script:Pending.Err)) {
-    Remove-Item $f -Force -ErrorAction SilentlyContinue
+    try { Remove-Item $f -Force -ErrorAction SilentlyContinue } catch {}
   }
   Remove-PendingTask
   $script:Pending = $null
@@ -6111,7 +6113,7 @@ $script:PendingTimer.Add_Tick({
       Refresh-Status
     }
   } catch {
-    Write-GuiLog ("pending timer: " + $_.Exception.ToString())
+    Write-GuiLog ("pending timer: " + $_.Exception.ToString() + "`n" + $_.ScriptStackTrace)
   }
 })
 
