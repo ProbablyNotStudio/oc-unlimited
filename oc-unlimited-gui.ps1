@@ -76,6 +76,18 @@ try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {
 try { [System.Windows.Forms.Application]::SetHighDpiMode([System.Windows.Forms.HighDpiMode]::SystemAware) } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+# Some sessions resolve profile paths to 8.3 (e.g. C:\Users\GFAM~1) which can
+# throw from PowerShell's provider. Normalize to the real long path.
+foreach ($name in 'TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME') {
+  $v = [Environment]::GetEnvironmentVariable($name, 'Process')
+  if (-not $v) { continue }
+  try {
+    $full = [IO.Path]::GetFullPath($v)
+    if (Test-Path -LiteralPath $full) { $full = (Get-Item -LiteralPath $full -Force).FullName }
+    if ($full -and $full -ne $v) { [Environment]::SetEnvironmentVariable($name, $full, 'Process') }
+  } catch {}
+}
+
 # ---------------------------------------------------------------- paths
 $script:Root     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:Mgr      = Join-Path $script:Root 'oc2api.ps1'
