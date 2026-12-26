@@ -92,7 +92,7 @@ $script:Root = $null
 try { $script:Root = [IO.Path]::GetFullPath($PSScriptRoot) } catch { $script:Root = $PSScriptRoot }
 function Pin-GuiLocation {
   try { [Environment]::CurrentDirectory = $script:Root } catch {}
-  try { Microsoft.PowerShell.Management\Set-Location -LiteralPath $script:Root -ErrorAction SilentlyContinue } catch {}
+  try { [System.IO.Directory]::SetCurrentDirectory($script:Root) } catch {}
 }
 Pin-GuiLocation
 
