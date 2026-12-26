@@ -6186,7 +6186,7 @@ $statusTimer.Add_Tick({
     Cleanup-FinishedTasks
     Maybe-BootRetry
   } catch {
-    Write-GuiLog ("status timer: " + $_.Exception.ToString())
+    Write-GuiLog ("status timer: " + $_.Exception.ToString() + "`n" + $_.ScriptStackTrace)
   }
 })
 
