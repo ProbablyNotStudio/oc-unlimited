@@ -177,6 +177,10 @@ function Get-PythonExe {
   $exe = [string]$cmd.Source
   if (-not $exe) { $exe = [string]$cmd.Path }
   if (-not $exe) { return $null }
+  if ($exe -like '*\Microsoft\WindowsApps\python*.exe') {
+    Write-GuiLog ("python is WindowsApps stub - session/free-usage disabled: " + $exe)
+    return $null
+  }
   if ((Test-Elevated) -and (Test-UserWritablePath $exe)) {
     Write-GuiLog ("refusing elevated python from user-writable path: " + $exe)
     try { Log "session picker disabled: python is in a user-writable path ($exe)" } catch {}
