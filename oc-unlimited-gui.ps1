@@ -88,7 +88,13 @@ foreach ($name in 'TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME') {
     if ($full -and $full -ne $v) { [Environment]::SetEnvironmentVariable($name, $full, 'Process') }
   } catch {}
 }
-try { Set-Location -LiteralPath ([IO.Path]::GetFullPath($PSScriptRoot)) } catch {}
+$script:Root = $null
+try { $script:Root = [IO.Path]::GetFullPath($PSScriptRoot) } catch { $script:Root = $PSScriptRoot }
+function Pin-GuiLocation {
+  try { [Environment]::CurrentDirectory = $script:Root } catch {}
+  try { Microsoft.PowerShell.Management\Set-Location -LiteralPath $script:Root -ErrorAction SilentlyContinue } catch {}
+}
+Pin-GuiLocation
 
 # ---------------------------------------------------------------- paths
 $script:Root     = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -305,6 +311,7 @@ function Write-GuiLog([string]$m) {
 [Windows.Forms.Application]::add_ThreadException({
   param($sender, $evt)
   Write-GuiLog ("ThreadException: " + $evt.Exception.ToString())
+  try { Pin-GuiLocation } catch {}
   try { if ($script:NotifyIcon) { $script:NotifyIcon.ShowBalloonTip(5000, 'OpenCode Unlimited', 'UI error logged (oc-unlimited-gui.log)', 'Warning') } } catch {}
   $evt.Handled = $true
 })
@@ -1711,7 +1718,7 @@ $bWgcfUse.Add_Click({
   # state.json and the burn/attempt logs.
   $refreshTimer = New-Object Windows.Forms.Timer
   $refreshTimer.Interval = 5000
-  $refreshTimer.Add_Tick({ & $refreshRows; & $applyFilter $tbFilter.Text -KeepSelection }.GetNewClosure())
+  $refreshTimer.Add_Tick({ Pin-GuiLocation; & $refreshRows; & $applyFilter $tbFilter.Text -KeepSelection }.GetNewClosure())
   $dlg.Add_FormClosed({ try { $refreshTimer.Stop(); $refreshTimer.Dispose() } catch {} }.GetNewClosure())
 
   $lblLegend = New-Object Windows.Forms.Label
@@ -2037,7 +2044,7 @@ function Log([string]$m) {
 
 $outTimer = New-Object Windows.Forms.Timer
 $outTimer.Interval = 120
-$outTimer.Add_Tick({ Flush-Out })
+$outTimer.Add_Tick({ Pin-GuiLocation; Flush-Out })
 $outTimer.Start()
 
 # Restart only the panel. A detached helper waits for this process to exit,
@@ -6141,6 +6148,7 @@ $form.Add_KeyDown({
 $script:PendingTimer = New-Object Windows.Forms.Timer
 $script:PendingTimer.Interval = 500
 $script:PendingTimer.Add_Tick({
+  Pin-GuiLocation
   try {
     Advance-RcState
     if ($script:Pending -and $script:Pending.ContainsKey('StartedAt') -and (([DateTimeOffset]::Now.ToUnixTimeSeconds() - [int64]$script:Pending.StartedAt) -gt 2700)) {
@@ -6171,7 +6179,7 @@ $statusTimer = New-Object Windows.Forms.Timer
 $statusTimer.Interval = 3000
 $statusTimer.Add_Tick({
   try {
-    try { if ((Get-Location).Path -ne $script:Root) { Set-Location -LiteralPath $script:Root } } catch { try { Set-Location -LiteralPath $script:Root } catch {} }
+    Pin-GuiLocation
     Refresh-Status
     # Publish the lane state before the schedulers run so a rotation they launch
     # this tick can already see a fresh idle/busy signal.
@@ -6209,7 +6217,7 @@ $statusTimer.Add_Tick({
 
 $showTimer = New-Object Windows.Forms.Timer
 $showTimer.Interval = 500
-$showTimer.Add_Tick({ Check-ShowRequest })
+$showTimer.Add_Tick({ Pin-GuiLocation; Check-ShowRequest })
 
 $form.Add_Shown({
   try { Log 'OpenCode Unlimited ready.'; Log "root: $($script:Root)" } catch {}
@@ -6280,6 +6288,7 @@ $form.Add_Shown({
   $script:PickerTimer = New-Object Windows.Forms.Timer
   $script:PickerTimer.Interval = 300
   $script:PickerTimer.Add_Tick({
+    Pin-GuiLocation
     $script:PickerTimer.Stop()
     try { $script:PickerTimer.Dispose() } catch {}
     try { Populate-SessionPicker } catch { Write-GuiLog ("session picker: " + $_.Exception.ToString()) }
@@ -6381,6 +6390,7 @@ $script:StartupShowTries = 0
 $script:StartupShowGuard = New-Object Windows.Forms.Timer
 $script:StartupShowGuard.Interval = 1000
 $script:StartupShowGuard.Add_Tick({
+  Pin-GuiLocation
   $script:StartupShowTries++
   try {
     $handle = $form.Handle
