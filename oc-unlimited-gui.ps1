@@ -2983,12 +2983,26 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
       Log "high lane not running; opening elevated OpenCode directly (no live bridge attach)"
     }
     if (Test-Elevated) {
-      # Panel is High: a Highest one-shot task gives the terminal an admin token
-      # with no UAC prompt.
-      $ok = Start-ElevatedWindow $script:Exe $elevArgs $Dir
-      if ($ok) { Log 'opened OpenCode in a fresh terminal as ADMIN (elevated, no UAC prompt)' }
-      else { Log 'could not open an elevated terminal; is the panel running as admin?' }
-      return [bool]$ok
+      # Panel already elevated: launch directly.
+      try {
+        $exeLiteral = "'" + ([string]$script:Exe -replace "'", "''") + "'"
+        $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
+        $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
+        $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
+        $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
+        $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
+        if (Test-Path $wt) {
+          Start-Process -FilePath $wt -ArgumentList ('-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded) -WorkingDirectory $Dir
+        } else {
+          Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoLogo -NoExit -EncodedCommand ' + $encoded) -WorkingDirectory $Dir
+        }
+        Log 'opened OpenCode in a fresh terminal as ADMIN (already elevated)'
+        return $true
+      } catch {
+        Log "failed to launch elevated OpenCode: $($_.Exception.Message)"
+        return $false
+      }
     }
     try {
       $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
