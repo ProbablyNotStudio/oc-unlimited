@@ -2956,12 +2956,20 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
     # into that same server, so new turns appear without reopening the session.
     # --standalone would hide the session behind a private, unreachable server.
     $lane = Get-HighLane
-    $elevArgs = @('--server', ('http://127.0.0.1:' + [int]$lane.port)) + @($Arguments)
-    $sidArg = ''
-    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
-      if ($Arguments[$i] -eq '-s') { $sidArg = [string]$Arguments[$i + 1] }
+    $lanePort = [int]$lane.port
+    $laneAlive = $false
+    try { $laneAlive = [bool](Get-NetTCPConnection -LocalPort $lanePort -State Listen -ErrorAction SilentlyContinue) } catch {}
+    $elevArgs = @($Arguments)
+    if ($laneAlive) {
+      $elevArgs = @('--server', ('http://127.0.0.1:' + $lanePort)) + @($Arguments)
+      $sidArg = ''
+      for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
+        if ($Arguments[$i] -eq '-s') { $sidArg = [string]$Arguments[$i + 1] }
+      }
+      Register-HighSession $sidArg $lanePort
+    } else {
+      Log "high lane not running; opening elevated OpenCode directly (no live bridge attach)"
     }
-    Register-HighSession $sidArg ([int]$lane.port)
     if (Test-Elevated) {
       # Panel is High: a Highest one-shot task gives the terminal an admin token
       # with no UAC prompt.
