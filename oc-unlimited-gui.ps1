@@ -1116,10 +1116,12 @@ $script:UsqueMaintainAt = [int64]0
 $script:UsqueMaintSpawnAt = [int64]0
 
 function Get-UsqueLaneInfo {
+  $nowMs = Get-NowMs
+  if ($script:UsqueInfoCache -and ($nowMs - $script:UsqueInfoCacheAt) -lt 2000) { return $script:UsqueInfoCache }
   $info = [pscustomobject]@{ Configured = $false; Enabled = $false; Auto = $false; Target = 6; Mode = 'http2'; Alive = 0; Healthy = 0; Total = 0 }
   $p = Join-Path $script:Root 'usque-pool.json'
-  if (-not (Test-Path -LiteralPath $p)) { return $info }
-  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $info }
+  if (-not (Test-Path -LiteralPath $p)) { $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs; return $info }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs; return $info }
   $info.Configured = $true; $info.Enabled = [bool]$j.enabled; $info.Auto = [bool]$j.auto
   if ($j.PSObject.Properties['target_count'] -and [int]$j.target_count -gt 0) { $info.Target = [int]$j.target_count }
   elseif ($j.PSObject.Properties['count'] -and [int]$j.count -gt 0) { $info.Target = [int]$j.count }
@@ -1132,6 +1134,7 @@ function Get-UsqueLaneInfo {
       if ($proc -and $proc.ProcessName -eq 'usque') { $info.Alive++; if ($e.healthy) { $info.Healthy++ } }
     }
   }
+  $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs
   return $info
 }
 
@@ -1226,15 +1229,71 @@ $script:UsqueBtn.Add_Click({
 # Our Free Model sidecar toggle. Default OFF: the panel never starts it by
 # itself, and the lamp mirrors the live /health answer. OmniRoute may own the
 # same service; the launcher's mutex keeps the two from double-starting.
+function Initialize-OfmHealthClient {
+  if ($script:OfmHealthClient) { return $script:OfmHealthClient }
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.UseProxy = $false
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  $client.Timeout = [TimeSpan]::FromSeconds(1)
+  $script:OfmHealthClient = $client
+  return $client
+}
+
+function ConvertFrom-OfmHealthResponse($r) {
+  if (-not $r.IsSuccessStatusCode) { return $false }
+  $j = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+  return ([bool]$j.ok -and [string]$j.service -eq 'our-free-model-standalone')
+}
+
 function Get-OfmOn {
   try {
-    $h = Invoke-RestMethod -Uri 'http://127.0.0.1:18900/health' -TimeoutSec 1 -ErrorAction Stop
-    return ([bool]$h.ok -and [string]$h.service -eq 'our-free-model-standalone')
+    $c = Initialize-OfmHealthClient
+    $r = $c.GetAsync('http://127.0.0.1:18900/health').GetAwaiter().GetResult()
+    try { return (ConvertFrom-OfmHealthResponse $r) } finally { $r.Dispose() }
   } catch { return $false }
 }
+$script:OfmHealthClient = $null
+$script:OfmHealthTask = $null
+$script:OfmHealthStartedAt = [int64]0
+$script:OfmCheckAt = [int64]0
+# Probe asynchronously: Invoke-RestMethod to a dead loopback port blocked the
+# UI thread for ~1s on every 3s status tick.
 function Update-OfmToggle {
   if (-not $script:OfmBtn) { return }
-  $on = Get-OfmOn
+  $now = Get-NowMs
+  $on = $null
+  if ($script:OfmHealthTask) {
+    if (-not $script:OfmHealthTask.IsCompleted) {
+      if (($now - $script:OfmHealthStartedAt) -lt 5000) { return }
+      $script:OfmHealthTask = $null
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+      return
+    }
+    $task = $script:OfmHealthTask
+    $script:OfmHealthTask = $null
+    try {
+      $r = $task.GetAwaiter().GetResult()
+      try { $on = ConvertFrom-OfmHealthResponse $r } finally { $r.Dispose() }
+    } catch {
+      $on = $false
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+    }
+  } elseif (($now - $script:OfmCheckAt) -ge 5000) {
+    $script:OfmCheckAt = $now
+    try {
+      $c = Initialize-OfmHealthClient
+      $script:OfmHealthTask = $c.GetAsync('http://127.0.0.1:18900/health')
+      $script:OfmHealthStartedAt = $now
+      return
+    } catch {
+      $on = $false
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+    }
+  } else { return }
+  if ($null -eq $on) { return }
   if ($on -eq $script:OfmOn) { return }
   $script:OfmOn = $on
   Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
@@ -3703,6 +3762,7 @@ function Reset-WgcfHttpClient {
 # $true idle, $false busy, $null unknown (WebUI off/unreachable/bad creds).
 function Get-WgcfMonitorMetrics {
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:WgcfMonitorCache -and ((Get-NowMs) - $script:WgcfMonitorCacheAtMs) -lt 8000) { return $script:WgcfMonitorCache }
   if ($now -lt $script:WgcfMonitorDownUntil) { return $null }
   $ui = Get-WgcfWebUiBase
   if (-not $ui) { return $null }
@@ -3745,7 +3805,10 @@ function Get-WgcfMonitorMetrics {
             }
           }
         }
-        return @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
+        $res = @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
+        $script:WgcfMonitorCache = $res
+        $script:WgcfMonitorCacheAtMs = Get-NowMs
+        return $res
       } finally { $r.Dispose() }
     }
     return $null
