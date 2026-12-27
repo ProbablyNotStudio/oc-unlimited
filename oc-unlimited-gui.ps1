@@ -1105,21 +1105,25 @@ function Get-UsqueLaneOn {
 }
 function Update-UsqueToggle {
   if (-not $script:UsqueBtn) { return }
-  $on = Get-UsqueLaneOn
+  $info = Get-UsqueLaneInfo
+  $on = [bool]($info.Enabled -and $info.Alive -gt 0)
   if ($on -eq $script:UsqueOn) { return }
   $script:UsqueOn = $on
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
-$script:UsqueOn = Get-UsqueLaneOn
+$script:UsqueOn = $false
+$u0 = Get-UsqueLaneInfo; $script:UsqueOn = [bool]($u0.Enabled -and $u0.Alive -gt 0)
 $script:UsqueRebuildAt = [int64]0
 $script:UsqueMaintainAt = [int64]0
 $script:UsqueMaintSpawnAt = [int64]0
 
 function Get-UsqueLaneInfo {
+  $nowMs = Get-NowMs
+  if ($script:UsqueInfoCache -and ($nowMs - $script:UsqueInfoCacheAt) -lt 2000) { return $script:UsqueInfoCache }
   $info = [pscustomobject]@{ Configured = $false; Enabled = $false; Auto = $false; Target = 6; Mode = 'http2'; Alive = 0; Healthy = 0; Total = 0 }
   $p = Join-Path $script:Root 'usque-pool.json'
-  if (-not (Test-Path -LiteralPath $p)) { return $info }
-  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $info }
+  if (-not (Test-Path -LiteralPath $p)) { $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs; return $info }
+  try { $j = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs; return $info }
   $info.Configured = $true; $info.Enabled = [bool]$j.enabled; $info.Auto = [bool]$j.auto
   if ($j.PSObject.Properties['target_count'] -and [int]$j.target_count -gt 0) { $info.Target = [int]$j.target_count }
   elseif ($j.PSObject.Properties['count'] -and [int]$j.count -gt 0) { $info.Target = [int]$j.count }
@@ -1132,6 +1136,7 @@ function Get-UsqueLaneInfo {
       if ($proc -and $proc.ProcessName -eq 'usque') { $info.Alive++; if ($e.healthy) { $info.Healthy++ } }
     }
   }
+  $script:UsqueInfoCache = $info; $script:UsqueInfoCacheAt = $nowMs
   return $info
 }
 
@@ -1226,15 +1231,72 @@ $script:UsqueBtn.Add_Click({
 # Our Free Model sidecar toggle. Default OFF: the panel never starts it by
 # itself, and the lamp mirrors the live /health answer. OmniRoute may own the
 # same service; the launcher's mutex keeps the two from double-starting.
+function Initialize-OfmHealthClient {
+  if ($script:OfmHealthClient) { return $script:OfmHealthClient }
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.UseProxy = $false
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  $client.Timeout = [TimeSpan]::FromSeconds(1)
+  $script:OfmHealthClient = $client
+  return $client
+}
+
+function ConvertFrom-OfmHealthResponse($r) {
+  if (-not $r.IsSuccessStatusCode) { return $false }
+  $j = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+  return ([bool]$j.ok -and [string]$j.service -eq 'our-free-model-standalone')
+}
+
 function Get-OfmOn {
   try {
-    $h = Invoke-RestMethod -Uri 'http://127.0.0.1:18900/health' -TimeoutSec 1 -ErrorAction Stop
-    return ([bool]$h.ok -and [string]$h.service -eq 'our-free-model-standalone')
+    $c = Initialize-OfmHealthClient
+    $r = $c.GetAsync('http://127.0.0.1:18900/health').GetAwaiter().GetResult()
+    try { return (ConvertFrom-OfmHealthResponse $r) } finally { $r.Dispose() }
   } catch { return $false }
 }
+$script:OfmHealthClient = $null
+$script:OfmHealthTask = $null
+$script:OfmHealthStartedAt = [int64]0
+$script:OfmCheckAt = [int64]0
+# Probe asynchronously: Invoke-RestMethod to a dead loopback port blocked the
+# UI thread for ~1s on every 3s status tick.
 function Update-OfmToggle {
   if (-not $script:OfmBtn) { return }
-  $on = Get-OfmOn
+  $now = Get-NowMs
+  $on = $null
+  if ($script:OfmHealthTask) {
+    if (-not $script:OfmHealthTask.IsCompleted) {
+      if (($now - $script:OfmHealthStartedAt) -lt 5000) { return }
+      $script:OfmHealthTask = $null
+      $script:OfmCheckAt = $now
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+      return
+    }
+    $task = $script:OfmHealthTask
+    $script:OfmHealthTask = $null
+    try {
+      $r = $task.GetAwaiter().GetResult()
+      try { $on = ConvertFrom-OfmHealthResponse $r } finally { $r.Dispose() }
+    } catch {
+      $on = $false
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+    }
+  } elseif (($now - $script:OfmCheckAt) -ge 5000) {
+    $script:OfmCheckAt = $now
+    try {
+      $c = Initialize-OfmHealthClient
+      $script:OfmHealthTask = $c.GetAsync('http://127.0.0.1:18900/health')
+      $script:OfmHealthStartedAt = $now
+      return
+    } catch {
+      $on = $false
+      try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
+      $script:OfmHealthClient = $null
+    }
+  } else { return }
+  if ($null -eq $on) { return }
   if ($on -eq $script:OfmOn) { return }
   $script:OfmOn = $on
   Set-ToggleStyle $script:OfmBtn 'Our Free Model' $on
@@ -2043,8 +2105,8 @@ function Log([string]$m) {
 }
 
 $outTimer = New-Object Windows.Forms.Timer
-$outTimer.Interval = 120
-$outTimer.Add_Tick({ Pin-GuiLocation; Flush-Out })
+$outTimer.Interval = 250
+$outTimer.Add_Tick({ if ($script:OutBuf -and $script:OutBuf.Count -gt 0) { Pin-GuiLocation; Flush-Out } })
 $outTimer.Start()
 
 # Restart only the panel. A detached helper waits for this process to exit,
@@ -3012,7 +3074,9 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
         $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
         $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
         $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
-        $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+        $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+        $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+        $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
         $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
         if (Test-Path $wt) {
@@ -3035,7 +3099,9 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
       $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
       $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
       $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
-      $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+      $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+      $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+      $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
       $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
       if ($hasWt) {
         $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
@@ -3521,9 +3587,11 @@ function Maybe-AutoScale {
 # Fresh-clean inventory: accounts whose latest attempt is a 200 inside the
 # freshness window, excluding the account on the wire and the pinned backups.
 function Get-WgcfCleanCount {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:WgcfCleanCountCacheAt -and ($now - [int64]$script:WgcfCleanCountCacheAt) -lt 30 -and $null -ne $script:WgcfCleanCountCache) { return [int]$script:WgcfCleanCountCache }
   $acctDir = Join-Path $script:Root 'wgcf-accounts'
   $path = Join-Path $acctDir 'attempts.log'
-  if (-not (Test-Path -LiteralPath $path)) { return 0 }
+  if (-not (Test-Path -LiteralPath $path)) { $script:WgcfCleanCountCache = 0; $script:WgcfCleanCountCacheAt = $now; return 0 }
   $active = ''
   try { $active = [string](Get-Content -LiteralPath (Join-Path $acctDir 'state.json') -Raw | ConvertFrom-Json).active } catch {}
   # Identity epoch: drop attempt rows older than the account's current
@@ -3536,7 +3604,6 @@ function Get-WgcfCleanCount {
     if (-not (Test-Path -LiteralPath $ef)) { continue }
     try { $epoch[$ed.Name] = ([DateTimeOffset](Get-Item -LiteralPath $ef).LastWriteTimeUtc).ToUnixTimeSeconds() } catch {}
   }
-  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   $latest = @{}
   foreach ($ln in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
     $p = $ln -split "`t"
@@ -3554,6 +3621,7 @@ function Get-WgcfCleanCount {
     $v = $latest[$k]
     if ($v.Code -eq '200' -and (($now - [int64]$v.Ts) -le $script:WgcfCleanFreshSec)) { $n++ }
   }
+  $script:WgcfCleanCountCache = $n; $script:WgcfCleanCountCacheAt = $now
   return $n
 }
 
@@ -3700,6 +3768,7 @@ function Reset-WgcfHttpClient {
 function Get-WgcfMonitorMetrics {
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   if ($now -lt $script:WgcfMonitorDownUntil) { return $null }
+  if ($script:WgcfMonitorCache -and ((Get-NowMs) - $script:WgcfMonitorCacheAtMs) -lt 8000) { return $script:WgcfMonitorCache }
   $ui = Get-WgcfWebUiBase
   if (-not $ui) { return $null }
   $pass = if ($ui.pass) { $ui.pass } elseif ($env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD } else { 'change-this-admin-password' }
@@ -3717,7 +3786,7 @@ function Get-WgcfMonitorMetrics {
           } finally { $lr.Dispose(); $content.Dispose() }
           continue
         }
-        if (-not $r.IsSuccessStatusCode) { return $null }
+        if (-not $r.IsSuccessStatusCode) { $script:WgcfMonitorDownUntil = $now + 30; $script:WgcfMonitorCache = $null; return $null }
         $text = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         $j = $text | ConvertFrom-Json
         $ar = 0; $as = 0
@@ -3741,13 +3810,17 @@ function Get-WgcfMonitorMetrics {
             }
           }
         }
-        return @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
+        $res = @{ active_requests = $ar; active_streams = $as; minutes = $minutes }
+        $script:WgcfMonitorCache = $res
+        $script:WgcfMonitorCacheAtMs = Get-NowMs
+        return $res
       } finally { $r.Dispose() }
     }
     return $null
   } catch {
     Reset-WgcfHttpClient
     $script:WgcfMonitorDownUntil = $now + 60
+    $script:WgcfMonitorCache = $null
     return $null
   }
 }
