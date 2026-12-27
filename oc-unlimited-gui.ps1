@@ -3012,7 +3012,9 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
         $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
         $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
         $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
-        $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+        $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+        $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+        $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
         $wt = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
         if (Test-Path $wt) {
@@ -3035,7 +3037,9 @@ function Open-OpenCode([string]$Dir, [string[]]$Arguments, [switch]$Elevated) {
       $argLiterals = @($elevArgs | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" })
       $argsLiteral = [string][char]64 + [char]40 + ($argLiterals -join [string][char]44) + [char]41
       $dirLiteral = "'" + ([string]$Dir -replace "'", "''") + "'"
-      $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
+      $highCfg = Join-Path (Join-Path $env:LOCALAPPDATA 'oc-unlimited') 'high-service.json'
+      $highCfgLiteral = "'" + ($highCfg -replace "'", "''") + "'"
+      $psCommand = "Set-Location -LiteralPath $dirLiteral; " + [string][char]36 + 'env:OPENCODE_PASSWORD = (Get-Content ' + $highCfgLiteral + ' -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).password; ' + [string][char]36 + 'exe = ' + $exeLiteral + '; ' + [string][char]36 + 'argv = ' + $argsLiteral + '; & ' + [string][char]36 + 'exe @argv'
       $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
       if ($hasWt) {
         $wtArgs = '-w new -d "' + $Dir + '" powershell.exe -NoLogo -NoExit -EncodedCommand ' + $encoded
