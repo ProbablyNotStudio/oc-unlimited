@@ -1105,12 +1105,14 @@ function Get-UsqueLaneOn {
 }
 function Update-UsqueToggle {
   if (-not $script:UsqueBtn) { return }
-  $on = Get-UsqueLaneOn
+  $info = Get-UsqueLaneInfo
+  $on = [bool]($info.Enabled -and $info.Alive -gt 0)
   if ($on -eq $script:UsqueOn) { return }
   $script:UsqueOn = $on
   Set-ToggleStyle $script:UsqueBtn 'Usque Lane' $on
 }
-$script:UsqueOn = Get-UsqueLaneOn
+$script:UsqueOn = $false
+$u0 = Get-UsqueLaneInfo; $script:UsqueOn = [bool]($u0.Enabled -and $u0.Alive -gt 0)
 $script:UsqueRebuildAt = [int64]0
 $script:UsqueMaintainAt = [int64]0
 $script:UsqueMaintSpawnAt = [int64]0
@@ -1266,6 +1268,7 @@ function Update-OfmToggle {
     if (-not $script:OfmHealthTask.IsCompleted) {
       if (($now - $script:OfmHealthStartedAt) -lt 5000) { return }
       $script:OfmHealthTask = $null
+      $script:OfmCheckAt = $now
       try { if ($script:OfmHealthClient) { $script:OfmHealthClient.Dispose() } } catch {}
       $script:OfmHealthClient = $null
       return
@@ -2102,8 +2105,8 @@ function Log([string]$m) {
 }
 
 $outTimer = New-Object Windows.Forms.Timer
-$outTimer.Interval = 120
-$outTimer.Add_Tick({ Pin-GuiLocation; Flush-Out })
+$outTimer.Interval = 250
+$outTimer.Add_Tick({ if ($script:OutBuf -and $script:OutBuf.Count -gt 0) { Pin-GuiLocation; Flush-Out } })
 $outTimer.Start()
 
 # Restart only the panel. A detached helper waits for this process to exit,
@@ -3584,9 +3587,11 @@ function Maybe-AutoScale {
 # Fresh-clean inventory: accounts whose latest attempt is a 200 inside the
 # freshness window, excluding the account on the wire and the pinned backups.
 function Get-WgcfCleanCount {
+  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+  if ($script:WgcfCleanCountCacheAt -and ($now - [int64]$script:WgcfCleanCountCacheAt) -lt 30 -and $null -ne $script:WgcfCleanCountCache) { return [int]$script:WgcfCleanCountCache }
   $acctDir = Join-Path $script:Root 'wgcf-accounts'
   $path = Join-Path $acctDir 'attempts.log'
-  if (-not (Test-Path -LiteralPath $path)) { return 0 }
+  if (-not (Test-Path -LiteralPath $path)) { $script:WgcfCleanCountCache = 0; $script:WgcfCleanCountCacheAt = $now; return 0 }
   $active = ''
   try { $active = [string](Get-Content -LiteralPath (Join-Path $acctDir 'state.json') -Raw | ConvertFrom-Json).active } catch {}
   # Identity epoch: drop attempt rows older than the account's current
@@ -3599,7 +3604,6 @@ function Get-WgcfCleanCount {
     if (-not (Test-Path -LiteralPath $ef)) { continue }
     try { $epoch[$ed.Name] = ([DateTimeOffset](Get-Item -LiteralPath $ef).LastWriteTimeUtc).ToUnixTimeSeconds() } catch {}
   }
-  $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
   $latest = @{}
   foreach ($ln in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
     $p = $ln -split "`t"
@@ -3617,6 +3621,7 @@ function Get-WgcfCleanCount {
     $v = $latest[$k]
     if ($v.Code -eq '200' -and (($now - [int64]$v.Ts) -le $script:WgcfCleanFreshSec)) { $n++ }
   }
+  $script:WgcfCleanCountCache = $n; $script:WgcfCleanCountCacheAt = $now
   return $n
 }
 
@@ -3762,8 +3767,8 @@ function Reset-WgcfHttpClient {
 # $true idle, $false busy, $null unknown (WebUI off/unreachable/bad creds).
 function Get-WgcfMonitorMetrics {
   $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-  if ($script:WgcfMonitorCache -and ((Get-NowMs) - $script:WgcfMonitorCacheAtMs) -lt 8000) { return $script:WgcfMonitorCache }
   if ($now -lt $script:WgcfMonitorDownUntil) { return $null }
+  if ($script:WgcfMonitorCache -and ((Get-NowMs) - $script:WgcfMonitorCacheAtMs) -lt 8000) { return $script:WgcfMonitorCache }
   $ui = Get-WgcfWebUiBase
   if (-not $ui) { return $null }
   $pass = if ($ui.pass) { $ui.pass } elseif ($env:OC_UNLIMITED_WEBUI_PASSWORD) { $env:OC_UNLIMITED_WEBUI_PASSWORD } else { 'change-this-admin-password' }
@@ -3781,7 +3786,7 @@ function Get-WgcfMonitorMetrics {
           } finally { $lr.Dispose(); $content.Dispose() }
           continue
         }
-        if (-not $r.IsSuccessStatusCode) { return $null }
+        if (-not $r.IsSuccessStatusCode) { $script:WgcfMonitorDownUntil = $now + 30; $script:WgcfMonitorCache = $null; return $null }
         $text = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         $j = $text | ConvertFrom-Json
         $ar = 0; $as = 0
@@ -3815,6 +3820,7 @@ function Get-WgcfMonitorMetrics {
   } catch {
     Reset-WgcfHttpClient
     $script:WgcfMonitorDownUntil = $now + 60
+    $script:WgcfMonitorCache = $null
     return $null
   }
 }
