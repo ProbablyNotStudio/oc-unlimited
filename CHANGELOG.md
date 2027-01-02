@@ -6,6 +6,7 @@
 - **Setup leaves the router to the panels.** `setup.ps1` starts only the gateway; the router comes up when you press `Start Gateway` or launch `OpenCode Unlimited WARP.cmd`.
 - **Kill switch covers Node/wrappers.** `oc-kill.ps1` (now tracked) kills scoped `node.exe` (opencode/oc-unlimited/model-router/queue-proxy/ocdash/oc-mobile), `bun.exe`/`bunx.exe`, temp `oc-unlimited-run/open-*`/`oc-deelev-*`/`oc-*` wrapper processes, and all descendants of matched processes (MCP servers included). Unrelated Node processes are left alone. It also stops any running `OpenCode Unlimited*` scheduled task and unregisters transient `OpenCode Unlimited Run *` runner tasks; the persistent `ocdash` and `Self-Test` tasks stay registered.
 - Root cause of the `ECONNREFUSED` loop: the router process was dead while the client pointed at `:8083`; the gateway on `:8090` was healthy throughout.
+- **Clean-block probes no longer report false positives/positives.** `Test-ChatRaw` now checks real HTTP 200 + parsed `choices[0].message` content (not substring matches). `Test-SystemBlock` parses JSONL events, needs a real assistant text event, and only routes through WARP's loopback proxy when port 40000 is actually listening (a stale `WarpProxy` mode while disconnected used to turn healthy blocks into `ERR`). `Invoke-BlockProbe` now requires the CLI probe plus two spaced gateway-path probes on the same model before calling a block clean; `Reset-WarpBlock` also re-checks `ERR` instead of rotating and only labels 429 as rate-limited.
 
 ## v1.13.106 - 2026-12-25
 

@@ -403,13 +403,27 @@ function Test-ChatRaw([string]$model) {
   Set-Content $tmp $body -NoNewline
   Set-Content $cfgPath ('header = "Authorization: Bearer ' + $apiKey + '"' + "`n" + 'header = "Content-Type: application/json"') -NoNewline
   try {
-    $out = & curl.exe -s --noproxy '*' --max-time 90 -K $cfgPath -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null
+    $raw = (& curl.exe -s --noproxy '*' --max-time 90 -K $cfgPath -w "`n%{http_code}" -X POST --data-binary "@$tmp" "$apiUrl/v1/chat/completions" 2>$null | Out-String).TrimEnd("`r", "`n")
   } finally {
     Remove-Item $tmp, $cfgPath -Force -ErrorAction SilentlyContinue
   }
-  if ("$out" -match 'Free usage limit') { return '429' }
-  if ("$out" -match '"content"') { return '200' }
-  return 'ERR'
+  $nl = $raw.LastIndexOf("`n")
+  $status = if ($nl -ge 0) { $raw.Substring($nl + 1).Trim() } else { '' }
+  $payload = if ($nl -ge 0) { $raw.Substring(0, $nl) } else { $raw }
+  if ($status -eq '429' -or $payload -match 'Free usage limit|free-limit') { return '429' }
+  if ($status -ne '200') { return 'ERR' }
+  try { $j = $payload | ConvertFrom-Json -ErrorAction Stop } catch { return 'ERR' }
+  if ($j.error) {
+    $msg = [string]$j.error.message
+    if ($msg -match 'Free usage limit|free-limit|overloaded|rate.?limit') { return '429' }
+    return 'ERR'
+  }
+  $choice = @($j.choices)[0]
+  if (-not $choice -or -not $choice.message) { return 'ERR' }
+  # A 200 envelope with empty content (or only an error-ish shell) is not proof of life.
+  $reply = (([string]$choice.message.content) + ([string]$choice.message.reasoning_content)).Trim()
+  if (-not $reply) { return 'ERR' }
+  return '200'
 }
 
 function Get-ModelList {
@@ -593,7 +607,15 @@ function Test-SystemBlock([string]$model) {
     $oldHttps = $env:HTTPS_PROXY
     $oldNo = $env:NO_PROXY
     $settings = Invoke-WarpCliBounded -CliArgs @('settings') -TimeoutSec 6
+    $proxyUp = $false
     if ("$settings" -match '(?im)Mode:\s*\S*Proxy') {
+      # The configured mode can stay "WarpProxy" while WARP is disconnected.
+      # Pointing the probe at a dead loopback proxy makes a healthy block look
+      # like ERR, so only proxy the child when the listener actually answers.
+      $tc = New-Object Net.Sockets.TcpClient
+      try { $tc.Connect('127.0.0.1', 40000); $proxyUp = $true } catch {} finally { try { $tc.Close() } catch {} }
+    }
+    if ($proxyUp) {
       # WARP's loopback port accepts HTTP CONNECT as well as SOCKS5; the opencode
       # CLI (Bun/undici) only understands the HTTP form.
       $env:HTTP_PROXY = 'http://127.0.0.1:40000'
@@ -605,8 +627,10 @@ function Test-SystemBlock([string]$model) {
             -RedirectStandardOutput $outF -RedirectStandardError $errF
       if (-not $p.WaitForExit(120000)) {
         try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
-        Write-Warn 'probe timed out after 120s; rotating the block'
+        Write-Warn 'probe timed out after 120s; result unknown'
         $o = ''
+        & $dropProbeDb
+        return 'ERR'
       } else {
         $o = ''
         foreach ($f in @($outF, $errF)) {
@@ -626,9 +650,23 @@ function Test-SystemBlock([string]$model) {
   # Failure markers first: a quota/error body can itself contain "text" (the JSON
   # envelope), so checking the success marker first would misclassify a burned
   # block as 200 and hide the burn.
-  if ($o -match 'Free usage limit') { return '429' }
+  if ($o -match 'Free usage limit|free-limit|"status"\s*:\s*429|rate.?limit') { return '429' }
   if ($o -match 'Model unavailable|model not found|No such model|unknown model|invalid model') { return 'MODEL' }
-  if ($o -match '"text"') { return '200' }
+  # Only a real assistant text event counts; the JSON envelope alone proves nothing.
+  $sawText = $false
+  foreach ($line in ($o -split "`r?`n")) {
+    $t = $line.Trim()
+    if (-not $t.StartsWith('{')) { continue }
+    try { $ev = $t | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+    if ($ev.type -eq 'error') {
+      $em = "$($ev.error)"
+      if ($em -match 'Free usage limit|free-limit|429|rate.?limit') { return '429' }
+      if ($em -match 'Model unavailable|model not found|No such model|unknown model|invalid model') { return 'MODEL' }
+      return 'ERR'
+    }
+    if ($ev.type -eq 'text' -and $ev.part -and ([string]$ev.part.text).Trim()) { $sawText = $true }
+  }
+  if ($sawText) { return '200' }
   # Ambiguous failure: drop the throwaway DB so the next probe rebuilds it clean.
   & $dropProbeDb
   return 'ERR'
@@ -640,19 +678,27 @@ function Test-SystemBlock([string]$model) {
 # model the official client no longer recognises.
 function Invoke-BlockProbe([string]$Model) {
   $m = Normalize-Model $Model
+  $original = $m
   $code = Test-SystemBlock $m
-  # Agent traffic rides the gateway/unlimited lane, not the direct CLI door.
-  # A direct-only 200 is not enough to call a block clean.
-  if ($code -eq '200' -and (Get-GatewayPid)) {
-    $gw = Test-ChatRaw $m
-    if ($gw -ne '200') { $code = $gw }
-  }
   $fallback = $null
   if ($code -eq 'MODEL' -and $m -ne 'deepseek-v4.1-flash-free') {
     Write-Warn ("model '{0}' is not available to the opencode client - checking the block with deepseek-v4.1-flash-free" -f $m)
     $fallback = $m
     $m = 'deepseek-v4.1-flash-free'
     $code = Test-SystemBlock $m
+  }
+  # A clean block needs consecutive passes on the exact model over the gateway
+  # path too. One tiny CLI prompt can slip through a nearly-exhausted window and
+  # the next real chat still 429s; that is the false "clean" we must not report.
+  # Agent traffic also skips router failover, so a 429 here is the block, not a
+  # different model rescuing the probe.
+  if ($code -eq '200' -and (Get-GatewayPid)) {
+    $gw = Test-ChatRaw $m
+    if ($gw -eq '200') {
+      Start-Sleep -Milliseconds 1500
+      $gw = Test-ChatRaw $m
+    }
+    if ($gw -ne '200') { $code = $gw }
   }
   return [pscustomobject]@{ Code = $code; Model = $m; Fallback = $fallback }
 }
@@ -791,11 +837,12 @@ function Reset-WarpBlock {
     $trace = @(& curl.exe -s -x 'http://127.0.0.1:40000' --max-time 8 `
             https://www.cloudflare.com/cdn-cgi/trace 2>$null)
     $ip = ConvertFrom-TraceIp $trace
-    $code = Test-SystemBlock $Model
+    $probe = Invoke-BlockProbe $Model
+    $code = $probe.Code
 
     if ($code -eq '200') {
-      Write-Ok ("clean block: {0}" -f $ip)
-      Write-Ok ("opencode/{0} is live on this block." -f $Model)
+      Write-Ok ("clean block verified: {0}" -f $ip)
+      Write-Ok ("opencode/{0} passed CLI + 2x gateway probes on this block." -f $probe.Model)
       $ErrorActionPreference = $prev
       return $true
     }
@@ -804,7 +851,24 @@ function Reset-WarpBlock {
       $ErrorActionPreference = $prev
       return $false
     }
-    Write-Warn ("  {0} on {1} - burned, rotating again" -f $code, $ip)
+    if ($code -eq 'ERR') {
+      # Probe trouble is not proof the block is burned. Re-check once before
+      # blaming the egress; if it is still unreadable, stop instead of rotating.
+      $probe = Invoke-BlockProbe $Model
+      $code = $probe.Code
+      if ($code -eq '200') {
+        Write-Ok ("clean block verified: {0}" -f $ip)
+        Write-Ok ("opencode/{0} passed CLI + 2x gateway probes on this block." -f $probe.Model)
+        $ErrorActionPreference = $prev
+        return $true
+      }
+      if ($code -eq 'ERR') {
+        Write-Err ("probe failed on {0} - block status unknown, not rotating" -f $ip)
+        $ErrorActionPreference = $prev
+        return $false
+      }
+    }
+    Write-Warn ("  {0} on {1} - {2}, rotating again" -f $code, $ip, $(if ($code -eq '429') { 'rate-limited' } else { 'not clean' }))
   }
 
   } finally {
