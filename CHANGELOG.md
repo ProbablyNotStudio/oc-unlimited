@@ -4,6 +4,7 @@
 - **Router always up when you launch the app.** `OpenCode Unlimited WARP.cmd` runs `oc2api.ps1 router on` (starts the router on `:8083`, points `opencode.jsonc` at it) before launching the WARP panel.
 - **Both panels' gateway buttons own the router.** In the WARP panel and the plain GUI, `Start Gateway` / `Restart` chain `router on` (auto-start and watchdog recovery do too); `Stop Gateway` chains `router stop`, so the `:8083` router always follows the gateway state.
 - **Setup leaves the router to the panels.** `setup.ps1` starts only the gateway; the router comes up when you press `Start Gateway` or launch `OpenCode Unlimited WARP.cmd`.
+- **Kill switch covers Node/wrappers.** `oc-kill.ps1` (now tracked) kills scoped `node.exe` (opencode/oc-unlimited/model-router/queue-proxy/ocdash/oc-mobile), `bun.exe`/`bunx.exe`, temp `oc-unlimited-run/open-*`/`oc-deelev-*`/`oc-*` wrapper processes, and all descendants of matched processes (MCP servers included). Unrelated Node processes are left alone.
 - Root cause of the `ECONNREFUSED` loop: the router process was dead while the client pointed at `:8083`; the gateway on `:8090` was healthy throughout.
 
 ## v1.13.106 - 2026-12-25
