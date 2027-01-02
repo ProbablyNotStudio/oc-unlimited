@@ -80,6 +80,12 @@ function Get-AliveTargets {
   return $out
 }
 
+function Get-OcTasks {
+  @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+    Where-Object { $_.TaskName -like 'OpenCode Unlimited*' } |
+    Sort-Object TaskName)
+}
+
 $targets = @(Get-AliveTargets | Sort-Object Id)
 if ($DryRun) {
   if ($targets.Count -eq 0) {
@@ -90,6 +96,19 @@ if ($DryRun) {
       $brief = if ($t.CommandLine.Length -gt 110) { $t.CommandLine.Substring(0, 110) + '...' } else { $t.CommandLine }
       Write-Host ("  {0,6}  {1,-18} {2}" -f $t.Id, $t.Name, $brief)
     }
+  }
+  $runTasks = @(Get-OcTasks | Where-Object { [string]$_.State -eq 'Running' })
+  $tmpTasks = @(Get-OcTasks | Where-Object { $_.TaskName -like 'OpenCode Unlimited Run *' })
+  if ($runTasks.Count -gt 0) {
+    Write-Host ("Would stop {0} running task(s):" -f $runTasks.Count)
+    foreach ($t in $runTasks) { Write-Host ("  stop    {0}" -f $t.TaskName) }
+  }
+  if ($tmpTasks.Count -gt 0) {
+    Write-Host ("Would remove {0} transient runner task(s):" -f $tmpTasks.Count)
+    foreach ($t in $tmpTasks) { Write-Host ("  remove  {0}" -f $t.TaskName) }
+  }
+  if ($runTasks.Count -eq 0 -and $tmpTasks.Count -eq 0) {
+    Write-Host 'No running or transient OC Unlimited scheduled tasks found.'
   }
   exit 0
 }
@@ -106,6 +125,23 @@ foreach ($t in $targets) {
   }
 }
 
+# Stop running OC Unlimited tasks and remove the per-run runner tasks the
+# panel registers; the persistent ocdash / Self-Test tasks stay registered.
+$stoppedTasks = 0
+$removedTasks = 0
+$taskErrors = @()
+foreach ($t in Get-OcTasks) {
+  $name = [string]$t.TaskName
+  if ([string]$t.State -eq 'Running') {
+    try { Stop-ScheduledTask -TaskName $name -ErrorAction Stop; $stoppedTasks++ }
+    catch { $taskErrors += ("{0} stop failed: {1}" -f $name, $_.Exception.Message) }
+  }
+  if ($name -like 'OpenCode Unlimited Run *') {
+    try { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop; $removedTasks++ }
+    catch { $taskErrors += ("{0} remove failed: {1}" -f $name, $_.Exception.Message) }
+  }
+}
+
 Write-Host ''
 Write-Host '=== OC Unlimited Kill Switch ===' -ForegroundColor Cyan
 if ($killed.Count -eq 0 -and $failed.Count -eq 0) {
@@ -114,6 +150,10 @@ if ($killed.Count -eq 0 -and $failed.Count -eq 0) {
   foreach ($t in $killed) { Write-Host ("  killed  {0,6}  {1}" -f $t.Id, $t.Name) -ForegroundColor Green }
   foreach ($t in $failed) { Write-Host ("  FAILED  {0,6}  {1}" -f $t.Id, $t.Name) -ForegroundColor Red }
   Write-Host ("Killed {0}, failed {1}." -f $killed.Count, $failed.Count)
+}
+if ($stoppedTasks -gt 0 -or $removedTasks -gt 0 -or $taskErrors.Count -gt 0) {
+  Write-Host ("Tasks: stopped {0} running, removed {1} transient." -f $stoppedTasks, $removedTasks) -ForegroundColor Green
+  foreach ($e in $taskErrors) { Write-Host ("  FAILED  {0}" -f $e) -ForegroundColor Red }
 }
 
 $left = @(Get-AliveTargets)
