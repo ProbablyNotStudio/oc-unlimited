@@ -607,11 +607,11 @@ $tmiStatus = New-Object Windows.Forms.ToolStripMenuItem('Status')
 $tmiStatus.Add_Click({ Run-Mgr @('status') 'status' })
 $tmiSep1 = New-Object Windows.Forms.ToolStripSeparator
 $tmiStart = New-Object Windows.Forms.ToolStripMenuItem('Start Gateway')
-$tmiStart.Add_Click({ Run-Mgr @('start') 'start gateway' })
+$tmiStart.Add_Click({ Invoke-GatewayStart })
 $tmiStop = New-Object Windows.Forms.ToolStripMenuItem('Stop Gateway')
-$tmiStop.Add_Click({ if (Confirm-Action 'Stop') { $script:WatchdogWasUp = $false; Run-Mgr @('stop') 'stop gateway' } })
+$tmiStop.Add_Click({ if (Confirm-Action 'Stop') { $script:WatchdogWasUp = $false; Invoke-GatewayStop } })
 $tmiRestart = New-Object Windows.Forms.ToolStripMenuItem('Restart Gateway')
-$tmiRestart.Add_Click({ if (Confirm-Action 'Restart') { Run-Mgr @('restart') 'restart gateway' } })
+$tmiRestart.Add_Click({ if (Confirm-Action 'Restart') { Invoke-GatewayStart 'restart gateway' 'restart' } })
 $tmiRelaunch = New-Object Windows.Forms.ToolStripMenuItem('Relaunch App')
 $tmiRelaunch.Add_Click({ Restart-App })
 $tmiFreeUsage = New-Object Windows.Forms.ToolStripMenuItem(('Free-usage resume: ' + $(if ($script:FreeUsageResumeOn) { 'On' } else { 'Off' })))
@@ -881,14 +881,14 @@ $form.Controls.Add($lblOcVer)
 # --- gateway card
 New-Card 'Gateway' 20 88 900 80 $C.Green | Out-Null
 $bStart = New-Btn 'Start Gateway' 40 120 150 32 $C.Green
-$bStart.Add_Click({ Run-Mgr @('start') 'start gateway' })
+$bStart.Add_Click({ Invoke-GatewayStart })
 $bStop = New-Btn 'Stop' 198 120 100 32 $C.Red
-$bStop.Add_Click({ if (Confirm-Action 'Stop') { $script:WatchdogWasUp = $false; Run-Mgr @('stop') 'stop gateway' } })
+$bStop.Add_Click({ if (Confirm-Action 'Stop') { $script:WatchdogWasUp = $false; Invoke-GatewayStop } })
 $bRest = New-Btn 'Restart' 306 120 110 32 $C.Yellow
 $bRest.Add_Click({
   if (Confirm-Action 'Restart') {
     Log 'restart re-registers the gateway internal WARP pool (the agent path)'
-    Run-Mgr @('restart') 'restart gateway'
+    Invoke-GatewayStart 'restart gateway' 'restart'
   }
 })
 $bDash = New-Btn 'Dashboard' 424 120 120 32
@@ -2591,7 +2591,7 @@ function Start-GatewayIfDown {
     return $false
   }
   Log 'gateway not running - starting it'
-  Run-Mgr @('start') 'startup: start gateway'
+  Invoke-GatewayStart 'startup: start gateway'
   return $true
 }
 
@@ -3292,6 +3292,18 @@ function Start-NextQueuedMgr {
   }
 }
 
+# Gateway start/stop/restart own the :8083 model router too. Clients point at
+# the router, so it must never sit dark while the gateway is up or linger
+# after an explicit stop. The second Run-Mgr call queues behind the first.
+function Invoke-GatewayStart([string]$Label = 'start gateway', [string]$Verb = 'start') {
+  Run-Mgr @($Verb) $Label
+  Run-Mgr @('router', 'on') 'start model router'
+}
+function Invoke-GatewayStop([string]$Label = 'stop gateway') {
+  Run-Mgr @('stop') $Label
+  Run-Mgr @('router', 'stop') 'stop model router'
+}
+
 # Encoding is detected once per stream from its BOM, matching what Get-Content
 # would have used. A cmd `1> file` redirect writes raw 8-bit bytes with no BOM,
 # which is what [Text.Encoding]::Default decodes. Returns $null for UTF-16 so the
@@ -3514,7 +3526,7 @@ function Maybe-Watchdog {
     # Never-ready but stuck process: recover after stale window.
     if ($listening -and $age -ge $script:GatewayStaleSec) {
       Log "watchdog: gateway never became ready after ${age}s - restarting it"
-      Run-Mgr @('start') 'watchdog: restart stuck gateway'
+      Invoke-GatewayStart 'watchdog: restart stuck gateway'
     }
     return
   }
@@ -3522,7 +3534,7 @@ function Maybe-Watchdog {
   if ($script:WatchdogMisses -ge 2) {
     $script:WatchdogMisses = 0
     Log 'watchdog: gateway stopped responding - restarting it'
-    Run-Mgr @('start') 'watchdog: start gateway'
+    Invoke-GatewayStart 'watchdog: start gateway'
   }
 }
 
@@ -3547,10 +3559,10 @@ function Maybe-BootRetry {
   $script:BootRetryLast = $now
   if ($listening -and $age -ge $script:GatewayStaleSec) {
     Log "startup: gateway stuck not-ready for ${age}s - restarting it"
-    Run-Mgr @('start') 'startup retry: restart stuck gateway'
+    Invoke-GatewayStart 'startup retry: restart stuck gateway'
   } else {
     Log 'startup: gateway still down - retrying'
-    Run-Mgr @('start') 'startup retry: start gateway'
+    Invoke-GatewayStart 'startup retry: start gateway'
   }
 }
 
@@ -6147,7 +6159,7 @@ function Restart-Continue([string]$sessionId, [string]$folder, [string]$model, $
   $script:RcBadModel = if ($session -and -not (Test-SessionModelOk $session)) { "$($session.ModelId)" } else { '' }
   $script:RcSw.Reset(); $script:RcSw.Start()
   Log "> restarting gateway"
-  Run-Mgr @('restart') 'restart gateway'
+  Invoke-GatewayStart 'restart gateway' 'restart'
 }
 
 function Advance-RcState {
