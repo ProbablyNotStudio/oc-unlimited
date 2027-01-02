@@ -57,8 +57,8 @@ Then double-click **`setup.cmd`**. It self-elevates with UAC and:
 8. installs the `oc-quota` OpenCode plugin (status footer, `/quota`, `/diag`,
    and the `gateway_status` tool)
 9. registers the weekly self-test
-10. starts the gateway and model router (router stays on `:8083`; no logon
-    autostart task) and verifies `/healthz` + `doctor`
+10. starts the gateway (no logon autostart task) and verifies `/healthz` +
+    `doctor`
 
 Launching `OpenCode Unlimited WARP.cmd` brings the model router up before the
 panel, so the router is always live when you use the app.

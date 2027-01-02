@@ -4,8 +4,8 @@
 
   Installs every prerequisite, downloads and hash-verifies the pinned wireproxy,
   hardens config.json, moves WARP keys off OneDrive, registers the account pool,
-  wires opencode.jsonc, registers the weekly self-test, starts the gateway and
-  model router, and verifies /healthz + doctor. No logon autostart task.
+  wires opencode.jsonc, registers the weekly self-test, starts the gateway,
+  and verifies /healthz + doctor. No logon autostart task.
 
   Safe modes:
     -Plan            report everything, change nothing
@@ -532,8 +532,6 @@ function Step-StartVerify {
   Write-Ok ('models exposed: ' + $models)
   $ms = Invoke-Engine @('models-sync')
   if ($ms -eq 0) { Write-Ok 'models.txt synced with live /v1/models' } else { Write-Warn2 'models-sync failed' }
-  $rt = Invoke-Engine @('router', 'on')
-  if ($rt -eq 0) { Write-Ok 'model router ready on http://127.0.0.1:8083/v1' } else { Write-Warn2 'model router start failed' }
   $dj = Invoke-Engine @('doctor', '--json')
   if ($dj -eq 0) { Write-Ok 'doctor: no failures' } else { Write-Warn2 ('doctor reported issues (exit ' + $dj + ')') }
   return $true
