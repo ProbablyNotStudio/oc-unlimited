@@ -1512,9 +1512,17 @@ $bDisconnect.Add_Click({ Start-Engine @('disconnect') 'disconnect all' })
 $script:CurParent = New-Card 18 430 724 74
 New-Head 'GATEWAY' 14 8 120
 $bGwStart = New-Btn 'Start Gateway' 14 34 140 28 'primary'
-$bGwStart.Add_Click({ $script:AutoStartOff = $false; Start-Engine @('start') 'start gateway' })
+$bGwStart.Add_Click({
+  $script:AutoStartOff = $false
+  # Clients point at the :8083 router; bring it up with the gateway so a
+  # gateway start never leaves the router dark.
+  Start-Engine @('start') 'start gateway' -Then @{ CmdArgs = @('router', 'on'); Label = 'start model router'; KeepOutput = $true }
+})
 $bGwStop = New-Btn 'Stop Gateway' 162 34 140 28 'ghost'
-$bGwStop.Add_Click({ $script:AutoStartOff = $true; Start-Engine @('stop') 'stop gateway' })
+$bGwStop.Add_Click({
+  $script:AutoStartOff = $true
+  Start-Engine @('stop') 'stop gateway' -Then @{ CmdArgs = @('router', 'stop'); Label = 'stop model router'; KeepOutput = $true }
+})
 $lblGwNote = New-Lbl 'auto-starts with the panel' 314 40 220 18
 $lblGwNote.Font = $script:FontSmall
 
@@ -1606,7 +1614,7 @@ function Maybe-StartGateway {
   $script:NotReadySince = [int64]0
   if ($script:BootRetryLast -and ($now - $script:BootRetryLast) -lt 60) { return }
   $script:BootRetryLast = $now
-  Start-Engine @('start') 'startup: start gateway'
+  Start-Engine @('start') 'startup: start gateway' -Then @{ CmdArgs = @('router', 'on'); Label = 'start model router'; KeepOutput = $true }
 }
 
 function Update-BusyUi {
