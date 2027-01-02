@@ -1,3 +1,10 @@
+## v1.13.107 - 2027-01-02
+
+- **No logon autostart task.** `setup.ps1` no longer registers the `OpenCode Unlimited` boot task; `tools\warp-autostart.ps1` stays on disk but is unused.
+- **Router always up when you launch the app.** `OpenCode Unlimited WARP.cmd` runs `oc2api.ps1 router on` (starts the router on `:8083`, points `opencode.jsonc` at it) before launching the WARP panel.
+- **Setup starts the router too.** `setup.ps1` step 10 runs `router on` after the gateway is ready, then `doctor`.
+- Root cause of the `ECONNREFUSED` loop: the router process was dead while the client pointed at `:8083`; the gateway on `:8090` was healthy throughout.
+
 ## v1.13.106 - 2026-12-25
 
 - **Router: retry stale visual/responses continuation without replayed reasoning.** A 400 like `Responses continuation requires its original connection and model` (or an expired/missing reasoning reference) is now retried once on the same model with `reasoning_details`/`previous_response_id` stripped, so image/vision turns don't fail when OpenCode replays an upstream reasoning reference after a model/connection change. Covered by `tools/router-selftest.mjs` (60/60).

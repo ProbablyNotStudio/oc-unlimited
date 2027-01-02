@@ -56,8 +56,12 @@ Then double-click **`setup.cmd`**. It self-elevates with UAC and:
 7. wires `%USERPROFILE%\.config\opencode\opencode.jsonc` to the local gateway
 8. installs the `oc-quota` OpenCode plugin (status footer, `/quota`, `/diag`,
    and the `gateway_status` tool)
-9. registers the weekly self-test and the autostart task
-10. starts the gateway and verifies `/healthz` + `doctor`
+9. registers the weekly self-test
+10. starts the gateway and model router (router stays on `:8083`; no logon
+    autostart task) and verifies `/healthz` + `doctor`
+
+Launching `OpenCode Unlimited WARP.cmd` brings the model router up before the
+panel, so the router is always live when you use the app.
 
 Wait for `== setup complete ==`. No accounts, tokens or keys are needed. If the
 folder lives under OneDrive, the WARP private keys are moved to

@@ -4,8 +4,8 @@
 
   Installs every prerequisite, downloads and hash-verifies the pinned wireproxy,
   hardens config.json, moves WARP keys off OneDrive, registers the account pool,
-  wires opencode.jsonc, registers the scheduled tasks, starts the gateway and
-  verifies /healthz + doctor.
+  wires opencode.jsonc, registers the weekly self-test, starts the gateway and
+  model router, and verifies /healthz + doctor. No logon autostart task.
 
   Safe modes:
     -Plan            report everything, change nothing
@@ -37,7 +37,6 @@ $script:VisitRoot = if ($Root) { $Root } else { Split-Path -Parent $MyInvocation
 $script:Root = (Resolve-Path -LiteralPath $script:VisitRoot).Path
 $script:Engine = Join-Path $script:Root 'oc2api.ps1'
 $script:GuiScript = Join-Path $script:Root 'oc-unlimited-gui.ps1'
-$script:WarpAutostart = Join-Path $script:Root 'tools\warp-autostart.ps1'
 $script:GatewayExe = Join-Path $script:Root 'opencode2api_v1.5.2_windows_amd64\opencode2api.exe'
 $script:WgcfExe = Join-Path $script:Root 'wgcf\wgcf.exe'
 $script:ModelsFile = Join-Path $script:Root 'models.txt'
@@ -353,26 +352,6 @@ function Test-ReparsePoint([string]$Path) {
   try { return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) } catch { return $false }
 }
 
-function Install-BootTask {
-  if ($Plan) { Write-Log 'plan: would register autostart task (RunLevel Highest, PT30S delay, WARP panel)' 'INFO'; return $true }
-  try {
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-      -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script:WarpAutostart + '"') `
-      -WorkingDirectory $script:Root
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
-    try { $trigger.Delay = 'PT30S' } catch {}
-    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-      -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName 'OpenCode Unlimited' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
-    Write-Ok 'autostart task registered (WARP panel, RunLevel Highest, PT30S delay)'
-    return $true
-  } catch {
-    Write-Warn2 ('autostart task failed: ' + $_.Exception.Message)
-    return $false
-  }
-}
-
 function Wait-Gateway([int]$TimeoutSec = 90) {
   if ($Plan) { Write-Log 'plan: would start gateway and wait for /healthz' 'INFO'; return $true }
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
@@ -536,7 +515,6 @@ function Step-Tasks {
   if ($SkipTasks) { Write-Ok 'skipped'; return $true }
   $code = Invoke-Engine @('doctor-schedule', 'install')
   if ($code -eq 0) { Write-Ok 'weekly self-test scheduled' } else { Write-Warn2 'doctor-schedule install failed' }
-  [void](Install-BootTask)
   return $true
 }
 
@@ -554,6 +532,8 @@ function Step-StartVerify {
   Write-Ok ('models exposed: ' + $models)
   $ms = Invoke-Engine @('models-sync')
   if ($ms -eq 0) { Write-Ok 'models.txt synced with live /v1/models' } else { Write-Warn2 'models-sync failed' }
+  $rt = Invoke-Engine @('router', 'on')
+  if ($rt -eq 0) { Write-Ok 'model router ready on http://127.0.0.1:8083/v1' } else { Write-Warn2 'model router start failed' }
   $dj = Invoke-Engine @('doctor', '--json')
   if ($dj -eq 0) { Write-Ok 'doctor: no failures' } else { Write-Warn2 ('doctor reported issues (exit ' + $dj + ')') }
   return $true
